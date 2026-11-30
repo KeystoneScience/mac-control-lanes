@@ -5,7 +5,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from settings import BIN, CONF, DEFAULT_REPO, HOME, atomic_write
+from settings import BIN, CONF, DEFAULT_REPO, HOME, atomic_write, chrome_lane, desktop_lane
 
 BEGIN = "# BEGIN mac-control-lanes"
 END = "# END mac-control-lanes"
@@ -101,20 +101,31 @@ def render_codex(raw, servers):
 
 def describe_lanes(cfg):
     lines = [
-        "- `peekaboo`: native macOS desktop control of this Mac (background by default; `foreground: true` when needed)"
+        f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac (background by default; `foreground: true` when needed)"
     ]
     for key, profile in cfg.get("profiles", {}).items():
+        lane_name = chrome_lane(cfg, key, profile)
         label = profile.get("label") or key
-        use = profile.get("use")
-        detail = f" ({use})" if use else ""
-        lines.append(f"- `chrome-{key}`: Chrome, {label}{detail}, {profile['directory']} on this Mac")
+        hint = profile["summary"] if "summary" in profile else profile.get("use", "")
+        detail = f" ({hint})" if hint else ""
+        lines.append(f"- `{lane_name}`: Chrome, {label}{detail}, {profile['directory']} on this Mac")
     for key, remote in cfg.get("remotes", {}).items():
         rlabel = remote.get("label") or key
         if remote.get("desktop", True):
             lines.append(f"- `peekaboo-{key}`: native macOS desktop control of {rlabel} (other Mac, may be offline)")
+        details_map = remote.get("profile_details", {})
         for profile in remote.get("profiles", []):
-            lines.append(f"- `chrome-{key}-{profile}`: Chrome profile `{profile}` on {rlabel} (other Mac, may be offline)")
-    return "\n".join(lines)
+            info = details_map.get(profile)
+            if info:
+                plabel = info.get("label") or profile
+                phint = info["summary"] if "summary" in info else info.get("use", "")
+                pdetail = f" ({phint})" if phint else ""
+                pdir = info.get("directory")
+                where = f", {pdir} on the other Mac, may be offline" if pdir else f" on {rlabel} (other Mac, may be offline)"
+                lines.append(f"- `chrome-{key}-{profile}`: Chrome, {plabel}{pdetail}{where}")
+            else:
+                lines.append(f"- `chrome-{key}-{profile}`: Chrome profile `{profile}` on {rlabel} (other Mac, may be offline)")
+    return "\n".join(sorted(lines))
 
 
 def render_gemini_md(raw, cfg):
@@ -127,15 +138,15 @@ def render_gemini_md(raw, cfg):
         "## How they work\n"
         "You have full control of native macOS apps (`peekaboo*`) and real Chrome profiles (`chrome-*`).\n"
         "Happens automatically unless you change it:\n"
-        "- Native actions run in the background without focusing apps or moving the cursor; per-app locking lets agents work on different apps in parallel; idle Peekaboo stops after 10 min.\n"
+        "- Native actions run in the background without focusing apps or moving the cursor; per-app locking lets agents work on different apps in parallel; idle Peekaboo stops after 10 min; background `app launch` cold-starts via `open -g`.\n"
         "- Chrome lanes open in their own window behind the user's with a per-session tab group and inactive new tabs; browser output older than 24 h is pruned; nothing auto-closes tabs.\n"
         "- Other agents may use the same Chrome profile at the same time in their own windows; only touch your own tabs.\n"
-        "- CAPTCHA/2FA challenges trigger a macOS notification—never solve or bypass them; wait with `browser_wait_for` (up to 10 min) for the human to complete it in your visible window.\n"
+        "- CAPTCHA/2FA and macOS privacy (TCC) prompts trigger a macOS notification—never click Allow/Don't Allow or solve/bypass them; wait for the human (`browser_wait_for` up to 10 min for web).\n"
         "How to change it:\n"
-        "- Pass `foreground: true` on `peekaboo*` only when foreground input is needed; re-read fresh AX state (`inspect_ui`) before retrying an unconfirmed click.\n"
+        "- Pass `foreground: true` on `peekaboo*` only when foreground input is needed; restore minimized/off-screen windows by `window_id` (or `focus` in Stage Manager) before clicking, and re-read fresh AX state (`inspect_ui`) before retrying an unconfirmed click.\n"
         "- To help on a user's tab, ask them to drag it into your tab group (never closed by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
         "- Close what you open (`browser_tabs` close / `browser_close`); leave a tab open only if the user needs it and say which. If unsure which profile, call `chrome_profile_auth_status`.\n"
-        "- Lanes on another Mac may be offline—if unavailable, tell the user and don't keep retrying. Never send messages, emails, payments, or reveal credentials unless explicitly asked.\n"
+        "- Lanes on the other Mac may be offline—if unavailable, tell the user and don't keep retrying. Never send messages, emails, payments, or reveal credentials unless explicitly asked.\n"
         f"- If you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to {repo} for review; only do so if they agree.\n"
         f"{MD_END}\n"
     )

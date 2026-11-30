@@ -31,6 +31,7 @@ from settings import (
     atomic_write,
     lanes,
     load,
+    resolved_paths,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,7 +52,9 @@ RELEASE_ITEMS = (
 )
 
 
-def install_peekaboo(stage):
+def install_peekaboo(stage, paths):
+    if paths["peekaboo_cli"].is_file() and (paths["peekaboo_app"] / "Contents/Info.plist").is_file():
+        return
     if (PEEK / "peekaboo").is_file() and (APP / "Contents/Info.plist").is_file():
         return
     if PEEK.exists():
@@ -114,6 +117,16 @@ def stage_release(stage):
             )
         else:
             shutil.copy2(src, dst)
+    sha_file = ROOT / ".release-sha"
+    if sha_file.is_file():
+        shutil.copy2(sha_file, work / ".release-sha")
+    elif (ROOT / ".git").exists():
+        res = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            (work / ".release-sha").write_text(res.stdout.strip() + "\n")
     dest = RELEASES / release_id
     work.rename(dest)
     link = stage / "current-link"
@@ -176,10 +189,11 @@ def install_launchd_agent():
 
 def run(dry, auto_update=True):
     cfg = load(CONFIG if CONFIG.exists() else EXAMPLE)
+    paths = resolved_paths(cfg)
     repo = cfg.get("repo", DEFAULT_REPO)
     servers = lanes(cfg)
     changes = client_sync.plan(cfg, servers)
-    print(f"Peekaboo {PEEK_VERSION} (app and CLI) -> {PEEK}")
+    print(f"Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
     print(f"Patchright 1.64.3 and Playwright MCP 0.0.85 -> {DEPS}")
     print(f"Release symlink -> {CURRENT}")
     print(f"Launchers -> {BIN}\nConfiguration -> {CONFIG}")
@@ -200,7 +214,7 @@ def run(dry, auto_update=True):
     ) < 20:
         raise ValueError("Install Node.js 20+ and npm on PATH, then rerun")
     with tempfile.TemporaryDirectory(dir=DATA) as temp:
-        install_peekaboo(Path(temp))
+        install_peekaboo(Path(temp), paths)
         install_engines(Path(temp))
         stage_release(Path(temp))
     write_runtime(node, repo)
@@ -209,7 +223,7 @@ def run(dry, auto_update=True):
     client_sync.apply(changes)
     if auto_update:
         install_launchd_agent()
-    print(f"Open {APP}. Grant Peekaboo Accessibility and Screen Recording in System Settings, then reopen it.")
+    print(f"Open {paths['peekaboo_app']}. Grant Peekaboo Accessibility and Screen Recording in System Settings, then reopen it.")
     print(f"Install the Playwright Extension in each configured profile and use {BIN}/pair-chrome LANE_ID.")
     print("Restart MCP clients to load their server lists. Run ./doctor.sh from the checkout.")
 

@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from settings import APP, CHROME, DATA, DEFAULT_REPO, DEPS, PEEK, SRC, TOKENS, lanes, load
+from settings import CHROME, DATA, DEFAULT_REPO, DEPS, SRC, lanes, load, resolved_paths
 
 
 def python(script):
@@ -33,8 +33,12 @@ def run_pruner(*args):
 def run(kind, args):
     os.umask(0o077)
     cfg = load()
+    paths = resolved_paths(cfg)
     os.environ["MCL_REPO"] = cfg.get("repo", DEFAULT_REPO)
     os.environ["MCL_DATA_DIR"] = str(DATA)
+    os.environ["MCL_LOCK_DIR"] = str(paths["locks_dir"])
+    os.environ["MCL_MCP_CACHE_DIR"] = str(paths["mcp_cache_dir"])
+    os.environ["MCL_REMOTE_CACHE_DIR"] = str(paths["remote_cache_dir"])
     if kind == "remote":
         remote = cfg["remotes"][args[0]]
         if list(args) not in [s["args"] for s in lanes(cfg).values()]:
@@ -48,7 +52,7 @@ def run(kind, args):
     elif kind == "desktop" and not args:
         socket = Path.home() / "Library/Application Support/Peekaboo/bridge.sock"
         if not socket.is_socket():
-            subprocess.run(["/usr/bin/open", "-g", "-a", str(APP)], check=True)
+            subprocess.run(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=True)
             deadline = time.monotonic() + 8
             while not socket.is_socket() and time.monotonic() < deadline:
                 time.sleep(0.2)
@@ -56,7 +60,7 @@ def run(kind, args):
                 raise ValueError("Peekaboo bridge did not start. Open the installed app and check its permissions")
         run_pruner("peekaboo")
         child = [
-            str(PEEK / "peekaboo"), "mcp",
+            str(paths["peekaboo_cli"]), "mcp",
             "--bridge-socket", str(socket),
             "--allow-foreground", "--allow-temporary-clipboard",
         ]
@@ -74,7 +78,7 @@ def run(kind, args):
             AGENT_CHROME_PROFILE_USE_HINT=profile.get("use", ""),
         )
         env.pop("PLAYWRIGHT_MCP_EXTENSION_TOKEN", None)
-        token = TOKENS / directory
+        token = paths["tokens_dir"] / directory
         if token.exists():
             st = token.lstat()
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:

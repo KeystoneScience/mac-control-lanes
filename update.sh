@@ -153,6 +153,7 @@ if [ -L "$CURRENT_LINK" ] && [ -f "$CURRENT_LINK/.release-sha" ]; then
 fi
 
 if [ "$REMOTE_SHA" = "$CURRENT_SHA" ]; then
+    printf 'no change (already at %s)\n' "$SHORT_SHA"
     exit 0
 fi
 

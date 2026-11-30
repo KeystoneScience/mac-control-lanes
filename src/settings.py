@@ -27,6 +27,51 @@ HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
+PATH_KEYS = {
+    "peekaboo_cli",
+    "peekaboo_app",
+    "tokens_dir",
+    "locks_dir",
+    "mcp_cache_dir",
+    "remote_cache_dir",
+}
+
+
+def _check_abs_path(value, key):
+    if not isinstance(value, str) or not value or not Path(value).expanduser().is_absolute():
+        raise ValueError(f"paths.{key} must be an absolute path or start with ~/")
+
+
+def resolved_paths(cfg=None):
+    overrides = (cfg or {}).get("paths", {})
+    defaults = {
+        "peekaboo_cli": PEEK / "peekaboo",
+        "peekaboo_app": APP,
+        "tokens_dir": TOKENS,
+        "locks_dir": CONF / "locks",
+        "mcp_cache_dir": CONF / "mcp-cache",
+        "remote_cache_dir": HOME / ".cache/mac-control-lanes/remote-mcp",
+    }
+    out = {}
+    for key, default in defaults.items():
+        raw = overrides.get(key)
+        out[key] = Path(raw).expanduser() if raw else default
+    return out
+
+
+def desktop_lane(cfg):
+    prefix = cfg.get("local_prefix", "")
+    return f"peekaboo-{prefix}" if prefix else "peekaboo"
+
+
+def chrome_lane(cfg, key, profile):
+    custom = profile.get("lane", "")
+    if custom:
+        return custom
+    prefix = cfg.get("local_prefix", "")
+    return f"chrome-{prefix}-{key}" if prefix else f"chrome-{key}"
+
+
 def load(path=CONFIG):
     with path.open("rb") as stream:
         cfg = tomllib.load(stream)
@@ -35,6 +80,16 @@ def load(path=CONFIG):
     repo = cfg.get("repo", DEFAULT_REPO)
     if not isinstance(repo, str) or not REPO.fullmatch(repo):
         raise ValueError("repo must be in owner/name format")
+    local_prefix = cfg.get("local_prefix", "")
+    if not isinstance(local_prefix, str) or (local_prefix and not ID.fullmatch(local_prefix)):
+        raise ValueError("local_prefix must be a lowercase identifier")
+    paths_cfg = cfg.get("paths", {})
+    if not isinstance(paths_cfg, dict):
+        raise ValueError("paths must be a table")
+    for pkey, pval in paths_cfg.items():
+        if pkey not in PATH_KEYS:
+            raise ValueError(f"Unknown paths key: {pkey}")
+        _check_abs_path(pval, pkey)
     seen = set()
     for key, profile in cfg.get("profiles", {}).items():
         folder = profile["directory"]
@@ -43,9 +98,12 @@ def load(path=CONFIG):
         if folder in seen:
             raise ValueError(f"Duplicate Chrome directory: {folder}")
         seen.add(folder)
-        for field in ("label", "account", "use"):
+        for field in ("label", "account", "use", "summary"):
             if not isinstance(profile.get(field, ""), str):
                 raise ValueError(f"{key}.{field} must be a string")
+        lane = profile.get("lane", "")
+        if not isinstance(lane, str) or (lane and not ID.fullmatch(lane)):
+            raise ValueError(f"{key}.lane must be a lowercase identifier")
     for key, remote in cfg.get("remotes", {}).items():
         if not ID.fullmatch(key) or not HOST.fullmatch(remote["ssh_host"]):
             raise ValueError("Remote host must be a valid SSH config alias")
@@ -54,6 +112,18 @@ def load(path=CONFIG):
         profiles = remote.get("profiles", [])
         if not isinstance(profiles, list) or not all(ID.fullmatch(p) for p in profiles):
             raise ValueError("Remote profiles must be a list of lane IDs")
+        details = remote.get("profile_details", {})
+        if not isinstance(details, dict):
+            raise ValueError("Remote profile_details must be a table")
+        for pkey, info in details.items():
+            if not ID.fullmatch(pkey) or not isinstance(info, dict):
+                raise ValueError("Invalid remote profile_details entry")
+            pdir = info.get("directory", "")
+            if pdir and (not isinstance(pdir, str) or not re.fullmatch(r"Default|Profile [0-9]+", pdir)):
+                raise ValueError(f"Invalid remote profile directory for {pkey}")
+            for field in ("label", "use", "summary"):
+                if not isinstance(info.get(field, ""), str):
+                    raise ValueError(f"remotes.{key}.profile_details.{pkey}.{field} must be a string")
         timeout = remote.get("timeout", 10)
         if type(timeout) is not int or not 1 <= timeout <= 60:
             raise ValueError("SSH timeout must be 1 through 60 seconds")
@@ -68,9 +138,9 @@ def lanes(cfg):
             raise ValueError(f"Duplicate server name: {name}")
         result[name] = {"command": str(BIN / program), "args": list(args)}
 
-    add("peekaboo", "agent-desktop-mcp")
-    for key in cfg.get("profiles", {}):
-        add(f"chrome-{key}", "agent-chrome-mcp", key)
+    add(desktop_lane(cfg), "agent-desktop-mcp")
+    for key, profile in cfg.get("profiles", {}).items():
+        add(chrome_lane(cfg, key, profile), "agent-chrome-mcp", key)
     for key, remote in cfg.get("remotes", {}).items():
         if remote.get("desktop", True):
             add(f"peekaboo-{key}", "agent-remote-mcp", key, "desktop")

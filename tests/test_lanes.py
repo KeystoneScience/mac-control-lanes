@@ -120,6 +120,47 @@ class LanesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings.load(self.config)
 
+    def test_custom_lane_names_and_paths(self):
+        custom = self.home / "custom.toml"
+        custom.write_text(
+            'engine = "patchright"\n'
+            'local_prefix = "local"\n'
+            '[paths]\n'
+            'tokens_dir = "~/.config/legacy/chrome-tokens"\n'
+            'peekaboo_app = "/Applications/Peekaboo.app"\n'
+            '[profiles.personal]\n'
+            'directory = "Profile 10"\n'
+            'label = "Primary"\n'
+            'lane = "chrome-custom"\n'
+            'summary = ""\n'
+            '[profiles.work]\n'
+            'directory = "Profile 11"\n'
+            'label = "Work"\n'
+            'summary = "work tasks"\n'
+            '[remotes.desk]\n'
+            'ssh_host = "desk"\n'
+            'label = "Desk Mac"\n'
+            'profiles = ["personal"]\n'
+            '[remotes.desk.profile_details.personal]\n'
+            'directory = "Profile 12"\n'
+            'label = "Primary"\n'
+        )
+        cfg = settings.load(custom)
+        servers = settings.lanes(cfg)
+        self.assertIn("peekaboo-local", servers)
+        self.assertIn("chrome-custom", servers)
+        self.assertEqual(servers["chrome-custom"]["args"], ["personal"])
+        self.assertIn("chrome-local-work", servers)
+        self.assertEqual(servers["chrome-local-work"]["args"], ["work"])
+        md = client_sync.render_gemini_md(b"", cfg).decode()
+        self.assertIn("- `peekaboo-local`:", md)
+        self.assertIn("- `chrome-custom`: Chrome, Primary, Profile 10 on this Mac", md)
+        self.assertIn("- `chrome-local-work`: Chrome, Work (work tasks), Profile 11 on this Mac", md)
+        self.assertIn("- `chrome-desk-personal`: Chrome, Primary, Profile 12 on the other Mac, may be offline", md)
+        paths = settings.resolved_paths(cfg)
+        self.assertEqual(paths["peekaboo_app"], Path("/Applications/Peekaboo.app"))
+        self.assertEqual(paths["tokens_dir"], Path("~/.config/legacy/chrome-tokens").expanduser())
+
     def test_profile_status_outside_lock_and_instructions(self):
         data = self.home / "user data #fixture"
         profile = data / "Default"

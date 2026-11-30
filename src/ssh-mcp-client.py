@@ -37,7 +37,7 @@ import time
 
 INIT_WAIT = 5.0           # no cache: how long initialize waits for a live handshake
 RETRY_AFTER = 5.0         # after a failure, calls this soon fail immediately
-CACHE_DIR = os.path.expanduser("~/.cache/mac-control-lanes/remote-mcp")
+CACHE_DIR = os.path.expanduser(os.environ.get("MCL_REMOTE_CACHE_DIR") or "~/.cache/mac-control-lanes/remote-mcp")
 SSH = os.environ.get("AGENT_REMOTE_SSH_TEST_BINARY") or "/usr/bin/ssh"   # test hook only
 NETWORK_ERRORS = (
     "timed out", "no route to host", "could not resolve", "connection refused",

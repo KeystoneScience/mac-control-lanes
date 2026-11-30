@@ -6,7 +6,6 @@ import sys
 
 import client_sync
 from settings import (
-    APP,
     BIN,
     CHROME,
     CONFIG,
@@ -15,11 +14,10 @@ from settings import (
     DEPS,
     HOME,
     LAUNCHD_PLIST,
-    PEEK,
     PEEK_VERSION,
-    TOKENS,
     lanes,
     load,
+    resolved_paths,
 )
 
 
@@ -31,9 +29,11 @@ def main():
         if not ok:
             failures.append(description)
 
+    cfg = load() if CONFIG.is_file() else {}
+    paths = resolved_paths(cfg)
     check(sys.platform == "darwin", "macOS host")
     check(
-        os.access(PEEK / "peekaboo", os.X_OK) and (APP / "Contents/Info.plist").exists(),
+        os.access(paths["peekaboo_cli"], os.X_OK) and (paths["peekaboo_app"] / "Contents/Info.plist").exists(),
         f"Pinned Peekaboo {PEEK_VERSION} CLI and bridge app",
     )
     check(
@@ -53,12 +53,11 @@ def main():
         check(os.access(BIN / exe, os.X_OK), exe)
     check(CONFIG.is_file(), "User configuration")
     if CONFIG.is_file():
-        cfg = load()
         for key, row in cfg.get("profiles", {}).items():
             check((CHROME / row["directory"]).is_dir(), f"{key} profile exists")
             extensions = CHROME / row["directory"] / "Extensions" / "mmlmfjhmonkocbjadbfplnigmagldckm"
             check(any(extensions.glob("*/manifest.json")), f"{key} Playwright Extension files present")
-            path = TOKENS / row["directory"]
+            path = paths["tokens_dir"] / row["directory"]
             if path.exists() or path.is_symlink():
                 info = path.lstat()
                 check(
