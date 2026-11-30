@@ -311,6 +311,99 @@ class OnboardingTest(unittest.TestCase):
         self.assertTrue(any(c[:3] == ["/usr/bin/open", "-g", "-a"] for c in calls))
         self.assertIn("Grant Peekaboo Accessibility and Screen Recording", buf.getvalue())
 
+    def test_ensure_peekaboo_permissions_no_wait_returns_false_without_polling(self):
+        calls = []
+
+        def fake_runner(cmd, **kwargs):
+            calls.append(cmd)
+            if "permissions" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "success": True,
+                            "data": {
+                                "permissions": [
+                                    {"name": "Accessibility", "isGranted": True},
+                                    {"name": "Screen Recording", "isGranted": False},
+                                ]
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        paths = {"peekaboo_cli": Path("/fake/peekaboo"), "peekaboo_app": Path("/fake/Peekaboo.app")}
+        with patch.object(install_mod, "HOME", self.home):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                ok = install_mod.ensure_peekaboo_permissions(paths, runner=fake_runner, sleep_fn=lambda _: None, wait=False)
+
+        self.assertFalse(ok)
+        self.assertFalse(any(install_mod.ACCESSIBILITY_PANE in c for c in calls))
+        self.assertTrue(any(install_mod.SCREEN_RECORDING_PANE in c for c in calls))
+        self.assertIn("WAIT", buf.getvalue())
+        self.assertIn("Screen Recording", buf.getvalue())
+
+    def test_detect_profiles_noninteractive_use_id_and_skip_flags(self):
+        local_state = self._write_fake_local_state()
+        config_path = self.home / "config.toml"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = detect_profiles.main(
+                [
+                    "--yes",
+                    "--config",
+                    str(config_path),
+                    "--local-state",
+                    str(local_state),
+                    "--id",
+                    "Default=personal",
+                    "--use",
+                    "Default=Personal shopping, email",
+                    "--id",
+                    "Profile 2=work",
+                    "--use",
+                    "work=Acme work email and docs",
+                    "--skip",
+                    "Profile 10",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cfg = settings.load(config_path)
+        self.assertEqual(set(cfg["profiles"].keys()), {"personal", "work"})
+        self.assertEqual(cfg["profiles"]["personal"]["directory"], "Default")
+        self.assertEqual(cfg["profiles"]["personal"]["use"], "Personal shopping, email")
+        self.assertEqual(cfg["profiles"]["work"]["directory"], "Profile 2")
+        self.assertEqual(cfg["profiles"]["work"]["use"], "Acme work email and docs")
+
+        # Invalid format, unknown profile, invalid ID, and duplicate ID all raise ValueError.
+        with self.assertRaises(ValueError):
+            detect_profiles.main(["--dry-run", "--local-state", str(local_state), "--use", "missing-equals"])
+        with self.assertRaises(ValueError):
+            detect_profiles.main(["--dry-run", "--local-state", str(local_state), "--use", "Profile 99=Nope"])
+        with self.assertRaises(ValueError):
+            detect_profiles.main(["--dry-run", "--local-state", str(local_state), "--id", "Default=Bad_ID"])
+        with self.assertRaises(ValueError):
+            detect_profiles.main(
+                ["--dry-run", "--local-state", str(local_state), "--id", "Default=same", "--id", "Profile 2=same"]
+            )
+        # Explicit ID colliding with an existing profile in config.toml raises ValueError.
+        with self.assertRaises(ValueError):
+            detect_profiles.main(
+                [
+                    "--dry-run",
+                    "--config",
+                    str(config_path),
+                    "--local-state",
+                    str(local_state),
+                    "--id",
+                    "Profile 10=personal",
+                ]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

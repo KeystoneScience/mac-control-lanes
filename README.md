@@ -1,3 +1,5 @@
+Agents: follow [AGENTS.md](AGENTS.md)
+
 # Mac Control Lanes
 
 Give multiple MCP clients named access to your Mac desktop and to individual, signed-in Google Chrome profiles. A *lane* is one target with coordinated locking. Claude Code, Codex, Gemini CLI, Antigravity and Claude Desktop can all use the same launchers. A second Mac over SSH is optional.

@@ -1,0 +1,84 @@
+# Agent Setup Runbook — Mac Control Lanes
+
+When a user pastes this repo URL and asks you to set it up, execute steps 1–6 in order. Keep messages short, batch questions, and never print or commit pairing tokens, keys, or credentials.
+
+## 1. Clone and check prerequisites
+
+If not already inside a checkout of this repo, clone it:
+
+```sh
+git clone https://github.com/TheMakerOfWorlds/mac-control-lanes.git ~/mac-control-lanes
+cd ~/mac-control-lanes
+```
+
+Check prerequisites in one shell command:
+- macOS 15+ (`sw_vers -productVersion`)
+- Python 3.11+ (`./python.sh --version`)
+- Node.js 20+ and npm (`node -v && npm -v`)
+- Google Chrome (`test -d "/Applications/Google Chrome.app"`)
+
+If anything is missing and `brew` is on `PATH`, install it (`brew install python@3.12 node` and/or `brew install --cask google-chrome`) and re-verify. If `brew` is absent or macOS < 15, tell the user what is missing and stop.
+
+## 2. Peekaboo and macOS Privacy toggles
+
+Install Peekaboo and check Accessibility + Screen Recording permissions without blocking:
+
+```sh
+./install.sh --peekaboo-only --no-wait
+```
+
+- Exit `0`: both permissions are already granted — proceed to Step 3.
+- Exit `2`: Peekaboo is installed and System Settings has been opened to the missing Privacy pane(s). Tell the user in **one short message** exactly which two toggles to flip on for **Peekaboo** (**Accessibility** and **Screen & System Audio Recording**) and which System Settings pane opened (`Privacy & Security → Accessibility` and `Screen & System Audio Recording`).
+- Then poll until both are granted (`./install.sh --peekaboo-only`), or—if your harness only delivers messages at turn end—wait for the user's reply and re-run `./install.sh --peekaboo-only --no-wait`.
+
+## 3. Detect Chrome profiles and ask their purpose
+
+Run read-only profile detection (never launches Chrome or touches profile data):
+
+```sh
+./python.sh src/detect-profiles.py --dry-run
+```
+
+Ask the user in **one batched question** what each detected Chrome profile is for, proposing a short lowercase lane ID (`^[a-z][a-z0-9-]{0,31}$`) and a sensible default `use` hint inferred from the profile label, account name, and email domain (e.g., `personal` — "Personal shopping, email"; `work` — "Work email, docs"). Let them confirm, edit, or skip profiles.
+
+Write their answers non-interactively to `~/.config/mac-control-lanes/config.toml` (mode `0600`):
+
+```sh
+./python.sh src/detect-profiles.py --yes \
+  --id 'Default=personal' --use 'Default=Personal shopping, email' \
+  --id 'Profile 1=work' --use 'Profile 1=Work email, docs'
+```
+
+Use `--skip 'Profile N'` for any profile the user wants excluded. For profiles already present in `~/.config/mac-control-lanes/config.toml`, edit their `use` lines directly without overwriting other sections.
+
+## 4. Run the rest of the installer and verify
+
+Warn the user briefly if any profile still needs the Playwright Extension or pairing token (automated bootstrapping via Peekaboo takes over the screen for ~1 min per profile), then run:
+
+```sh
+./install.sh
+```
+
+This installs Patchright 1.64.3 and Playwright MCP 0.0.85, stages `~/.local/share/mac-control-lanes/current`, writes launchers in `~/.local/share/mac-control-lanes/bin/`, merges MCP registrations for detected clients (with mode-`0600` backups in `~/.config/mac-control-lanes/backups/`), installs the launchd auto-updater (`com.mac-control-lanes.autoupdate`), bootstraps Chrome profiles, and runs `./doctor.sh`. Pass `--no-auto-update` only if the user opted out.
+
+Fix failures yourself where possible:
+- **Peekaboo bridge socket missing:** run `open -g -a "$HOME/.local/share/mac-control-lanes/peekaboo-4.9.10/Peekaboo.app"` and re-run `./doctor.sh`.
+- **Automated Chrome pairing failed for `<id>`:** retry once with `"$HOME/.local/share/mac-control-lanes/bin/bootstrap-chrome" <id>`. If it still fails, give the user the manual fallback: `"$HOME/.local/share/mac-control-lanes/bin/pair-chrome" <id>` (token copied from `chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html`).
+- **Nonstandard MCP client path:** add it under `[client_paths]` in `~/.config/mac-control-lanes/config.toml` and re-run `./install.sh --skip-chrome-bootstrap`.
+
+## 5. Optional second Mac (SSH lanes)
+
+Ask the user whether they have a second Mac to control over SSH. If yes:
+1. Verify non-interactive SSH works: `ssh -o BatchMode=yes <alias> true` (configure the host alias in `~/.ssh/config` if needed).
+2. Confirm `mac-control-lanes` is installed and paired on the second Mac.
+3. Add a `[remotes.<id>]` block to `~/.config/mac-control-lanes/config.toml` (`ssh_host`, `label`, `timeout`, `desktop`, `profiles` — see `config.example.toml`).
+4. Re-run `./install.sh --skip-chrome-bootstrap` and `./doctor.sh`.
+
+## 6. Finish with a 5-line summary
+
+Reply with a concise **5-line summary**:
+1. Configured lanes (`peekaboo`, `chrome-<id>`, and any remote lanes) and what each is for.
+2. Reminder to restart MCP clients (Claude Code, Codex, Gemini CLI, Antigravity, Claude Desktop) to load the registered servers.
+3. Auto-update behavior: `com.mac-control-lanes.autoupdate` checks `origin/main` every 6 hours and at login, runs tests in staging, swaps `current`, verifies with `doctor.sh`, and rolls back on failure (manual update: `~/.local/share/mac-control-lanes/current/update.sh`).
+4. Health check command: `~/.local/share/mac-control-lanes/current/doctor.sh`.
+5. Bugs and PRs: report issues or open a PR against `TheMakerOfWorlds/mac-control-lanes` (see `CONTRIBUTING.md`).

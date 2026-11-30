@@ -118,6 +118,72 @@ def _format_profile_table(profile):
     return "\n".join(lines) + "\n"
 
 
+def _parse_mapping(items, flag_name):
+    mapping = {}
+    for raw in items or ():
+        if "=" not in raw:
+            raise ValueError(f"{flag_name} must be in KEY=VALUE format: {raw!r}")
+        key, value = raw.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key or not value:
+            raise ValueError(f"{flag_name} requires non-empty KEY and VALUE: {raw!r}")
+        mapping[key] = value
+    return mapping
+
+
+def apply_overrides(detected, use_map=None, id_map=None, skip_keys=None):
+    """Apply --skip, --id, and --use overrides to detected profile records."""
+    use_map = dict(use_map or {})
+    id_map = dict(id_map or {})
+    skip_set = {k.strip() for k in (skip_keys or ()) if k and k.strip()}
+
+    def _find_match(profiles, key):
+        for idx, p in enumerate(profiles):
+            if p["directory"] == key:
+                return idx
+        for idx, p in enumerate(profiles):
+            if p["id"] == key:
+                return idx
+        return None
+
+    filtered = []
+    matched_skips = set()
+    for p in detected:
+        if p["directory"] in skip_set or p["id"] in skip_set:
+            if p["directory"] in skip_set:
+                matched_skips.add(p["directory"])
+            if p["id"] in skip_set:
+                matched_skips.add(p["id"])
+            continue
+        filtered.append(dict(p))
+
+    unknown_skips = skip_set - matched_skips
+    if unknown_skips:
+        raise ValueError(f"Unknown profile for --skip: {', '.join(sorted(unknown_skips))}")
+
+    explicit_ids = set()
+    for key, new_id in id_map.items():
+        if not ID.fullmatch(new_id):
+            raise ValueError(f"Invalid lane ID for --id ({key}): {new_id!r}")
+        idx = _find_match(filtered, key)
+        if idx is None:
+            raise ValueError(f"Unknown profile for --id: {key}")
+        if new_id in explicit_ids:
+            raise ValueError(f"Duplicate lane ID in --id: {new_id}")
+        explicit_ids.add(new_id)
+        filtered[idx]["id"] = new_id
+        filtered[idx]["_explicit_id"] = True
+
+    for key, use_text in use_map.items():
+        idx = _find_match(filtered, key)
+        if idx is None:
+            raise ValueError(f"Unknown profile for --use: {key}")
+        filtered[idx]["use"] = use_text
+
+    return filtered
+
+
 def render_config_update(detected, existing_text=None):
     """Merge newly detected profiles into existing config.toml text (or create fresh).
 
@@ -136,8 +202,15 @@ def render_config_update(detected, existing_text=None):
     for item in detected:
         if item["directory"] in existing_dirs:
             continue
-        lane_id = _unique_id(item["id"], used_ids)
-        added.append({**item, "id": lane_id})
+        if item.get("_explicit_id"):
+            if item["id"] in used_ids:
+                raise ValueError(f"Lane ID already in use: {item['id']}")
+            lane_id = item["id"]
+            used_ids.add(lane_id)
+        else:
+            lane_id = _unique_id(item["id"], used_ids)
+        clean = {k: v for k, v in item.items() if k != "_explicit_id"}
+        added.append({**clean, "id": lane_id})
         existing_dirs.add(item["directory"])
 
     if not added:
@@ -189,12 +262,44 @@ def main(argv=None):
     parser.add_argument("--yes", action="store_true", help="Write detected profiles without prompting")
     parser.add_argument("--config", type=Path, default=CONFIG, help="Path to config.toml")
     parser.add_argument("--local-state", type=Path, default=None, help="Path to Chrome Local State JSON")
+    parser.add_argument(
+        "--use",
+        action="append",
+        default=[],
+        metavar="DIR=TEXT",
+        help="Set the `use` description for a profile (match by Chrome directory or lane ID; repeatable)",
+    )
+    parser.add_argument(
+        "--id",
+        action="append",
+        default=[],
+        metavar="DIR=ID",
+        help="Set the short lane ID for a profile (match by Chrome directory or lane ID; repeatable)",
+    )
+    parser.add_argument(
+        "--skip",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Skip a detected profile (match by Chrome directory or lane ID; repeatable)",
+    )
     args = parser.parse_args(argv)
 
     detected = detect_profiles(args.local_state)
     if not detected:
         print("No Google Chrome profiles found in Local State.")
         return 0
+
+    if args.use or args.id or args.skip:
+        detected = apply_overrides(
+            detected,
+            use_map=_parse_mapping(args.use, "--use"),
+            id_map=_parse_mapping(args.id, "--id"),
+            skip_keys=args.skip,
+        )
+        if not detected:
+            print("All detected Chrome profiles were skipped.")
+            return 0
 
     existing_text = args.config.read_text(encoding="utf-8") if args.config.is_file() else None
     added, rendered = render_config_update(detected, existing_text)

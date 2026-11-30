@@ -121,17 +121,27 @@ def check_peekaboo_permissions(paths, runner=subprocess.run):
     return (by_name.get("accessibility", False), by_name.get("screen recording", False))
 
 
-def ensure_peekaboo_permissions(paths, runner=subprocess.run, sleep_fn=time.sleep, poll_interval=2.0):
-    """Open Peekaboo, deep-link missing Privacy panes, and poll until granted."""
+def ensure_peekaboo_permissions(paths, runner=subprocess.run, sleep_fn=time.sleep, poll_interval=2.0, wait=True):
+    """Open Peekaboo, deep-link missing Privacy panes, and optionally poll until granted."""
     open_peekaboo_app(paths, runner=runner, sleep_fn=sleep_fn)
     acc_ok, scr_ok = check_peekaboo_permissions(paths, runner=runner)
     if acc_ok and scr_ok:
         print("OK   Peekaboo permissions granted (Accessibility, Screen Recording)")
-        return
+        return True
+    missing = []
     if not acc_ok:
+        missing.append("Accessibility")
         runner(["/usr/bin/open", ACCESSIBILITY_PANE], check=False)
     if not scr_ok:
+        missing.append("Screen Recording")
         runner(["/usr/bin/open", SCREEN_RECORDING_PANE], check=False)
+    if not wait:
+        print(
+            f"WAIT Grant Peekaboo {', '.join(missing)} in System Settings "
+            "(Privacy & Security -> Accessibility / Screen & System Audio Recording).",
+            flush=True,
+        )
+        return False
     print(
         "Grant Peekaboo Accessibility and Screen Recording in System Settings "
         "(waiting until granted; press Ctrl-C to stop)...",
@@ -141,6 +151,7 @@ def ensure_peekaboo_permissions(paths, runner=subprocess.run, sleep_fn=time.slee
         sleep_fn(poll_interval)
         acc_ok, scr_ok = check_peekaboo_permissions(paths, runner=runner)
     print("OK   Peekaboo permissions granted (Accessibility, Screen Recording)")
+    return True
 
 
 def install_engines(stage):
@@ -274,7 +285,7 @@ def _prompt_detect_profiles(detect_mod):
         atomic_write(CONFIG, EXAMPLE.read_bytes())
 
 
-def run(dry, auto_update=True, skip_chrome_bootstrap=False):
+def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False, no_wait=False):
     cfg = load(CONFIG if CONFIG.exists() else EXAMPLE)
     paths = resolved_paths(cfg)
     repo = cfg.get("repo", DEFAULT_REPO)
@@ -284,6 +295,16 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False):
 
     print(f"1. Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
     print("2. Peekaboo permissions -> Accessibility & Screen Recording")
+    if peekaboo_only:
+        if dry:
+            print("Dry run complete. No changes made.")
+            return 0
+        if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 15:
+            raise ValueError("Peekaboo requires macOS 15 or newer")
+        with tempfile.TemporaryDirectory(dir=DATA) as temp:
+            install_peekaboo(Path(temp), paths)
+        granted = ensure_peekaboo_permissions(paths, wait=not no_wait)
+        return 0 if granted else 2
     try:
         existing_text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else None
         new_profiles, _ = detect_mod.render_config_update(detect_mod.detect_profiles(), existing_text)
@@ -352,6 +373,7 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False):
     print("\nRunning doctor checks...")
     doctor.main()
     print("Restart MCP clients to load their server lists.")
+    return 0
 
 
 if __name__ == "__main__":
@@ -363,15 +385,38 @@ if __name__ == "__main__":
         action="store_true",
         help="Skip automated Playwright Extension installation and pairing via Peekaboo",
     )
+    parser.add_argument(
+        "--peekaboo-only",
+        action="store_true",
+        help="Install Peekaboo and check/open macOS Privacy panes, then stop before Chrome setup",
+    )
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="With --peekaboo-only, exit 2 instead of polling if permissions are still missing",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if args.dry_run:
-            run(True, auto_update=not args.no_auto_update, skip_chrome_bootstrap=args.skip_chrome_bootstrap)
+            rc = run(
+                True,
+                auto_update=not args.no_auto_update,
+                skip_chrome_bootstrap=args.skip_chrome_bootstrap,
+                peekaboo_only=args.peekaboo_only,
+                no_wait=args.no_wait,
+            )
         else:
             DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
             with (DATA / ".install.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                run(False, auto_update=not args.no_auto_update, skip_chrome_bootstrap=args.skip_chrome_bootstrap)
+                rc = run(
+                    False,
+                    auto_update=not args.no_auto_update,
+                    skip_chrome_bootstrap=args.skip_chrome_bootstrap,
+                    peekaboo_only=args.peekaboo_only,
+                    no_wait=args.no_wait,
+                )
+        raise SystemExit(rc or 0)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error))
