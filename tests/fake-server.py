@@ -23,7 +23,7 @@ for line in sys.stdin:
         if args.get("record"):
             with Path(args["record"]).open("a") as stream:
                 stream.write("end\n")
-        result = {"content": [{"type": "text", "text": "fixture complete"}]}
+        result = {"content": [{"type": "text", "text": args.get("text", "fixture complete")}]}
     else:
         result = {}
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)

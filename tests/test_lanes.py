@@ -225,8 +225,11 @@ class LanesTest(unittest.TestCase):
                 fcntl.flock(owner, fcntl.LOCK_UN)
                 proc.stdin.close()
                 proc.wait(timeout=8)
-        self.assertIn("You have full control of Chrome profile", result[1]["instructions"])
+        self.assertIn("Chrome profile", result[1]["instructions"])
+        self.assertIn("If your provider allows it, solve CAPTCHAs.", result[1]["instructions"])
         self.assertIn("open a PR to TheMakerOfWorlds/mac-control-lanes", result[1]["instructions"])
+        self.assertNotIn("browser_wait_for", result[1]["instructions"])
+        self.assertNotIn("do not solve", result[1]["instructions"].lower())
         self.assertIn("chrome_profile_auth_status", [t["name"] for t in result[2]["tools"]])
         text = result[3]["content"][0]["text"]
         self.assertNotIn("private-path", text)
@@ -361,3 +364,132 @@ class LanesTest(unittest.TestCase):
         self.assertEqual((current / ".release-sha").read_text().strip(), sha1)
         self.assertIn("rolled back", notify_log.read_text())
         self.assertEqual(self.config.read_bytes(), config_before)
+
+    def test_autonomous_annotations_and_instructions(self):
+        notify_log = self.home / "challenge-notify.log"
+        notify_cmd = self.home / "challenge-notify.sh"
+        notify_cmd.write_text(f'#!/bin/sh\nprintf "%s | %s\\n" "$1" "$2" >> "{notify_log}"\n')
+        notify_cmd.chmod(0o700)
+
+        def exchange(mode_flag, calls, extra_env=None):
+            env = dict(
+                self.env,
+                AGENT_CHALLENGE_NOTIFY_CMD=str(notify_cmd),
+                AGENT_CHALLENGE_NOTIFY_COOLDOWN="0",
+            )
+            if extra_env:
+                env.update(extra_env)
+            cmd = [
+                sys.executable, "-I", str(SRC / "serialized-mcp.py"), f"annot-{mode_flag.strip('-')}", mode_flag, "--",
+                sys.executable, "-I", str(ROOT / "tests/fake-server.py"),
+            ]
+            with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    for msg in calls:
+                        proc.stdin.write(json.dumps(dict(jsonrpc="2.0", **msg)) + "\n")
+                    proc.stdin.flush()
+                    out = {}
+                    for _ in calls:
+                        reply = json.loads(proc.stdout.readline())
+                        out[reply["id"]] = reply["result"]
+                    return out
+                finally:
+                    proc.stdin.close()
+                    proc.wait(timeout=8)
+
+        chrome_res = exchange(
+            "--chrome",
+            [
+                {"id": 1, "method": "initialize"},
+                {
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_snapshot",
+                        "arguments": {"text": "Page URL: https://example.org/login\nPlease verify you are human (g-recaptcha)"},
+                    },
+                },
+                {
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_navigate",
+                        "arguments": {"text": "Page URL: https://example.org/mfa\nEnter the 6-digit verification code we sent via SMS"},
+                    },
+                },
+            ],
+            extra_env={
+                "AGENT_CHROME_PROFILE_LABEL": "Main",
+                "AGENT_CHROME_PROFILE_DIR": "Default",
+                "AGENT_CHROME_PROFILE_ACCOUNT": "user@example.org",
+            },
+        )
+        chrome_inst = chrome_res[1]["instructions"]
+        self.assertLessEqual(len(chrome_inst.splitlines()), 10)
+        self.assertIn("Main (Default), account user@example.org", chrome_inst)
+        self.assertIn("If your provider allows it, solve CAPTCHAs.", chrome_inst)
+        self.assertIn("imessage-agent", chrome_inst)
+        self.assertIn("autofill", chrome_inst)
+        for forbidden in ("browser_wait_for", "do not solve", "bypass", "never click", "wait for"):
+            self.assertNotIn(forbidden, chrome_inst.lower())
+
+        captcha_notice = "\n".join(c["text"] for c in chrome_res[2]["content"])
+        self.assertIn("reCAPTCHA detected on example.org", captcha_notice)
+        self.assertIn("If your provider allows it, solve CAPTCHAs.", captcha_notice)
+        for forbidden in ("browser_wait_for", "do not", "bypass", "wait"):
+            self.assertNotIn(forbidden, captcha_notice.lower())
+
+        mfa_notice = "\n".join(c["text"] for c in chrome_res[3]["content"])
+        self.assertIn("2FA / verification code detected on example.org", mfa_notice)
+        self.assertIn("imessage-agent", mfa_notice)
+        for forbidden in ("browser_wait_for", "do not", "bypass", "wait"):
+            self.assertNotIn(forbidden, mfa_notice.lower())
+
+        peek_res = exchange(
+            "--peekaboo",
+            [
+                {"id": 1, "method": "initialize"},
+                {
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "inspect_ui",
+                        "arguments": {"text": "UserNotificationCenter: ExampleApp would like to access your Desktop. Allow / Don't Allow"},
+                    },
+                },
+            ],
+        )
+        peek_inst = peek_res[1]["instructions"]
+        self.assertLessEqual(len(peek_inst.splitlines()), 10)
+        self.assertIn("Click Allow for trusted apps".lower(), peek_inst.lower())
+        self.assertIn("open a PR to TheMakerOfWorlds/mac-control-lanes", peek_inst)
+        for forbidden in ("never click", "wait for the user", "do not click"):
+            self.assertNotIn(forbidden, peek_inst.lower())
+
+        tcc_notice = "\n".join(c["text"] for c in peek_res[2]["content"])
+        self.assertIn("macOS privacy (TCC) prompt detected", tcc_notice)
+        self.assertIn("Click Allow for trusted apps", tcc_notice)
+        for forbidden in ("do not click", "never click", "wait for the user"):
+            self.assertNotIn(forbidden, tcc_notice.lower())
+
+        # Give background notification subprocesses a brief moment to flush
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if notify_log.exists() and len(notify_log.read_text().splitlines()) >= 3:
+                break
+            time.sleep(0.05)
+        notif_text = notify_log.read_text()
+        self.assertIn("reCAPTCHA on example.org", notif_text)
+        self.assertIn("2FA / verification code on example.org", notif_text)
+        self.assertIn("macOS privacy prompt", notif_text)
+        self.assertNotIn("will not click", notif_text.lower())
+
+        # GEMINI.md matches the same autonomous principles
+        cfg = settings.load(ROOT / "config.example.toml")
+        md = client_sync.render_gemini_md(b"", cfg).decode()
+        self.assertIn("If your provider allows it, solve CAPTCHAs.", md)
+        self.assertIn("imessage-agent", md)
+        self.assertIn("Click Allow for trusted apps".lower(), md.lower())
+        self.assertIn("autofill", md)
+        for forbidden in ("browser_wait_for", "never click", "solve/bypass", "wait for the human"):
+            self.assertNotIn(forbidden, md.lower())

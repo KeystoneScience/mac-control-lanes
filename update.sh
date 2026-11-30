@@ -200,6 +200,16 @@ fi
 # Atomically swap `current` to the new release, keeping the previous release intact.
 atomic_symlink "$STAGE_DIR" "$CURRENT_LINK"
 
+# Refresh managed GEMINI.md instruction blocks (preserving user rules, with 0600 backups).
+if [ -f "$CONFIG_DIR/config.toml" ]; then
+    MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$PY" -I -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import client_sync, settings
+client_sync.sync_gemini_md(settings.load())
+' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE" || true
+fi
+
 # Verify with doctor.sh; automatically roll back on any failure.
 DOCTOR_CMD="${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}"
 if ! MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$DOCTOR_CMD" >/dev/null 2>>"$LOG_FILE"; then

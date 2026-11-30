@@ -7,9 +7,21 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 - **Unified native control (`peekaboo`):** One full-capability desktop lane per Mac. Targeted actions run in the background without focusing apps or moving the cursor; pass `foreground: true` only when foreground input is needed. Per-app locking lets parallel agents work on different apps simultaneously; idle Peekaboo stops after 10 minutes and restarts lazily.
 - **Concurrent real Chrome profiles (`chrome-<id>`):** Each session opens in its own normal Chrome window behind the user's with a per-session tab group and inactive new tabs (no focus steal). Multiple agents can share the same profile concurrently in separate windows.
 - **Lazy start:** MCP `initialize`, `tools/list`, and `ping` are answered from a per-lane cache with zero spawned Node or Peekaboo processes until the first tool call.
-- **Automatic CAPTCHA/2FA handoff:** Challenges detected on navigate/snapshot send a macOS notification and instruct the agent to wait with `browser_wait_for` (up to 10 min) rather than bypassing them.
+- **Autonomous challenge & prompt handling:** CAPTCHA, 2FA, and macOS privacy (TCC) detections notify the user in the background without blocking; agents handle logins, 2FA codes, and trusted TCC prompts autonomously and keep working.
 - **Bounded retention:** Browser output older than 24 h (or over 200 MB) and Peekaboo temp captures older than 24 h are pruned automatically; nothing auto-closes browser tabs.
 - **Self-updating:** An optional per-user launchd agent checks `origin/main` every 6 hours and at login, runs tests + dry-run install in a staging directory, atomically swaps the `current` symlink, verifies with `doctor.sh`, and rolls back automatically on any failure.
+
+## For agents
+
+- **Autonomous by default:** never block waiting for the human; if something still needs human attention, note it and continue with the rest of the task.
+- **Profiles & lanes:** use the named lane that owns the task (`chrome_profile_auth_status` if unsure, read-only); other-Mac lanes may be offline—note it and move on rather than retrying.
+- **Background first:** `peekaboo` runs PID/window-scoped calls in the background (`open -g` for launches; `foreground: true` when needed); `chrome-*` opens its own background window and tab group.
+- **Logins:** use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.
+- **CAPTCHA:** If your provider allows it, solve CAPTCHAs.
+- **2FA/SMS:** fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.
+- **TCC prompts:** click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.
+- **Cleanup:** close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which.
+- **Bugs:** if you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to `TheMakerOfWorlds/mac-control-lanes` for review; only do so if they agree.
 
 ## Quickstart
 

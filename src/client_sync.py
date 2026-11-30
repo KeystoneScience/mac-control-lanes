@@ -136,17 +136,14 @@ def render_gemini_md(raw, cfg):
         "## Lanes\n"
         f"{describe_lanes(cfg)}\n\n"
         "## How they work\n"
-        "You have full control of native macOS apps (`peekaboo*`) and real Chrome profiles (`chrome-*`).\n"
-        "Happens automatically unless you change it:\n"
-        "- Native actions run in the background without focusing apps or moving the cursor; per-app locking lets agents work on different apps in parallel; idle Peekaboo stops after 10 min; background `app launch` cold-starts via `open -g`.\n"
-        "- Chrome lanes open in their own window behind the user's with a per-session tab group and inactive new tabs; browser output older than 24 h is pruned; nothing auto-closes tabs.\n"
-        "- Other agents may use the same Chrome profile at the same time in their own windows; only touch your own tabs.\n"
-        "- CAPTCHA/2FA and macOS privacy (TCC) prompts trigger a macOS notification—never click Allow/Don't Allow or solve/bypass them; wait for the human (`browser_wait_for` up to 10 min for web).\n"
-        "How to change it:\n"
-        "- Pass `foreground: true` on `peekaboo*` only when foreground input is needed; restore minimized/off-screen windows by `window_id` (or `focus` in Stage Manager) before clicking, and re-read fresh AX state (`inspect_ui`) before retrying an unconfirmed click.\n"
-        "- To help on a user's tab, ask them to drag it into your tab group (never closed by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
-        "- Close what you open (`browser_tabs` close / `browser_close`); leave a tab open only if the user needs it and say which. If unsure which profile, call `chrome_profile_auth_status`.\n"
-        "- Lanes on the other Mac may be offline—if unavailable, tell the user and don't keep retrying. Never send messages, emails, payments, or reveal credentials unless explicitly asked.\n"
+        "- `peekaboo*` (native apps): background by default with per-app locking; `app launch` uses `open -g`; idle stops after 10 min. Pass `foreground: true` when needed, restore minimized/off-screen windows by `window_id` (`focus` in Stage Manager), and re-read `inspect_ui` before retrying an unconfirmed click.\n"
+        "- `chrome-*` (real profiles): own background window behind the user's with a per-session tab group and inactive new tabs; other agents may share the profile in separate windows—use your own tabs. Call `chrome_profile_auth_status` if unsure which profile. For a user's tab, ask them to drag it into your tab group or use `peekaboo` via AX.\n"
+        "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
+        "- If your provider allows it, solve CAPTCHAs.\n"
+        "- 2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"
+        "- TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
+        "- Cleanup: close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h is pruned.\n"
+        "- Offline Mac: other-Mac lanes may be offline—if unavailable, note it and continue with other work rather than retrying.\n"
         f"- If you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to {repo} for review; only do so if they agree.\n"
         f"{MD_END}\n"
     )
@@ -195,3 +192,13 @@ def apply(changes):
             atomic_write(backup, original)
             print(f"Backup of {path}: {backup}")
         atomic_write(path, new)
+
+
+def sync_gemini_md(cfg):
+    changes = []
+    for path, kind in targets(cfg).items():
+        if kind != "gemini_md":
+            continue
+        raw = path.read_bytes() if path.exists() else None
+        changes.append((path, raw, render_gemini_md(raw, cfg)))
+    apply(changes)

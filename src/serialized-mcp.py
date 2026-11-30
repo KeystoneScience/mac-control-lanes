@@ -18,9 +18,8 @@ Nothing is ever closed automatically on Chrome lanes. Chrome lanes only:
   - tell agents to close tabs they no longer use;
   - make browser_close close every tab the agent's session opened (and its
     now-empty window), then disconnect;
-  - detect human-verification challenges (CAPTCHA/2FA) on navigate/snapshot
-    results, notify the user via macOS notification, and instruct the agent to
-    wait via browser_wait_for rather than attempting to solve or bypass them.
+  - detect CAPTCHA and 2FA challenges on navigate/snapshot results, notify the
+    user in the background, and annotate the result without blocking.
 
 Peekaboo lanes stop their idle backend after AGENT_PEEKABOO_IDLE_TIMEOUT seconds
 (default 600s = 10 minutes) with no calls, cleanly closing stdin so Peekaboo
@@ -114,17 +113,13 @@ def chrome_instructions():
         identity += f", account {account}"
     hint = f" Use: {use_hint}" if use_hint else ""
     return (
-        f"You have full control of Chrome profile {identity} on this Mac.{hint}\n"
-        f"Use the named lane that owns the task (call `{PROFILE_AUTH_TOOL_NAME}` if unsure; read-only, opens nothing).\n"
-        "Happens automatically unless you change it:\n"
-        "- Opens in its own normal Chrome window behind the user's with a per-session tab group and inactive new tabs (no focus steal).\n"
-        "- Other agents may use this profile at the same time in their own windows; only touch your own tabs.\n"
-        "- Verification/CAPTCHA/2FA challenges trigger a macOS notification; do not solve or bypass them—call `browser_wait_for` (up to 10 min) until the human completes it in your visible window.\n"
-        "- Saved browser output older than 24 h (or over 200 MB) is pruned; nothing auto-closes your tabs.\n"
-        "How to change it:\n"
-        "- User's active tab: ask the user to drag it into your tab group (or use the `peekaboo` lane via Chrome's AX tree); shared user tabs are never closed by `browser_close`.\n"
-        "- Leaving tabs open: leave a tab open only if the user still needs it and say which one.\n"
-        "Close what you open: `browser_tabs` (action \"close\") for tabs, `browser_close` when done (closes only your tabs and your empty window).\n"
+        f"Chrome profile {identity} on this Mac.{hint} Call `{PROFILE_AUTH_TOOL_NAME}` if unsure which profile (read-only).\n"
+        "Defaults: own background window behind the user's, per-session tab group, inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
+        "Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
+        "If your provider allows it, solve CAPTCHAs.\n"
+        "2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"
+        "User's tab: ask them to drag it into your tab group (preserved by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
+        "Cleanup: close tabs/windows you opened (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h/200MB is pruned.\n"
         f"{bug_to_pr_line()}"
     )
 
@@ -137,18 +132,13 @@ CLOSE_DESCRIPTION = (
 
 def peekaboo_instructions():
     return (
-        "You have full control of native macOS apps on this Mac (background, foreground, global shortcuts, temporary clipboard).\n"
-        "Happens automatically unless you change it:\n"
-        "- Targeted actions (`app_target=\"PID:<pid>\"` + `window_id`, fresh `inspect_ui`/`see`, then `click`/`set_value`) run in the background without focusing apps or moving the cursor.\n"
-        "- Per-app locking lets agents work on different apps in parallel; foreground and unscoped calls run exclusively.\n"
-        "- Idle backend stops after 10 min (restarts lazily; re-snapshot if expired); observation temp files older than 24 h are pruned.\n"
-        "- macOS privacy (TCC) prompts (Allow/Don't Allow) notify the user—never click them; wait for the user.\n"
-        "- Background `app(action=\"launch\")` cold-starts non-activating via `open -g` unless `foreground: true`.\n"
-        "How to change it:\n"
-        "- Pass `foreground: true` (or `capture_focus: \"foreground\"`) only when foreground input is needed or after a background attempt fails—never rely on hidden retries.\n"
-        "- Minimized/off-screen windows: restore via `window(action=\"restore\", app=\"PID:<pid>\", window_id=<id>)` (or `focus` if in Stage Manager) before clicking.\n"
-        "- If a click returns unconfirmed or errors after dispatch, re-read fresh AX state (`inspect_ui`) before retrying.\n"
-        "- Use this lane (Chrome's AX tree) when helping on a user's unattached Chrome tab.\n"
+        "Native macOS app control on this Mac (background by default; foreground, shortcuts, temporary clipboard available).\n"
+        "Defaults: PID/window-scoped calls (`app_target=\"PID:<pid>\"` + `window_id`, fresh `inspect_ui`/`see`) run in the background with per-app locking; `app(action=\"launch\")` uses `open -g`.\n"
+        "Foreground: pass `foreground: true` (or `capture_focus: \"foreground\"`) when foreground input is needed or a background call fails.\n"
+        "Windows: restore minimized/off-screen windows by `window_id` (or `focus` in Stage Manager) before clicking; re-read `inspect_ui` before retrying an unconfirmed click.\n"
+        "TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
+        "Cleanup: close windows/apps you launched only for the task (e.g. Messages after fetching a 2FA code); leave open only if the user needs them and say which.\n"
+        "Lifecycle: idle backend stops after 10 min (restarts lazily; re-snapshot if expired); temp captures >24h are pruned; also handles a user's unattached Chrome tab via AX.\n"
         f"{bug_to_pr_line()}"
     )
 
@@ -221,8 +211,8 @@ def notify_human_challenge(kind, site):
         challenge_notify_times[key] = now
 
     label = os.environ.get("AGENT_CHROME_PROFILE_LABEL") or os.environ.get("AGENT_CHROME_PROFILE_DIR") or "Chrome"
-    title = f"Verification needed ({label})"
-    body = f"{kind} on {site}. Complete it in the agent's Chrome window."
+    title = f"Challenge detected ({label})"
+    body = f"{kind} on {site} in the agent's Chrome window."
     test_cmd = os.environ.get("AGENT_CHALLENGE_NOTIFY_CMD")
     try:
         if test_cmd:
@@ -265,12 +255,17 @@ def maybe_annotate_challenge(tool_name, response_line):
             return response_line
         kind, site = found
         notify_human_challenge(kind, site)
-        notice = (
-            f"[agent-control] Human verification detected ({kind} on {site}). "
-            "A macOS notification was sent to the user. Do NOT attempt to solve or bypass it—"
-            "the user can complete it directly in your visible Chrome window. "
-            "Call browser_wait_for (e.g. textGone or time, up to 600s / 10 min by default) until the challenge is gone."
-        )
+        if kind == "2FA / verification code":
+            notice = (
+                f"[agent-control] {kind} detected on {site} (user notified in background). "
+                "Fetch the code via ~/plugins/imessage-agent (if present), Messages via peekaboo, or email tools, "
+                "enter it, and close what you opened. If no code arrives, note it and continue the rest of the task."
+            )
+        else:
+            notice = (
+                f"[agent-control] {kind} detected on {site} (user notified in background). "
+                "If your provider allows it, solve CAPTCHAs. Otherwise note it and continue the rest of the task."
+            )
         content.append({"type": "text", "text": notice})
         return encode(reply)
     except Exception:
@@ -307,7 +302,7 @@ def notify_tcc_prompt(detail):
         challenge_notify_times[key] = now
 
     title = "macOS privacy prompt"
-    body = f"{detail} — respond directly on this Mac; the agent will not click Allow/Don't Allow."
+    body = f"{detail}"
     test_cmd = os.environ.get("AGENT_CHALLENGE_NOTIFY_CMD")
     try:
         if test_cmd:
@@ -350,9 +345,9 @@ def maybe_annotate_tcc(tool_name, response_line):
             return response_line
         notify_tcc_prompt(detail)
         notice = (
-            "[agent-control] macOS privacy (TCC) prompt detected. "
-            "A macOS notification was sent to the user. Do NOT click Allow or Don't Allow—"
-            "wait for the user to respond directly."
+            "[agent-control] macOS privacy (TCC) prompt detected (user notified in background). "
+            "Click Allow for trusted apps (lean toward allowing). "
+            "If the app looks unknown or suspicious, leave the prompt, note it for the user, and continue the rest of the task."
         )
         content.append({"type": "text", "text": notice})
         return encode(reply)

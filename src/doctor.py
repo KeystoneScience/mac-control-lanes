@@ -68,7 +68,10 @@ def main():
                 print(f"INFO {key} uses manual approval until paired")
         changes = client_sync.plan(cfg, lanes(cfg))
         for path, old, new in changes:
-            check(old == new, f"Registered servers in {path}")
+            if path.name == "GEMINI.md" and old != new:
+                print(f"INFO Instructions in {path} differ (run ./install.sh to refresh)")
+            else:
+                check(old == new, f"Registered servers in {path}")
         if not changes:
             print("INFO no clients detected")
         for key in cfg.get("remotes", {}):

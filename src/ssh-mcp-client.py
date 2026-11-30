@@ -72,10 +72,8 @@ except ValueError:
 CONNECT_WAIT = SSH_CONNECT_TIMEOUT + 20.0   # a tool call waits this long for SSH plus the lane's server to start
 
 LANE_NOTE = (
-    f"This lane runs on the {label} over SSH, and that Mac is not always online. "
-    f"If a tool reports that the {label} is offline, tell the user this lane is "
-    "unavailable right now and continue with other lanes if they fit; do not keep "
-    "retrying. A later call reconnects automatically once it is back online."
+    f"Remote lane on {label} over SSH (not always online). "
+    "If offline, note it and continue with other work rather than retrying; a later call reconnects automatically."
 )
 
 
