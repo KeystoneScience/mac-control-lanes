@@ -27,43 +27,24 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 
 You need macOS 15+, a logged-in graphical session, Google Chrome, Python 3.11+ and Node.js 20+ with npm on your shell PATH.
 
-1. Create your private config once:
-
-   ```sh
-   mkdir -p -m 700 ~/.config/mac-control-lanes
-   cp -n config.example.toml ~/.config/mac-control-lanes/config.toml
-   ```
-
-2. In each Chrome profile you want to share, open `chrome://version` and copy the final directory name from **Profile Path** into a `[profiles.ID]` table in `~/.config/mac-control-lanes/config.toml`.
-
-3. Preview target files, then install:
+1. Preview, then run the single installer:
 
    ```sh
    ./install.sh --dry-run
    ./install.sh
    ```
 
-   Pass `--no-auto-update` to skip installing the launchd auto-update agent. Installation verifies SHA-256 pins for Peekaboo 4.9.10 (CLI and app), installs SHA-512-locked npm packages with lifecycle scripts disabled, applies the background relay patch, stages the release under `~/.local/share/mac-control-lanes/releases/` with an atomic `current` symlink, backs up every modified client config with mode `0600`, and registers the lanes.
+   Flags: `--dry-run` (read-only preview), `--no-auto-update` (skip the launchd auto-updater), `--skip-chrome-bootstrap` (pair Chrome manually later).
 
-4. Open the installed Peekaboo app and grant **Accessibility** and **Screen & System Audio Recording** in **System Settings → Privacy & Security**, then quit and reopen it:
+2. Grant **Accessibility** and **Screen & System Audio Recording** to Peekaboo when `./install.sh` opens System Settings — this is the only manual macOS step. The installer polls until both are granted, then continues automatically.
 
-   ```sh
-   open "$HOME/.local/share/mac-control-lanes/peekaboo-4.9.10/Peekaboo.app"
-   "$HOME/.local/share/mac-control-lanes/peekaboo-4.9.10/peekaboo" bridge status
-   "$HOME/.local/share/mac-control-lanes/peekaboo-4.9.10/peekaboo" permissions status --all-sources
-   ```
-
-5. Install the **Playwright Extension** in each configured Chrome profile and pair it via the hidden terminal prompt:
-
-   ```text
-   chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/status.html
-   ```
+3. Confirm the auto-detected Chrome profiles written to `~/.config/mac-control-lanes/config.toml` (you can also preview them standalone with `./python.sh src/detect-profiles.py --dry-run` and edit the `use` hints anytime). Next, `bootstrap-chrome` takes over the screen for ~1 min per profile to install the **Playwright Extension** and store each mode-`0600` pairing token from `chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html`. If any step fails—or if you passed `--skip-chrome-bootstrap`—pair manually:
 
    ```sh
    "$HOME/.local/share/mac-control-lanes/bin/pair-chrome" main
    ```
 
-6. Run `./doctor.sh`, restart affected clients, and list MCP tools in a fresh session. The example registers `peekaboo` and `chrome-main`.
+4. Review the `doctor.sh` summary at the end of `./install.sh`, restart affected MCP clients, and list MCP tools in a fresh session.
 
 ## How a request reaches the Mac
 

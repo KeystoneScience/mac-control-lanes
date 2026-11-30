@@ -1,7 +1,8 @@
-"""Provision checked releases and merge user-scope MCP registrations."""
+"""Provision checked releases and merge user-scope MCP registrations (Peekaboo-first)."""
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -15,6 +16,7 @@ import time
 from pathlib import Path
 
 import client_sync
+import doctor
 from settings import (
     APP,
     BIN,
@@ -23,6 +25,7 @@ from settings import (
     DATA,
     DEFAULT_REPO,
     DEPS,
+    HOME,
     LAUNCHD_LABEL,
     LAUNCHD_PLIST,
     PEEK,
@@ -50,6 +53,15 @@ RELEASE_ITEMS = (
     "update.sh",
     "python.sh",
 )
+ACCESSIBILITY_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+SCREEN_RECORDING_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+
+
+def _load_module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def install_peekaboo(stage, paths):
@@ -78,6 +90,57 @@ def install_peekaboo(stage, paths):
     if not (cli / "peekaboo").is_file() or not (cli / "Peekaboo.app/Contents/Info.plist").is_file():
         raise ValueError("Unexpected Peekaboo release layout")
     cli.rename(PEEK)
+
+
+def open_peekaboo_app(paths, runner=subprocess.run, sleep_fn=time.sleep):
+    """Open Peekaboo in the background (`open -g`) and wait briefly for its bridge socket."""
+    socket = HOME / "Library/Application Support/Peekaboo/bridge.sock"
+    if not socket.is_socket():
+        runner(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=True)
+        deadline = time.monotonic() + 8.0
+        while not socket.is_socket() and time.monotonic() < deadline:
+            sleep_fn(0.25)
+    return socket
+
+
+def check_peekaboo_permissions(paths, runner=subprocess.run):
+    """Return (accessibility_ok, screen_recording_ok) from `peekaboo permissions status --json`."""
+    socket = HOME / "Library/Application Support/Peekaboo/bridge.sock"
+    cmd = [str(paths["peekaboo_cli"]), "permissions", "status", "--json"]
+    if socket.is_socket():
+        cmd.extend(["--bridge-socket", str(socket)])
+    res = runner(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return (False, False)
+    try:
+        payload = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return (False, False)
+    perms = payload.get("data", {}).get("permissions", [])
+    by_name = {p.get("name", "").lower(): bool(p.get("isGranted")) for p in perms if isinstance(p, dict)}
+    return (by_name.get("accessibility", False), by_name.get("screen recording", False))
+
+
+def ensure_peekaboo_permissions(paths, runner=subprocess.run, sleep_fn=time.sleep, poll_interval=2.0):
+    """Open Peekaboo, deep-link missing Privacy panes, and poll until granted."""
+    open_peekaboo_app(paths, runner=runner, sleep_fn=sleep_fn)
+    acc_ok, scr_ok = check_peekaboo_permissions(paths, runner=runner)
+    if acc_ok and scr_ok:
+        print("OK   Peekaboo permissions granted (Accessibility, Screen Recording)")
+        return
+    if not acc_ok:
+        runner(["/usr/bin/open", ACCESSIBILITY_PANE], check=False)
+    if not scr_ok:
+        runner(["/usr/bin/open", SCREEN_RECORDING_PANE], check=False)
+    print(
+        "Grant Peekaboo Accessibility and Screen Recording in System Settings "
+        "(waiting until granted; press Ctrl-C to stop)...",
+        flush=True,
+    )
+    while not (acc_ok and scr_ok):
+        sleep_fn(poll_interval)
+        acc_ok, scr_ok = check_peekaboo_permissions(paths, runner=runner)
+    print("OK   Peekaboo permissions granted (Accessibility, Screen Recording)")
 
 
 def install_engines(stage):
@@ -150,6 +213,7 @@ def write_runtime(node, repo):
         "agent-chrome-mcp": ("launch.py", "chrome"),
         "agent-remote-mcp": ("launch.py", "remote"),
         "pair-chrome": ("save-chrome-token.py",),
+        "bootstrap-chrome": ("bootstrap-chrome.py",),
     }
     for name, (script, *args) in commands.items():
         argv = [sys.executable, "-E", "-s", "-B", str(CURRENT / "src" / script), *args]
@@ -187,25 +251,66 @@ def install_launchd_agent():
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def run(dry, auto_update=True):
+def _prompt_detect_profiles(detect_mod):
+    """Detect Chrome profiles and ask before writing config.toml."""
+    detected = detect_mod.detect_profiles()
+    existing_text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else None
+    added, rendered = detect_mod.render_config_update(detected, existing_text)
+    if added:
+        print(f"Detected {len(added)} new Chrome profile(s):")
+        for p in added:
+            acct = f" <{p['account']}>" if p.get("account") else ""
+            print(f"  - [profiles.{p['id']}] {p['directory']}: {p['label']}{acct}")
+        if sys.stdin.isatty():
+            answer = input(f"Write {len(added)} profile(s) to {CONFIG}? [Y/n] ").strip().lower()
+            if answer in ("", "y", "yes"):
+                atomic_write(CONFIG, rendered.encode("utf-8"), 0o600)
+                print(f"Wrote {len(added)} profile(s) to {CONFIG} (mode 0600).")
+            else:
+                print("Skipped writing detected profiles to config.toml.")
+        else:
+            print(f"Non-interactive shell: run src/detect-profiles.py --yes to add them to {CONFIG}.")
+    if not CONFIG.exists():
+        atomic_write(CONFIG, EXAMPLE.read_bytes())
+
+
+def run(dry, auto_update=True, skip_chrome_bootstrap=False):
     cfg = load(CONFIG if CONFIG.exists() else EXAMPLE)
     paths = resolved_paths(cfg)
     repo = cfg.get("repo", DEFAULT_REPO)
     servers = lanes(cfg)
     changes = client_sync.plan(cfg, servers)
-    print(f"Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
-    print(f"Patchright 1.64.3 and Playwright MCP 0.0.85 -> {DEPS}")
-    print(f"Release symlink -> {CURRENT}")
-    print(f"Launchers -> {BIN}\nConfiguration -> {CONFIG}")
-    print(f"Auto-update launchd agent -> {'enabled (every 6h + login)' if auto_update else 'disabled (--no-auto-update)'}")
-    print("Servers:", ", ".join(servers))
+    detect_mod = _load_module("detect_profiles", "detect-profiles.py")
+
+    print(f"1. Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
+    print("2. Peekaboo permissions -> Accessibility & Screen Recording")
+    try:
+        existing_text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else None
+        new_profiles, _ = detect_mod.render_config_update(detect_mod.detect_profiles(), existing_text)
+    except ValueError:
+        new_profiles = []
+    if new_profiles:
+        print(f"3. Chrome profiles -> {len(new_profiles)} new profile(s) detected for {CONFIG}")
+    else:
+        print(f"3. Chrome profiles -> {CONFIG}")
+    print(f"4. Engines & clients -> Patchright 1.64.3 and Playwright MCP 0.0.85 -> {DEPS}")
+    print(f"   Release symlink -> {CURRENT}")
+    print(f"   Launchers -> {BIN}")
+    print(f"   Auto-update launchd agent -> {'enabled (every 6h + login)' if auto_update else 'disabled (--no-auto-update)'}")
+    print("   Servers:", ", ".join(servers))
     for path, old, new in changes:
-        print(("Current " if old == new else "Merge   ") + str(path))
+        print("   " + ("Current " if old == new else "Merge   ") + str(path))
     if not changes:
-        print("No client detected. Rerun after installing a client or set client_paths.")
+        print("   No client detected. Rerun after installing a client or set client_paths.")
+    print(
+        "5. Bootstrap Chrome extension -> "
+        + ("skipped (--skip-chrome-bootstrap)" if skip_chrome_bootstrap else "automated via Peekaboo")
+    )
+    print("6. Verify -> doctor.sh")
     if dry:
         print("Dry run complete. No changes made.")
         return
+
     if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 15:
         raise ValueError("Peekaboo requires macOS 15 or newer")
     node = shutil.which("node")
@@ -213,34 +318,60 @@ def run(dry, auto_update=True):
         subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"], text=True)
     ) < 20:
         raise ValueError("Install Node.js 20+ and npm on PATH, then rerun")
+
+    # Step 1 & 2: Peekaboo first, then permissions.
     with tempfile.TemporaryDirectory(dir=DATA) as temp:
         install_peekaboo(Path(temp), paths)
+    ensure_peekaboo_permissions(paths)
+
+    # Step 3: Auto-detect Chrome profiles (asking before writing config.toml).
+    _prompt_detect_profiles(detect_mod)
+
+    # Reload config in case newly detected profiles were written.
+    cfg = load(CONFIG)
+    paths = resolved_paths(cfg)
+    repo = cfg.get("repo", DEFAULT_REPO)
+    servers = lanes(cfg)
+    changes = client_sync.plan(cfg, servers)
+
+    # Step 4: Engines, release staging, launchers, client registration, auto-update.
+    with tempfile.TemporaryDirectory(dir=DATA) as temp:
         install_engines(Path(temp))
         stage_release(Path(temp))
     write_runtime(node, repo)
-    if not CONFIG.exists():
-        atomic_write(CONFIG, EXAMPLE.read_bytes())
     client_sync.apply(changes)
     if auto_update:
         install_launchd_agent()
-    print(f"Open {paths['peekaboo_app']}. Grant Peekaboo Accessibility and Screen Recording in System Settings, then reopen it.")
-    print(f"Install the Playwright Extension in each configured profile and use {BIN}/pair-chrome LANE_ID.")
-    print("Restart MCP clients to load their server lists. Run ./doctor.sh from the checkout.")
+
+    # Step 5: Bootstrap Chrome extension via Peekaboo.
+    if not skip_chrome_bootstrap:
+        bootstrap_mod = _load_module("bootstrap_chrome", "bootstrap-chrome.py")
+        bootstrap_mod.bootstrap_all(cfg)
+
+    # Step 6: Doctor verification.
+    print("\nRunning doctor checks...")
+    doctor.main()
+    print("Restart MCP clients to load their server lists.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-auto-update", action="store_true", help="Do not install the launchd auto-update agent")
+    parser.add_argument(
+        "--skip-chrome-bootstrap",
+        action="store_true",
+        help="Skip automated Playwright Extension installation and pairing via Peekaboo",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if args.dry_run:
-            run(True, auto_update=not args.no_auto_update)
+            run(True, auto_update=not args.no_auto_update, skip_chrome_bootstrap=args.skip_chrome_bootstrap)
         else:
             DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
             with (DATA / ".install.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                run(False, auto_update=not args.no_auto_update)
+                run(False, auto_update=not args.no_auto_update, skip_chrome_bootstrap=args.skip_chrome_bootstrap)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error))

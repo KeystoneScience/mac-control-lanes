@@ -51,6 +51,10 @@ def main():
     )
     for exe in ("agent-desktop-mcp", "agent-chrome-mcp", "agent-remote-mcp", "pair-chrome"):
         check(os.access(BIN / exe, os.X_OK), exe)
+    if os.access(BIN / "bootstrap-chrome", os.X_OK):
+        print("OK   bootstrap-chrome")
+    else:
+        print("INFO bootstrap-chrome not installed (run ./install.sh to add)")
     check(CONFIG.is_file(), "User configuration")
     if CONFIG.is_file():
         for key, row in cfg.get("profiles", {}).items():

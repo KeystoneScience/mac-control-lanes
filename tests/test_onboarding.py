@@ -1,0 +1,316 @@
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+sys.path.insert(0, str(SRC))
+import settings
+
+
+def _load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, SRC / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+detect_profiles = _load("detect_profiles", "detect-profiles.py")
+bootstrap_chrome = _load("bootstrap_chrome", "bootstrap-chrome.py")
+save_chrome_token = _load("save_chrome_token", "save-chrome-token.py")
+install_mod = _load("install_mod", "install.py")
+
+
+class OnboardingTest(unittest.TestCase):
+    def setUp(self):
+        self.sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(self.sandbox.cleanup)
+        self.home = Path(self.sandbox.name).resolve()
+
+    def _write_fake_local_state(self):
+        local_state = self.home / "Local State"
+        fixture = {
+            "profile": {
+                "info_cache": {
+                    "Profile 2": {
+                        "name": "Acme Work",
+                        "user_name": "alex@acme.example",
+                    },
+                    "Default": {
+                        "name": "Person 1",
+                        "user_name": "alex.home@example.org",
+                    },
+                    "Profile 10": {
+                        "name": "Acme Work",
+                        "user_name": "",
+                    },
+                    "Profile 3": {
+                        "name": "Temp Guest",
+                        "user_name": "",
+                        "is_ephemeral": True,
+                    },
+                    "System Profile": {
+                        "name": "System",
+                        "user_name": "",
+                    },
+                }
+            }
+        }
+        local_state.write_text(json.dumps(fixture), encoding="utf-8")
+        return local_state
+
+    def test_detect_profiles_parses_local_state_and_dry_run_is_read_only(self):
+        local_state = self._write_fake_local_state()
+        detected = detect_profiles.detect_profiles(local_state)
+        self.assertEqual([p["directory"] for p in detected], ["Default", "Profile 2", "Profile 10"])
+        self.assertEqual(detected[0]["id"], "alex-home")
+        self.assertEqual(detected[0]["label"], "Person 1")
+        self.assertEqual(detected[0]["account"], "alex.home@example.org")
+        self.assertEqual(detected[1]["id"], "acme-work")
+        self.assertEqual(detected[1]["account"], "alex@acme.example")
+        self.assertEqual(detected[2]["id"], "acme-work-2")
+        self.assertEqual(detected[2]["account"], "")
+        for p in detected:
+            self.assertTrue(p["use"])
+            self.assertRegex(p["id"], r"^[a-z][a-z0-9-]{0,31}$")
+
+        config_path = self.home / "config.toml"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = detect_profiles.main(["--dry-run", "--config", str(config_path), "--local-state", str(local_state)])
+        self.assertEqual(rc, 0)
+        self.assertFalse(config_path.exists())
+        self.assertIn("[profiles.alex-home]", buf.getvalue())
+        self.assertIn("[profiles.acme-work]", buf.getvalue())
+        self.assertIn("dry run", buf.getvalue().lower())
+
+        # Write with --yes and verify settings.load() validates the generated config.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = detect_profiles.main(["--yes", "--config", str(config_path), "--local-state", str(local_state)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(config_path.is_file())
+        self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o600)
+        cfg = settings.load(config_path)
+        self.assertEqual(set(cfg["profiles"].keys()), {"alex-home", "acme-work", "acme-work-2"})
+
+        # Re-running against existing config preserves existing entries and adds nothing.
+        before = config_path.read_bytes()
+        added, wrote = detect_profiles.write_detected_profiles(config_path, local_state)
+        self.assertEqual(added, [])
+        self.assertFalse(wrote)
+        self.assertEqual(config_path.read_bytes(), before)
+
+    def test_detect_profiles_preserves_existing_custom_profile(self):
+        local_state = self._write_fake_local_state()
+        config_path = self.home / "config.toml"
+        config_path.write_text(
+            'engine = "patchright"\n'
+            'repo = "TheMakerOfWorlds/mac-control-lanes"\n\n'
+            '[profiles.primary]\n'
+            'directory = "Default"\n'
+            'label = "My Custom Main"\n'
+            'use = "Custom hint"\n',
+            encoding="utf-8",
+        )
+        added, wrote = detect_profiles.write_detected_profiles(config_path, local_state)
+        self.assertTrue(wrote)
+        self.assertEqual([p["directory"] for p in added], ["Profile 2", "Profile 10"])
+        cfg = settings.load(config_path)
+        self.assertEqual(cfg["profiles"]["primary"]["label"], "My Custom Main")
+        self.assertEqual(cfg["profiles"]["primary"]["use"], "Custom hint")
+        self.assertIn("acme-work", cfg["profiles"])
+
+    def test_extension_token_validation(self):
+        valid_key = "A" * 20 + "b" * 10 + "0" * 10 + "_-z"
+        self.assertEqual(len(valid_key), 43)
+        self.assertEqual(bootstrap_chrome.parse_extension_token(valid_key), valid_key)
+        self.assertEqual(
+            bootstrap_chrome.parse_extension_token(f"PLAYWRIGHT_MCP_EXTENSION_TOKEN={valid_key}\n"),
+            valid_key,
+        )
+        self.assertEqual(
+            bootstrap_chrome.parse_extension_token(f'PLAYWRIGHT_MCP_EXTENSION_TOKEN="{valid_key}"'),
+            valid_key,
+        )
+        self.assertEqual(
+            bootstrap_chrome.parse_extension_token(f"PLAYWRIGHT_MCP_EXTENSION_TOKEN={valid_key}".encode()),
+            valid_key,
+        )
+        self.assertEqual(save_chrome_token.normalize_token(f"PLAYWRIGHT_MCP_EXTENSION_TOKEN={valid_key}"), valid_key)
+
+        for bad in ("", "too-short", "A" * 42, "A" * 44, "A" * 42 + "!", "PLAYWRIGHT_MCP_EXTENSION_TOKEN=short", None):
+            self.assertIsNone(bootstrap_chrome.parse_extension_token(bad))
+
+    def test_clipboard_guard_backs_up_clears_and_restores_on_error(self):
+        state = {"clip": b"original user clipboard"}
+
+        def read_fn():
+            return state["clip"]
+
+        def write_fn(data):
+            state["clip"] = data
+
+        with bootstrap_chrome.ClipboardGuard(read_fn=read_fn, write_fn=write_fn) as guard:
+            self.assertEqual(guard.read(), b"")
+            write_fn(b"temporary token")
+            self.assertEqual(guard.read(), b"temporary token")
+        self.assertEqual(state["clip"], b"original user clipboard")
+
+        with self.assertRaises(RuntimeError):
+            with bootstrap_chrome.ClipboardGuard(read_fn=read_fn, write_fn=write_fn):
+                write_fn(b"other secret")
+                raise RuntimeError("boom")
+        self.assertEqual(state["clip"], b"original user clipboard")
+
+    def test_bootstrap_profile_mocked_success_skip_and_fallback(self):
+        chrome_dir = self.home / "Chrome"
+        tokens_dir = self.home / "tokens"
+        tokens_dir.mkdir(mode=0o700)
+        paths = {"peekaboo_cli": Path("/fake/peekaboo"), "tokens_dir": tokens_dir}
+        fake_key = "Z" * 43
+        clip_state = {"clip": b"keep-my-clipboard"}
+        commands = []
+
+        def read_clip():
+            return clip_state["clip"]
+
+        def write_clip(data):
+            clip_state["clip"] = data
+
+        def fake_runner(cmd, **kwargs):
+            commands.append(cmd)
+            if "Add extension" in cmd:
+                manifest = chrome_dir / "Profile 1" / "Extensions" / bootstrap_chrome.EXT_ID / "0.6.0_0" / "manifest.json"
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text("{}", encoding="utf-8")
+            if "Copy" in cmd:
+                clip_state["clip"] = f"PLAYWRIGHT_MCP_EXTENSION_TOKEN={fake_key}\n".encode()
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        profile = {"directory": "Profile 1", "label": "Work"}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            status = bootstrap_chrome.bootstrap_profile(
+                "work",
+                profile,
+                paths,
+                chrome_dir=chrome_dir,
+                runner=fake_runner,
+                sleep_fn=lambda _: None,
+                read_clipboard=read_clip,
+                write_clipboard=write_clip,
+            )
+        self.assertEqual(status, "ok")
+        # Key is saved mode 0600, never printed, and clipboard is restored.
+        token_file = tokens_dir / "Profile 1"
+        self.assertTrue(token_file.is_file())
+        self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
+        self.assertEqual(token_file.read_text(), fake_key)
+        self.assertNotIn(fake_key, buf.getvalue())
+        self.assertEqual(clip_state["clip"], b"keep-my-clipboard")
+        # Opened 2 tabs (Web Store + manage.html) and closed 2 tabs with cmd+w.
+        close_calls = [c for c in commands if "cmd+w" in c]
+        self.assertEqual(len(close_calls), 2)
+
+        # Second run skips because extension and token already exist.
+        commands.clear()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            status2 = bootstrap_chrome.bootstrap_profile(
+                "work",
+                profile,
+                paths,
+                chrome_dir=chrome_dir,
+                runner=fake_runner,
+                sleep_fn=lambda _: None,
+                read_clipboard=read_clip,
+                write_clipboard=write_clip,
+            )
+        self.assertEqual(status2, "skipped")
+        self.assertEqual(commands, [])
+
+        # Failure on a step triggers fallback naming the failed step and still restores clipboard & closes tabs.
+        fallback_calls = []
+
+        def failing_runner(cmd, **kwargs):
+            commands.append(cmd)
+            if "click" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="element not found")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        status3 = bootstrap_chrome.bootstrap_profile(
+            "other",
+            {"directory": "Profile 2", "label": "Other"},
+            paths,
+            chrome_dir=chrome_dir,
+            runner=failing_runner,
+            sleep_fn=lambda _: None,
+            read_clipboard=read_clip,
+            write_clipboard=write_clip,
+            fallback_fn=lambda k, p, step, detail: fallback_calls.append((k, step, detail)),
+        )
+        self.assertEqual(status3, "fallback")
+        self.assertEqual(fallback_calls, [("other", "click-add-to-chrome", "element not found")])
+        self.assertEqual(clip_state["clip"], b"keep-my-clipboard")
+        self.assertTrue(any("cmd+w" in c for c in commands))
+
+    def test_ensure_peekaboo_permissions_deeplinks_and_polls(self):
+        calls = []
+        responses = iter(
+            [
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "permissions": [
+                                {"name": "Accessibility", "isGranted": False},
+                                {"name": "Screen Recording", "isGranted": False},
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "permissions": [
+                                {"name": "Accessibility", "isGranted": True},
+                                {"name": "Screen Recording", "isGranted": True},
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+
+        def fake_runner(cmd, **kwargs):
+            calls.append(cmd)
+            if "permissions" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=next(responses), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        paths = {"peekaboo_cli": Path("/fake/peekaboo"), "peekaboo_app": Path("/fake/Peekaboo.app")}
+        with patch.object(install_mod, "HOME", self.home):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                install_mod.ensure_peekaboo_permissions(paths, runner=fake_runner, sleep_fn=lambda _: None)
+
+        self.assertTrue(any(install_mod.ACCESSIBILITY_PANE in c for c in calls))
+        self.assertTrue(any(install_mod.SCREEN_RECORDING_PANE in c for c in calls))
+        self.assertTrue(any(c[:3] == ["/usr/bin/open", "-g", "-a"] for c in calls))
+        self.assertIn("Grant Peekaboo Accessibility and Screen Recording", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
