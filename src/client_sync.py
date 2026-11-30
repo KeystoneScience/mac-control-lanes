@@ -50,7 +50,7 @@ def targets(cfg):
 
 
 def render_json(raw, servers):
-    document = json.loads(raw) if raw is not None else {}
+    document = json.loads(raw) if raw and raw.strip() else {}
     current = document.setdefault("mcpServers", {})
     if not isinstance(current, dict):
         raise ValueError("mcpServers must be a JSON object")

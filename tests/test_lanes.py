@@ -91,6 +91,9 @@ class LanesTest(unittest.TestCase):
             del servers["chrome-main"]
             self.assertNotIn(b"chrome-main", render(merged, servers))
 
+        # Empty 0-byte JSON files merge cleanly
+        self.assertIn("peekaboo", json.loads(client_sync.render_json(b"", settings.lanes(cfg)))["mcpServers"])
+
         # GEMINI.md preserves user rules and includes the bug-to-PR line
         existing_md = b"# Custom user notes\nKeep me.\n"
         merged_md = client_sync.render_gemini_md(existing_md, cfg)
