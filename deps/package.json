@@ -1,0 +1,9 @@
+{
+  "name": "mac-control-lanes-dependencies",
+  "version": "1.0.0",
+  "dependencies": {
+    "patchright-core": "1.64.3",
+    "@playwright/mcp": "0.0.85"
+  },
+  "private": true
+}

@@ -1,0 +1,234 @@
+#!/bin/sh
+# Auto-update Mac Control Lanes from origin/main with staged tests, atomic swap,
+# doctor verification, and automatic rollback on any failure.
+#
+# Never touches user config (~/.config/mac-control-lanes/config.toml), tokens,
+# locks, or running agent sessions. New sessions pick up the updated `current`
+# symlink automatically.
+set -eu
+
+DATA_DIR="${MCL_DATA_DIR:-$HOME/.local/share/mac-control-lanes}"
+CONFIG_DIR="${MCL_CONFIG_DIR:-$HOME/.config/mac-control-lanes}"
+REPO_DIR="${MCL_REPO_DIR:-$DATA_DIR/repo}"
+RELEASES_DIR="$DATA_DIR/releases"
+CURRENT_LINK="$DATA_DIR/current"
+LOG_FILE="$DATA_DIR/autoupdate.log"
+LOCK_FILE="$DATA_DIR/.update.lock"
+MAX_LOG_LINES=200
+
+mkdir -p -m 700 "$DATA_DIR" "$RELEASES_DIR"
+
+# Find Python 3.11+ for flock, atomic symlink swap, and log capping.
+find_python() {
+    for py in "${MCL_PYTHON:-python3}" python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+        if command -v "$py" >/dev/null 2>&1 && "$py" -I -B -c 'import tomllib, fcntl' 2>/dev/null; then
+            printf '%s\n' "$py"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PY="$(find_python)" || {
+    echo "update.sh: Python 3.11+ not found" >&2
+    exit 1
+}
+
+log_msg() {
+    ts="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    printf '[%s] %s\n' "$ts" "$1" >> "$LOG_FILE"
+    "$PY" -I -B -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+limit = int(sys.argv[2])
+if p.exists():
+    lines = p.read_text(errors="replace").splitlines()
+    if len(lines) > limit:
+        p.write_text("\n".join(lines[-limit:]) + "\n")
+' "$LOG_FILE" "$MAX_LOG_LINES" 2>/dev/null || true
+}
+
+notify() {
+    title="$1"
+    body="$2"
+    if [ -n "${MCL_UPDATE_NO_NOTIFY:-}" ]; then
+        return 0
+    fi
+    if [ -n "${MCL_UPDATE_NOTIFY_CMD:-}" ]; then
+        "$MCL_UPDATE_NOTIFY_CMD" "$title" "$body" >/dev/null 2>&1 || true
+        return 0
+    fi
+    if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/osascript ]; then
+        /usr/bin/osascript -e 'on run argv
+display notification (item 1 of argv) with title (item 2 of argv)
+end run' "$body" "$title" >/dev/null 2>&1 || true
+    fi
+}
+
+git_cmd() {
+    if [ -n "${MCL_GIT_PLAIN:-}" ] || ! command -v gh >/dev/null 2>&1; then
+        GIT_TERMINAL_PROMPT=0 git "$@"
+    else
+        # Use gh auth for private HTTPS repos without storing any new credentials.
+        GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+    fi
+}
+
+atomic_symlink() {
+    target="$1"
+    link_path="$2"
+    "$PY" -I -B -c '
+import os, pathlib, sys
+target = sys.argv[1]
+link = pathlib.Path(sys.argv[2])
+tmp = link.parent / f".{link.name}.tmp.{os.getpid()}"
+tmp.unlink(missing_ok=True)
+os.symlink(target, tmp)
+os.replace(tmp, link)
+' "$target" "$link_path"
+}
+
+repo_url() {
+    if [ -n "${MCL_REPO_URL:-}" ]; then
+        printf '%s\n' "$MCL_REPO_URL"
+        return 0
+    fi
+    "$PY" -I -B -c '
+import json, pathlib, sys, tomllib
+cfg_path = pathlib.Path(sys.argv[1]) / "config.toml"
+rt_path = pathlib.Path(sys.argv[2]) / "runtime.json"
+repo = "TheMakerOfWorlds/mac-control-lanes"
+if cfg_path.is_file():
+    try:
+        repo = tomllib.loads(cfg_path.read_text()).get("repo", repo)
+    except Exception:
+        pass
+elif rt_path.is_file():
+    try:
+        repo = json.loads(rt_path.read_text()).get("repo", repo)
+    except Exception:
+        pass
+if "://" in repo or repo.startswith("/") or repo.startswith("git@"):
+    print(repo)
+else:
+    print(f"https://github.com/{repo}.git")
+' "$CONFIG_DIR" "$DATA_DIR"
+}
+
+# Re-exec under an exclusive flock so overlapping timers never race.
+if [ -z "${MCL_UPDATE_LOCKED:-}" ]; then
+    exec "$PY" -I -B -c '
+import fcntl, os, sys
+lock = open(sys.argv[1], "a+")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+env = dict(os.environ, MCL_UPDATE_LOCKED="1")
+os.execvpe("/bin/sh", ["/bin/sh", sys.argv[2], *sys.argv[3:]], env)
+' "$LOCK_FILE" "$0" "$@"
+fi
+
+REMOTE_URL="$(repo_url)"
+
+if [ ! -d "$REPO_DIR/.git" ]; then
+    rm -rf "$REPO_DIR"
+    if ! git_cmd clone --quiet --branch main --single-branch "$REMOTE_URL" "$REPO_DIR" 2>>"$LOG_FILE"; then
+        log_msg "clone failed from $REMOTE_URL"
+        exit 1
+    fi
+else
+    if ! git_cmd -C "$REPO_DIR" fetch --quiet origin main 2>>"$LOG_FILE"; then
+        log_msg "fetch failed from origin/main"
+        exit 1
+    fi
+fi
+
+REMOTE_SHA="$(git -C "$REPO_DIR" rev-parse origin/main)"
+SHORT_SHA="$(printf '%s' "$REMOTE_SHA" | cut -c1-12)"
+
+CURRENT_SHA=""
+if [ -L "$CURRENT_LINK" ] && [ -f "$CURRENT_LINK/.release-sha" ]; then
+    CURRENT_SHA="$(cat "$CURRENT_LINK/.release-sha" 2>/dev/null || true)"
+fi
+
+if [ "$REMOTE_SHA" = "$CURRENT_SHA" ]; then
+    exit 0
+fi
+
+PREV_TARGET=""
+if [ -L "$CURRENT_LINK" ]; then
+    PREV_TARGET="$(readlink "$CURRENT_LINK")"
+fi
+
+STAMP="$(date '+%Y%m%d%H%M%S')"
+STAGE_DIR="$RELEASES_DIR/rel-${SHORT_SHA}-${STAMP}-$$"
+mkdir -p -m 700 "$STAGE_DIR"
+
+cleanup_stage() {
+    if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
+        if [ ! -L "$CURRENT_LINK" ] || [ "$(readlink "$CURRENT_LINK")" != "$STAGE_DIR" ]; then
+            rm -rf "$STAGE_DIR"
+        fi
+    fi
+}
+trap cleanup_stage EXIT
+
+# Export origin/main cleanly into the staging directory.
+if ! git -C "$REPO_DIR" archive --format=tar "$REMOTE_SHA" | tar -xf - -C "$STAGE_DIR"; then
+    log_msg "failed to archive $SHORT_SHA into $STAGE_DIR"
+    exit 1
+fi
+printf '%s\n' "$REMOTE_SHA" > "$STAGE_DIR/.release-sha"
+chmod +x "$STAGE_DIR/install.sh" "$STAGE_DIR/doctor.sh" "$STAGE_DIR/update.sh" "$STAGE_DIR/python.sh" 2>/dev/null || true
+
+# Run GUI-free unit tests and dry-run install against the staged release.
+if ! MCL_PYTHON="$PY" "$STAGE_DIR/python.sh" -m unittest discover -s "$STAGE_DIR/tests" -q 2>>"$LOG_FILE"; then
+    log_msg "staged unit tests failed for $SHORT_SHA; keeping current release"
+    exit 1
+fi
+if ! MCL_PYTHON="$PY" "$STAGE_DIR/python.sh" "$STAGE_DIR/tests/ssh-mcp-client-selftest.py" >/dev/null 2>>"$LOG_FILE"; then
+    log_msg "staged ssh selftest failed for $SHORT_SHA; keeping current release"
+    exit 1
+fi
+if ! MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$STAGE_DIR/install.sh" --dry-run >/dev/null 2>>"$LOG_FILE"; then
+    log_msg "staged dry-run install failed for $SHORT_SHA; keeping current release"
+    exit 1
+fi
+
+# Atomically swap `current` to the new release, keeping the previous release intact.
+atomic_symlink "$STAGE_DIR" "$CURRENT_LINK"
+
+# Verify with doctor.sh; automatically roll back on any failure.
+DOCTOR_CMD="${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}"
+if ! MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$DOCTOR_CMD" >/dev/null 2>>"$LOG_FILE"; then
+    if [ -n "$PREV_TARGET" ] && [ -d "$PREV_TARGET" ]; then
+        atomic_symlink "$PREV_TARGET" "$CURRENT_LINK"
+        rm -rf "$STAGE_DIR"
+        log_msg "doctor.sh failed for $SHORT_SHA; rolled back to $PREV_TARGET"
+        notify "Mac Control Lanes rolled back" "Update $SHORT_SHA failed doctor.sh and was rolled back."
+    else
+        log_msg "doctor.sh failed for $SHORT_SHA; no previous release to roll back to"
+        notify "Mac Control Lanes update failed" "Update $SHORT_SHA failed doctor.sh."
+    fi
+    exit 1
+fi
+
+# Keep current and the 1 previous release directory to keep disk use small.
+"$PY" -I -B -c '
+import pathlib, shutil, sys
+releases = pathlib.Path(sys.argv[1])
+keep = {pathlib.Path(p).resolve() for p in sys.argv[2:] if p and pathlib.Path(p).exists()}
+dirs = sorted((p for p in releases.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+for old in dirs:
+    if old.resolve() in keep:
+        continue
+    if len(keep) < 2:
+        keep.add(old.resolve())
+        continue
+    shutil.rmtree(old, ignore_errors=True)
+' "$RELEASES_DIR" "$STAGE_DIR" "$PREV_TARGET"
+
+log_msg "updated to $SHORT_SHA (previous: ${PREV_TARGET:-none})"
+notify "Mac Control Lanes updated" "Updated to $SHORT_SHA. New agent sessions will use it."
+exit 0

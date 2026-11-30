@@ -1,0 +1,25 @@
+engine = "patchright" # or "playwright"
+# Repository used for auto-updates and bug-to-PR hints.
+repo = "TheMakerOfWorlds/mac-control-lanes"
+
+# Use the last component of Profile Path at chrome://version in this profile.
+# Give each machine its own directory mapping. Accounts and hints are optional.
+[profiles.main]
+directory = "Default"
+label = "Main browser"
+use = "Everyday browsing"
+# account = "owner@example.org"
+
+# Install on the second Mac first. Set up and verify a host alias in ~/.ssh/config.
+# Profile IDs below refer to [profiles] entries on THAT machine.
+# [remotes.studio]
+# ssh_host = "studio"
+# label = "Studio Mac"
+# timeout = 8
+# desktop = true
+# profiles = ["main"]
+
+# Extra client files for nonstandard installations.
+# [client_paths]
+# json = ["~/my-client/settings.json"]
+# codex = ["~/my-client/config.toml"]

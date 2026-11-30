@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+config.toml
+chrome-tokens/
+browser-output/
+backups/
+node_modules/
+*.bak
+.env

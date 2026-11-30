@@ -1,0 +1,12 @@
+Mac Control Lanes
+The integration scripts and documentation are offered under Apache License 2.0.
+
+src/ensure-patchright-background.py contains and modifies portions of the
+Patchright / Playwright relay implementation, licensed under Apache License 2.0.
+The local patch adds background pairing and failed-handshake cleanup to the
+pinned Patchright bundle. See LICENSE and licenses/Playwright-NOTICE.txt.
+
+Peekaboo is separately licensed under MIT. Its upstream copyright and terms
+appear in licenses/Peekaboo-MIT.txt. Installation preserves the release license,
+npm package notices and bundled third-party notices in the downloaded packages.
+The Playwright Extension is distributed separately through the Chrome Web Store.

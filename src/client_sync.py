@@ -1,0 +1,186 @@
+"""Merge stdio registrations while preserving other configuration and approvals."""
+import json
+import shutil
+import time
+import tomllib
+from pathlib import Path
+
+from settings import BIN, CONF, DEFAULT_REPO, HOME, atomic_write
+
+BEGIN = "# BEGIN mac-control-lanes"
+END = "# END mac-control-lanes"
+MD_BEGIN = "<!-- BEGIN mac-control-lanes -->"
+MD_END = "<!-- END mac-control-lanes -->"
+
+
+def targets(cfg):
+    found = {}
+
+    def add(kind, path, present=False):
+        path = Path(path).expanduser()
+        if present or path.exists() or (path.parent != HOME and path.parent.is_dir()):
+            found[path.resolve()] = kind
+
+    add("json", HOME / ".claude.json", (HOME / ".claude").is_dir() or bool(shutil.which("claude")))
+    add("codex", HOME / ".codex/config.toml", bool(shutil.which("codex")))
+    add("json", HOME / ".gemini/settings.json", bool(shutil.which("gemini")))
+    add(
+        "json",
+        HOME / "Library/Application Support/Claude/claude_desktop_config.json",
+        any((base / "Claude.app").exists() for base in (Path("/Applications"), HOME / "Applications")),
+    )
+    ag = HOME / ".gemini/antigravity"
+    add(
+        "json",
+        ag / "mcp_config.json",
+        any((base / "Antigravity.app").exists() for base in (Path("/Applications"), HOME / "Applications")),
+    )
+    for root in sorted((HOME / ".t3/userdata/providers/antigravity").glob("*/config")):
+        if root.is_dir():
+            add("json", root / "mcp_config.json")
+            add("gemini_md", root.parent / "GEMINI.md", True)
+    for kind, paths in cfg.get("client_paths", {}).items():
+        if kind not in {"json", "codex", "gemini_md"} or not isinstance(paths, list):
+            raise ValueError("client_paths accepts json, codex, and gemini_md path lists")
+        for path in paths:
+            if not Path(path).expanduser().is_absolute():
+                raise ValueError("Extra client paths must be absolute or start with ~/")
+            add(kind, path, True)
+    return found
+
+
+def render_json(raw, servers):
+    document = json.loads(raw) if raw is not None else {}
+    current = document.setdefault("mcpServers", {})
+    if not isinstance(current, dict):
+        raise ValueError("mcpServers must be a JSON object")
+    owned_commands = {
+        str(BIN / command) for command in ("agent-desktop-mcp", "agent-chrome-mcp", "agent-remote-mcp")
+    }
+    original = current.copy()
+    for key, value in original.items():
+        owned = isinstance(value, dict) and value.get("command") in owned_commands
+        if key in servers and not owned:
+            raise ValueError(f"Existing MCP server uses the name {key}")
+        if owned and key not in servers:
+            del current[key]
+    for key, value in servers.items():
+        current[key] = {**current.get(key, {}), **value}
+    if raw is not None and current == original:
+        return raw
+    return (json.dumps(document, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def render_codex(raw, servers):
+    source = (raw or b"").decode()
+    lines = source.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == BEGIN]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == END]
+    if starts or ends:
+        if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+            raise ValueError("Invalid mac-control-lanes markers")
+        del lines[starts[0] : ends[0] + 1]
+    prefix = "".join(lines)
+    existing = tomllib.loads(prefix).get("mcp_servers", {})
+    for key in servers:
+        if key in existing:
+            raise ValueError(f"Existing MCP server uses the name {key}")
+    block = [BEGIN]
+    for key, server in servers.items():
+        block.extend([
+            f"[mcp_servers.{key}]",
+            "command = " + json.dumps(server["command"], ensure_ascii=False),
+            "args = " + json.dumps(server["args"], ensure_ascii=False),
+            "",
+        ])
+    text = prefix + ("" if not prefix or prefix.endswith("\n") else "\n") + "\n".join([*block, END, ""])
+    if tomllib.loads(text)["mcp_servers"] != {**existing, **servers}:
+        raise ValueError("Unexpected TOML merge result")
+    return text.encode()
+
+
+def describe_lanes(cfg):
+    lines = [
+        "- `peekaboo`: native macOS desktop control of this Mac (background by default; `foreground: true` when needed)"
+    ]
+    for key, profile in cfg.get("profiles", {}).items():
+        label = profile.get("label") or key
+        use = profile.get("use")
+        detail = f" ({use})" if use else ""
+        lines.append(f"- `chrome-{key}`: Chrome, {label}{detail}, {profile['directory']} on this Mac")
+    for key, remote in cfg.get("remotes", {}).items():
+        rlabel = remote.get("label") or key
+        if remote.get("desktop", True):
+            lines.append(f"- `peekaboo-{key}`: native macOS desktop control of {rlabel} (other Mac, may be offline)")
+        for profile in remote.get("profiles", []):
+            lines.append(f"- `chrome-{key}-{profile}`: Chrome profile `{profile}` on {rlabel} (other Mac, may be offline)")
+    return "\n".join(lines)
+
+
+def render_gemini_md(raw, cfg):
+    repo = cfg.get("repo", DEFAULT_REPO)
+    section = (
+        f"{MD_BEGIN}\n"
+        "# Browser and desktop control on this Mac\n\n"
+        "## Lanes\n"
+        f"{describe_lanes(cfg)}\n\n"
+        "## How they work\n"
+        "You have full control of native macOS apps (`peekaboo*`) and real Chrome profiles (`chrome-*`).\n"
+        "Happens automatically unless you change it:\n"
+        "- Native actions run in the background without focusing apps or moving the cursor; per-app locking lets agents work on different apps in parallel; idle Peekaboo stops after 10 min.\n"
+        "- Chrome lanes open in their own window behind the user's with a per-session tab group and inactive new tabs; browser output older than 24 h is pruned; nothing auto-closes tabs.\n"
+        "- Other agents may use the same Chrome profile at the same time in their own windows; only touch your own tabs.\n"
+        "- CAPTCHA/2FA challenges trigger a macOS notification—never solve or bypass them; wait with `browser_wait_for` (up to 10 min) for the human to complete it in your visible window.\n"
+        "How to change it:\n"
+        "- Pass `foreground: true` on `peekaboo*` only when foreground input is needed; re-read fresh AX state (`inspect_ui`) before retrying an unconfirmed click.\n"
+        "- To help on a user's tab, ask them to drag it into your tab group (never closed by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
+        "- Close what you open (`browser_tabs` close / `browser_close`); leave a tab open only if the user needs it and say which. If unsure which profile, call `chrome_profile_auth_status`.\n"
+        "- Lanes on another Mac may be offline—if unavailable, tell the user and don't keep retrying. Never send messages, emails, payments, or reveal credentials unless explicitly asked.\n"
+        f"- If you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to {repo} for review; only do so if they agree.\n"
+        f"{MD_END}\n"
+    )
+    source = (raw or b"").decode()
+    if not source:
+        return section.encode()
+    lines = source.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == MD_BEGIN]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == MD_END]
+    if starts or ends:
+        if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+            raise ValueError("Invalid mac-control-lanes markers in GEMINI.md")
+        del lines[starts[0] : ends[0] + 1]
+        prefix = "".join(lines)
+    else:
+        prefix = source
+    sep = "" if not prefix or prefix.endswith("\n\n") else ("\n" if prefix.endswith("\n") else "\n\n")
+    return (prefix + sep + section).encode()
+
+
+def plan(cfg, servers):
+    changes = []
+    for path, kind in targets(cfg).items():
+        raw = path.read_bytes() if path.exists() else None
+        try:
+            if kind == "codex":
+                new = render_codex(raw, servers)
+            elif kind == "gemini_md":
+                new = render_gemini_md(raw, cfg)
+            else:
+                new = render_json(raw, servers)
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError(f"Cannot merge {path}: {error}") from None
+        changes.append((path, raw, new))
+    return changes
+
+
+def apply(changes):
+    for path, original, new in changes:
+        if original == new:
+            continue
+        if (path.read_bytes() if path.exists() else None) != original:
+            raise ValueError(f"{path} changed during installation. Rerun to merge its current contents")
+        if original is not None:
+            backup = CONF / "backups" / f"{time.time_ns()}-{path.name}"
+            atomic_write(backup, original)
+            print(f"Backup of {path}: {backup}")
+        atomic_write(path, new)

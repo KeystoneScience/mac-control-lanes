@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test stand-in for ssh: "connects" at once and runs the remote command on this Mac.
+for a; do last="$a"; done
+[ -n "${LANE_TEST_PIDFILE:-}" ] && echo $$ > "$LANE_TEST_PIDFILE"
+exec /bin/sh -c "exec $last"

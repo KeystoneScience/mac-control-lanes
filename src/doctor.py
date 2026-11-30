@@ -1,0 +1,88 @@
+"""Local, read-only checks. Never opens Chrome, starts Peekaboo or reads tokens."""
+import json
+import os
+import stat
+import sys
+
+import client_sync
+from settings import (
+    APP,
+    BIN,
+    CHROME,
+    CONFIG,
+    CURRENT,
+    DATA,
+    DEPS,
+    HOME,
+    LAUNCHD_PLIST,
+    PEEK,
+    PEEK_VERSION,
+    TOKENS,
+    lanes,
+    load,
+)
+
+
+def main():
+    failures = []
+
+    def check(ok, description):
+        print(("OK   " if ok else "FAIL ") + description)
+        if not ok:
+            failures.append(description)
+
+    check(sys.platform == "darwin", "macOS host")
+    check(
+        os.access(PEEK / "peekaboo", os.X_OK) and (APP / "Contents/Info.plist").exists(),
+        f"Pinned Peekaboo {PEEK_VERSION} CLI and bridge app",
+    )
+    check(
+        (HOME / "Library/Application Support/Peekaboo/bridge.sock").is_socket(),
+        "Peekaboo bridge socket (open the installed app if missing)",
+    )
+    for entry, version in (("patchright-core", "1.64.3"), ("@playwright/mcp", "0.0.85")):
+        manifest = DEPS / "node_modules" / entry / "package.json"
+        check(manifest.exists() and json.loads(manifest.read_text())["version"] == version, f"{entry} {version}")
+    runtime = DATA / "runtime.json"
+    check(runtime.is_file() and os.access(json.loads(runtime.read_text())["node"], os.X_OK), "Recorded Node executable")
+    check(
+        CURRENT.is_symlink() and (CURRENT / "src/serialized-mcp.py").is_file() and (CURRENT / "src/launch.py").is_file(),
+        "Active release symlink (current)",
+    )
+    for exe in ("agent-desktop-mcp", "agent-chrome-mcp", "agent-remote-mcp", "pair-chrome"):
+        check(os.access(BIN / exe, os.X_OK), exe)
+    check(CONFIG.is_file(), "User configuration")
+    if CONFIG.is_file():
+        cfg = load()
+        for key, row in cfg.get("profiles", {}).items():
+            check((CHROME / row["directory"]).is_dir(), f"{key} profile exists")
+            extensions = CHROME / row["directory"] / "Extensions" / "mmlmfjhmonkocbjadbfplnigmagldckm"
+            check(any(extensions.glob("*/manifest.json")), f"{key} Playwright Extension files present")
+            path = TOKENS / row["directory"]
+            if path.exists() or path.is_symlink():
+                info = path.lstat()
+                check(
+                    stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_uid == os.getuid(),
+                    f"{key} pairing-file ownership and mode",
+                )
+            else:
+                print(f"INFO {key} uses manual approval until paired")
+        changes = client_sync.plan(cfg, lanes(cfg))
+        for path, old, new in changes:
+            check(old == new, f"Registered servers in {path}")
+        if not changes:
+            print("INFO no clients detected")
+        for key in cfg.get("remotes", {}):
+            print(f"INFO SSH lane {key} configured (no connection attempted)")
+    if LAUNCHD_PLIST.is_file():
+        print(f"OK   Auto-update launchd agent installed ({LAUNCHD_PLIST})")
+    else:
+        print("INFO Auto-update launchd agent not installed")
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        raise SystemExit(str(error))

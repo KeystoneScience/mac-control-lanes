@@ -1,0 +1,29 @@
+"""A deterministic stdio MCP server for lock and reconnect tests."""
+import json
+import sys
+import time
+from pathlib import Path
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "fixture", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("permissions", "sleep")]}
+    elif method == "tools/call":
+        args = request["params"].get("arguments", {})
+        if args.get("record"):
+            with Path(args["record"]).open("a") as stream:
+                stream.write("start\n")
+        time.sleep(args.get("duration", 0) / 1000)
+        if args.get("record"):
+            with Path(args["record"]).open("a") as stream:
+                stream.write("end\n")
+        result = {"content": [{"type": "text", "text": "fixture complete"}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)

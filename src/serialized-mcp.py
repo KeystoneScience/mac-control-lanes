@@ -1,0 +1,1696 @@
+#!/usr/bin/env python3
+"""Run an MCP stdio server with lazy backend startup, per-lane inventory caching,
+Peekaboo idle stop, Chrome challenge handoff, and tools/call serialization.
+
+usage: serialized-mcp.py LOCK_NAME [--chrome|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]
+
+Each tools/call holds ~/.config/mac-control-lanes/locks/LOCK_NAME.lock (shared by
+every agent using the lane) until its response arrives. MCP initialization and
+tools/list are answered from a per-lane cache under ~/.config/mac-control-lanes/mcp-cache/
+without spawning the real backend until the first tools/call (or another request
+the cache cannot answer).
+
+--chrome is for agent-chrome-mcp, whose server preloads chrome-tab-janitor.cjs.
+--peekaboo is the unified native Peekaboo lane (background by default, full
+foreground/clipboard capability when explicitly requested).
+
+Nothing is ever closed automatically on Chrome lanes. Chrome lanes only:
+  - tell agents to close tabs they no longer use;
+  - make browser_close close every tab the agent's session opened (and its
+    now-empty window), then disconnect;
+  - detect human-verification challenges (CAPTCHA/2FA) on navigate/snapshot
+    results, notify the user via macOS notification, and instruct the agent to
+    wait via browser_wait_for rather than attempting to solve or bypass them.
+
+Peekaboo lanes stop their idle backend after AGENT_PEEKABOO_IDLE_TIMEOUT seconds
+(default 600s = 10 minutes) with no calls, cleanly closing stdin so Peekaboo
+releases its Bridge session, and restart lazily on the next call.
+"""
+import copy
+import fcntl
+import hashlib
+import json
+import os
+import queue
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+PROFILE_AUTH_TOOL_NAME = "chrome_profile_auth_status"
+PROFILE_AUTH_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chrome-profile-auth.py")
+DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
+CACHE_VERSION = 2
+DEFAULT_PEEKABOO_IDLE_TIMEOUT = 600.0
+DEFAULT_LOCK_WAIT_TIMEOUT = 30.0
+CHROME_EXCLUSIVE_TOOLS = frozenset((
+    "browser_resize",
+    "browser_emulate_media",
+    "browser_start_tracing",
+    "browser_stop_tracing",
+    "browser_start_recording",
+    "browser_stop_recording",
+    "browser_start_video",
+    "browser_stop_video",
+    "browser_video_chapter",
+    "browser_video_hide_actions",
+    "browser_video_show_actions",
+    "browser_cookie_clear",
+    "browser_cookie_delete",
+    "browser_cookie_set",
+    "browser_set_storage_state",
+))
+SNAP_TEXT_RE = re.compile(r"Snapshot ID:\s*(\S+)")
+PAGE_URL_RE = re.compile(r"(?:Page URL|URL):\s*(https?://\S+)", re.I)
+CHALLENGE_TOOLS = frozenset(("browser_navigate", "browser_navigate_back", "browser_snapshot"))
+CHALLENGE_PATTERNS = (
+    ("Cloudflare verification", re.compile(
+        r"challenges\.cloudflare\.com|cf-turnstile|checking your browser before accessing"
+        r"|attention required!\s*\|\s*cloudflare|checking if the site connection is secure"
+        r"|page title:\s*just a moment\.\.\.",
+        re.I,
+    )),
+    ("reCAPTCHA", re.compile(
+        r"google\.com/recaptcha|recaptcha/api2|g-recaptcha|i['\u2019]m not a robot",
+        re.I,
+    )),
+    ("hCaptcha", re.compile(r"hcaptcha\.com|h-captcha", re.I)),
+    ("CAPTCHA / human verification", re.compile(
+        r"verify (?:that )?you are human|confirm you are human|prove you are human"
+        r"|human verification|px-captcha|perimeterx|arkoselabs|funcaptcha|datadome"
+        r"|press\s*(?:&|and)\s*hold(?:\s+to\s+confirm)?",
+        re.I,
+    )),
+    ("2FA / verification code", re.compile(
+        r"enter (?:the )?(?:6-digit |one-time )?(?:verification |security )?code"
+        r"|enter the code we sent|two-factor authentication|2-step verification"
+        r"|two-step verification|one-time passcode|one-time verification code",
+        re.I,
+    )),
+)
+challenge_notify_lock = threading.Lock()
+challenge_notify_times = {}
+
+
+def bug_to_pr_line():
+    repo = os.environ.get("MCL_REPO") or DEFAULT_REPO
+    return (
+        f"If you hit a bug or rough edge in these tools, tell the user and offer to fix it "
+        f"and open a PR to {repo} for review; only do so if they agree."
+    )
+
+
+def chrome_instructions():
+    label = os.environ.get("AGENT_CHROME_PROFILE_LABEL") or "the selected Chrome profile"
+    directory = os.environ.get("AGENT_CHROME_PROFILE_DIR") or "the configured profile directory"
+    account = os.environ.get("AGENT_CHROME_PROFILE_ACCOUNT")
+    use_hint = os.environ.get("AGENT_CHROME_PROFILE_USE_HINT")
+    identity = f"{label} ({directory})"
+    if account:
+        identity += f", account {account}"
+    hint = f" Use: {use_hint}" if use_hint else ""
+    return (
+        f"You have full control of Chrome profile {identity} on this Mac.{hint}\n"
+        f"Use the named lane that owns the task (call `{PROFILE_AUTH_TOOL_NAME}` if unsure; read-only, opens nothing).\n"
+        "Happens automatically unless you change it:\n"
+        "- Opens in its own normal Chrome window behind the user's with a per-session tab group and inactive new tabs (no focus steal).\n"
+        "- Other agents may use this profile at the same time in their own windows; only touch your own tabs.\n"
+        "- Verification/CAPTCHA/2FA challenges trigger a macOS notification; do not solve or bypass them—call `browser_wait_for` (up to 10 min) until the human completes it in your visible window.\n"
+        "- Saved browser output older than 24 h (or over 200 MB) is pruned; nothing auto-closes your tabs.\n"
+        "How to change it:\n"
+        "- User's active tab: ask the user to drag it into your tab group (or use the `peekaboo` lane via Chrome's AX tree); shared user tabs are never closed by `browser_close`.\n"
+        "- Leaving tabs open: leave a tab open only if the user still needs it and say which one.\n"
+        "Close what you open: `browser_tabs` (action \"close\") for tabs, `browser_close` when done (closes only your tabs and your empty window).\n"
+        f"{bug_to_pr_line()}"
+    )
+
+
+CLOSE_DESCRIPTION = (
+    "Close every tab you opened in this Chrome profile (and your window if now empty), "
+    "then disconnect. Shared user tabs are released, not closed. Next browser call reconnects."
+)
+
+
+def peekaboo_instructions():
+    return (
+        "You have full control of native macOS apps on this Mac (background, foreground, global shortcuts, temporary clipboard).\n"
+        "Happens automatically unless you change it:\n"
+        "- Targeted actions (`app_target=\"PID:<pid>\"` + `window_id`, fresh `inspect_ui`/`see`, then `click`/`set_value`) run in the background without focusing apps or moving the cursor.\n"
+        "- Per-app locking lets agents work on different apps in parallel; foreground and unscoped calls run exclusively.\n"
+        "- Idle backend stops after 10 min (restarts lazily; re-snapshot if expired); observation temp files older than 24 h are pruned.\n"
+        "- macOS privacy (TCC) prompts (Allow/Don't Allow) notify the user—never click them; wait for the user.\n"
+        "- Background `app(action=\"launch\")` cold-starts non-activating via `open -g` unless `foreground: true`.\n"
+        "How to change it:\n"
+        "- Pass `foreground: true` (or `capture_focus: \"foreground\"`) only when foreground input is needed or after a background attempt fails—never rely on hidden retries.\n"
+        "- Minimized/off-screen windows: restore via `window(action=\"restore\", app=\"PID:<pid>\", window_id=<id>)` (or `focus` if in Stage Manager) before clicking.\n"
+        "- If a click returns unconfirmed or errors after dispatch, re-read fresh AX state (`inspect_ui`) before retrying.\n"
+        "- Use this lane (Chrome's AX tree) when helping on a user's unattached Chrome tab.\n"
+        f"{bug_to_pr_line()}"
+    )
+
+PID_TARGET_RE = re.compile(r"^PID:([1-9][0-9]*)$")
+TCC_OBSERVE_TOOLS = frozenset(("inspect_ui", "see", "dialog", "verify_state"))
+TCC_PHRASE_RE = re.compile(
+    r"would like to (?:access|control|a[d]minister|receive keystrokes|record)|wants to make changes",
+    re.I,
+)
+TCC_CONTEXT_RE = re.compile(
+    r"UserNotificationCenter|SecurityAgent|universalAccessAuthWarn|Don[\u2019']t Allow|Open System Settings|\bAllow\b",
+    re.I,
+)
+WINDOW_CLOSED_ERROR_MARKERS = (
+    "trustworthy exact target receipt",
+    "final target identity validation failed",
+    "exact window changed before completion validation",
+    "Click did not return a confirmed outcome",
+)
+session_snapshots = {}    # snapshot_id -> pid (int), background per-app lock tracking
+snapshot_windows = {}     # snapshot_id -> (pid, window_id) for post-click re-observation
+current_snapshots = set() # snapshot_ids issued by the current Peekaboo backend generation
+expired_snapshots = set() # snapshot_ids from before a Peekaboo idle stop / restart
+had_idle_stop = False
+
+
+def extract_site_from_text(text):
+    m = PAGE_URL_RE.search(text or "")
+    if not m:
+        return "this page"
+    url = m.group(1).rstrip(").,;]>\"'")
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.hostname:
+            return parsed.hostname
+    except Exception:
+        pass
+    return url[:80]
+
+
+def detect_human_challenge(text):
+    if not text:
+        return None
+    for kind, pattern in CHALLENGE_PATTERNS:
+        if pattern.search(text):
+            return (kind, extract_site_from_text(text))
+    low = text.lower()
+    if "just a moment..." in low and ("cloudflare" in low or "ray id" in low or "verify" in low):
+        return ("Cloudflare verification", extract_site_from_text(text))
+    if "authenticator app" in low and "code" in low:
+        return ("2FA / verification code", extract_site_from_text(text))
+    if "sms" in low and "verification code" in low:
+        return ("2FA / verification code", extract_site_from_text(text))
+    return None
+
+
+def notify_human_challenge(kind, site):
+    if os.environ.get("AGENT_CHALLENGE_NO_NOTIFY", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        cooldown = float(os.environ.get("AGENT_CHALLENGE_NOTIFY_COOLDOWN", "60"))
+    except ValueError:
+        cooldown = 60.0
+    key = (site, kind)
+    now = time.monotonic()
+    with challenge_notify_lock:
+        prev = challenge_notify_times.get(key)
+        if prev is not None and (now - prev) < cooldown:
+            return False
+        challenge_notify_times[key] = now
+
+    label = os.environ.get("AGENT_CHROME_PROFILE_LABEL") or os.environ.get("AGENT_CHROME_PROFILE_DIR") or "Chrome"
+    title = f"Verification needed ({label})"
+    body = f"{kind} on {site}. Complete it in the agent's Chrome window."
+    test_cmd = os.environ.get("AGENT_CHALLENGE_NOTIFY_CMD")
+    try:
+        if test_cmd:
+            subprocess.Popen(
+                [test_cmd, title, body],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
+            subprocess.Popen(
+                ["/usr/bin/osascript", "-e", script, body, title],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        return True
+    except OSError:
+        return False
+
+
+def maybe_annotate_challenge(tool_name, response_line):
+    if not chrome or tool_name not in CHALLENGE_TOOLS:
+        return response_line
+    try:
+        reply = json.loads(response_line)
+        result = reply.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            return response_line
+        content = result.get("content")
+        if not isinstance(content, list):
+            return response_line
+        combined = "\n".join(
+            item.get("text", "") for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        found = detect_human_challenge(combined)
+        if not found:
+            return response_line
+        kind, site = found
+        notify_human_challenge(kind, site)
+        notice = (
+            f"[agent-control] Human verification detected ({kind} on {site}). "
+            "A macOS notification was sent to the user. Do NOT attempt to solve or bypass it—"
+            "the user can complete it directly in your visible Chrome window. "
+            "Call browser_wait_for (e.g. textGone or time, up to 600s / 10 min by default) until the challenge is gone."
+        )
+        content.append({"type": "text", "text": notice})
+        return encode(reply)
+    except Exception:
+        return response_line
+
+
+def detect_tcc_prompt(text):
+    if not text:
+        return None
+    if not (TCC_PHRASE_RE.search(text) and TCC_CONTEXT_RE.search(text)):
+        return None
+    for line in text.splitlines():
+        if TCC_PHRASE_RE.search(line):
+            cleaned = line.strip()
+            if len(cleaned) > 140:
+                cleaned = cleaned[:137] + "..."
+            return cleaned
+    return "macOS privacy permission prompt"
+
+
+def notify_tcc_prompt(detail):
+    if os.environ.get("AGENT_CHALLENGE_NO_NOTIFY", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        cooldown = float(os.environ.get("AGENT_CHALLENGE_NOTIFY_COOLDOWN", "60"))
+    except ValueError:
+        cooldown = 60.0
+    key = ("tcc", detail[:80])
+    now = time.monotonic()
+    with challenge_notify_lock:
+        prev = challenge_notify_times.get(key)
+        if prev is not None and (now - prev) < cooldown:
+            return False
+        challenge_notify_times[key] = now
+
+    title = "macOS privacy prompt"
+    body = f"{detail} — respond directly on this Mac; the agent will not click Allow/Don't Allow."
+    test_cmd = os.environ.get("AGENT_CHALLENGE_NOTIFY_CMD")
+    try:
+        if test_cmd:
+            subprocess.Popen(
+                [test_cmd, title, body],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
+            subprocess.Popen(
+                ["/usr/bin/osascript", "-e", script, body, title],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        return True
+    except OSError:
+        return False
+
+
+def maybe_annotate_tcc(tool_name, response_line):
+    if not peekaboo_mode or tool_name not in TCC_OBSERVE_TOOLS:
+        return response_line
+    try:
+        reply = json.loads(response_line)
+        result = reply.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            return response_line
+        content = result.get("content")
+        if not isinstance(content, list):
+            return response_line
+        combined = "\n".join(
+            item.get("text", "") for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        detail = detect_tcc_prompt(combined)
+        if not detail:
+            return response_line
+        notify_tcc_prompt(detail)
+        notice = (
+            "[agent-control] macOS privacy (TCC) prompt detected. "
+            "A macOS notification was sent to the user. Do NOT click Allow or Don't Allow—"
+            "wait for the user to respond directly."
+        )
+        content.append({"type": "text", "text": notice})
+        return encode(reply)
+    except Exception:
+        return response_line
+
+
+def maybe_annotate_window_closed(proc, message, response_line):
+    if not peekaboo_mode:
+        return response_line
+    params = message.get("params") or {}
+    if params.get("name") not in ("click", "dialog"):
+        return response_line
+    try:
+        reply = json.loads(response_line)
+        result = reply.get("result")
+        if not isinstance(result, dict) or not result.get("isError"):
+            return response_line
+        content = result.get("content")
+        if not isinstance(content, list):
+            return response_line
+        combined = "\n".join(
+            item.get("text", "") for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        if not any(marker in combined for marker in WINDOW_CLOSED_ERROR_MARKERS):
+            return response_line
+        meta = result.get("_meta") or {}
+        receipt = meta.get("target_receipt") or {}
+        pid = receipt.get("pid") if type(receipt.get("pid")) is int and receipt.get("pid") > 0 else None
+        wid = receipt.get("window_id") if type(receipt.get("window_id")) is int and receipt.get("window_id") > 0 else None
+        args = params.get("arguments") or {}
+        if (pid is None or wid is None) and isinstance(args.get("snapshot"), str):
+            with backend_lock:
+                tracked = snapshot_windows.get(args["snapshot"])
+            if tracked:
+                if pid is None:
+                    pid = tracked[0]
+                if wid is None:
+                    wid = tracked[1]
+        if pid is None or wid is None or proc is None or proc.poll() is not None:
+            return response_line
+        reobs_id = f"__ser_reobs_{message.get('id')}_{threading.get_ident()}"
+        reobs_req = encode({
+            "jsonrpc": "2.0",
+            "id": reobs_id,
+            "method": "tools/call",
+            "params": {
+                "name": "window",
+                "arguments": {"action": "list", "app": f"PID:{pid}"},
+            },
+        })
+        reobs_raw = send_and_wait(proc, reobs_id, reobs_req, timeout=5.0)
+        reobs_msg = json.loads(reobs_raw)
+        reobs_res = reobs_msg.get("result") or {}
+        reobs_txt = "\n".join(
+            item.get("text", "") for item in (reobs_res.get("content") or [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        window_still_present = (not reobs_res.get("isError")) and (f"[ID: {wid}," in reobs_txt)
+        if not window_still_present:
+            content.append({
+                "type": "text",
+                "text": "[agent-control] The window closed after the click — likely succeeded; verify before retrying.",
+            })
+            return encode(reply)
+    except Exception:
+        pass
+    return response_line
+
+
+def maybe_background_app_launch(message, response_line):
+    if not peekaboo_mode:
+        return response_line
+    params = message.get("params") or {}
+    if params.get("name") != "app":
+        return response_line
+    args = params.get("arguments")
+    if not isinstance(args, dict) or args.get("action") != "launch" or args.get("foreground") is True:
+        return response_line
+    try:
+        reply = json.loads(response_line)
+        result = reply.get("result")
+        if not isinstance(result, dict) or not result.get("isError"):
+            return response_line
+        content = result.get("content")
+        if not isinstance(content, list):
+            return response_line
+        combined = "\n".join(
+            item.get("text", "") for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        if "Cold background app launch is refused" not in combined:
+            return response_line
+        name = args.get("name")
+        bundle_id = args.get("bundleId")
+        if not (isinstance(bundle_id, str) and bundle_id.strip()) and not (isinstance(name, str) and name.strip()):
+            return response_line
+        open_bin = os.environ.get("AGENT_OPEN_CMD") or "/usr/bin/open"
+        open_cmd = [open_bin, "-g"]
+        if args.get("newInstance") is True:
+            open_cmd.append("-n")
+        if isinstance(bundle_id, str) and bundle_id.strip():
+            open_cmd.extend(["-b", bundle_id.strip()])
+            target_label = bundle_id.strip()
+        else:
+            open_cmd.extend(["-a", name.strip()])
+            target_label = name.strip()
+        targets = args.get("openTargets")
+        if isinstance(targets, list):
+            for t in targets:
+                if isinstance(t, str) and t:
+                    open_cmd.append(t)
+        completed = subprocess.run(open_cmd, capture_output=True, text=True, timeout=15, check=False)
+        if completed.returncode == 0:
+            if args.get("waitUntilReady") is True or args.get("waitForWindow") is True:
+                time.sleep(0.5)
+            return encode({
+                "jsonrpc": "2.0",
+                "id": message.get("id"),
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": (
+                            f"[ok] Launched '{target_label}' in the background via open -g (non-activating). "
+                            "Call app(action=\"list\") to get its PID."
+                        ),
+                    }],
+                },
+            })
+        err_detail = (completed.stderr or completed.stdout or "").strip()
+        if err_detail:
+            content.append({"type": "text", "text": f"[agent-control] open -g fallback failed: {err_detail}"})
+            return encode(reply)
+    except Exception:
+        pass
+    return response_line
+
+
+def serialize_all_enabled():
+    return os.environ.get("AGENT_PEEKABOO_SERIALIZE_ALL", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def chrome_serialize_all_enabled():
+    return os.environ.get("AGENT_CHROME_SERIALIZE_ALL", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def chrome_serialize_handshake_enabled():
+    val = os.environ.get("AGENT_CHROME_SERIALIZE_HANDSHAKE", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+class LockTimeoutError(RuntimeError):
+    pass
+
+
+def lock_wait_timeout():
+    try:
+        return max(0.1, float(os.environ.get("AGENT_LOCK_WAIT_TIMEOUT", str(DEFAULT_LOCK_WAIT_TIMEOUT))))
+    except ValueError:
+        return DEFAULT_LOCK_WAIT_TIMEOUT
+
+
+def lock_label(app_pid=None):
+    if app_pid is not None:
+        return f"app PID:{app_pid}"
+    if chrome:
+        label = os.environ.get("AGENT_CHROME_PROFILE_LABEL") or os.environ.get("AGENT_CHROME_PROFILE_DIR") or lock_name
+        return f"profile {label}"
+    return f"lane {lock_name}"
+
+
+def acquire_flock(fd, mode, label):
+    timeout = lock_wait_timeout()
+    start = time.monotonic()
+    deadline = start + timeout
+    warned_at = 0.0
+    delay = 0.02
+    while True:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+        now = time.monotonic()
+        if shutting_down:
+            raise RuntimeError("serializer is shutting down")
+        if now >= deadline:
+            raise LockTimeoutError(
+                f"{label} busy with exclusive op, retrying timed out after {timeout:.1f}s"
+            )
+        if (now - start) >= 1.0 and (now - warned_at) >= 5.0:
+            warned_at = now
+            try:
+                sys.stderr.write(f"[serialized-mcp] {label} busy with exclusive op, retrying\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+        time.sleep(min(delay, max(0.005, deadline - now)))
+        delay = min(0.1, delay * 1.5)
+
+
+def classify_chrome_call(message):
+    if chrome_serialize_all_enabled():
+        return (fcntl.LOCK_EX, None, None)
+    params = message.get("params") or {}
+    name = params.get("name")
+    if name in CHROME_EXCLUSIVE_TOOLS:
+        return (fcntl.LOCK_EX, None, None)
+    if chrome_serialize_handshake_enabled() and not chrome_connected and name != "browser_close":
+        return (fcntl.LOCK_EX, None, None)
+    return (fcntl.LOCK_SH, None, None)
+
+
+def classify_call(message):
+    if chrome:
+        return classify_chrome_call(message)
+    return classify_peekaboo_call(message)
+
+
+def parse_pid_target(value):
+    if not isinstance(value, str):
+        return None
+    m = PID_TARGET_RE.match(value.strip())
+    return int(m.group(1)) if m else None
+
+
+def classify_peekaboo_call(message):
+    """Return (outer_mode, app_pid, app_mode) for a tools/call message.
+
+    In background mode (unless AGENT_PEEKABOO_SERIALIZE_ALL is set), allowlisted
+    PID/window-scoped background calls take LOCK_SH on peekaboo.lock plus a
+    per-app lock (LOCK_SH for reads, LOCK_EX for writes). Everything else takes
+    LOCK_EX on peekaboo.lock.
+    """
+    if peekaboo_mode not in ("unified", "background") or serialize_all_enabled():
+        return (fcntl.LOCK_EX, None, None)
+    params = message.get("params") or {}
+    name = params.get("name")
+    args = params.get("arguments")
+    if not isinstance(args, dict):
+        return (fcntl.LOCK_EX, None, None)
+    if (
+        args.get("foreground") is True
+        or args.get("background") is False
+        or args.get("capture_focus") == "foreground"
+    ):
+        return (fcntl.LOCK_EX, None, None)
+
+    if name == "window":
+        if args.get("action") == "list":
+            pid = parse_pid_target(args.get("app"))
+            if pid is not None:
+                return (fcntl.LOCK_SH, pid, fcntl.LOCK_SH)
+        return (fcntl.LOCK_EX, None, None)
+
+    if name in ("inspect_ui", "see", "verify_state"):
+        if args.get("web_focus") is True:
+            return (fcntl.LOCK_EX, None, None)
+        pid = parse_pid_target(args.get("app_target"))
+        wid = args.get("window_id")
+        if pid is not None and type(wid) is int and wid > 0:
+            return (fcntl.LOCK_SH, pid, fcntl.LOCK_SH)
+        return (fcntl.LOCK_EX, None, None)
+
+    if name in ("set_value", "click"):
+        snap = args.get("snapshot")
+        elem = args.get("on")
+        if not (isinstance(snap, str) and snap and isinstance(elem, str) and elem):
+            return (fcntl.LOCK_EX, None, None)
+        with backend_lock:
+            snap_pid = session_snapshots.get(snap)
+        if snap_pid is None:
+            return (fcntl.LOCK_EX, None, None)
+        explicit_pid = args.get("pid")
+        if explicit_pid is not None and (type(explicit_pid) is not int or explicit_pid != snap_pid):
+            return (fcntl.LOCK_EX, None, None)
+        return (fcntl.LOCK_SH, snap_pid, fcntl.LOCK_EX)
+
+    return (fcntl.LOCK_EX, None, None)
+
+
+def record_snapshot_pid(message, response_line, fallback_pid):
+    if not peekaboo_mode:
+        return
+    params = message.get("params") or {}
+    if params.get("name") not in ("inspect_ui", "see"):
+        return
+    try:
+        reply = json.loads(response_line)
+        result = reply.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            return
+        meta = result.get("_meta") or {}
+        sids = []
+        meta_sid = meta.get("snapshot_id")
+        if isinstance(meta_sid, str) and meta_sid and meta_sid != "latest":
+            sids.append(meta_sid)
+        for item in result.get("content") or []:
+            if isinstance(item, dict) and item.get("type") == "text":
+                for m in SNAP_TEXT_RE.finditer(item.get("text") or ""):
+                    sid = m.group(1)
+                    if sid and sid != "latest" and sid not in sids:
+                        sids.append(sid)
+        if not sids:
+            return
+        receipt = meta.get("target_receipt") or {}
+        pid = receipt.get("pid") if type(receipt.get("pid")) is int and receipt.get("pid") > 0 else fallback_pid
+        args = params.get("arguments") or {}
+        wid = receipt.get("window_id") if type(receipt.get("window_id")) is int and receipt.get("window_id") > 0 else (
+            args.get("window_id") if type(args.get("window_id")) is int and args.get("window_id") > 0 else None
+        )
+        with backend_lock:
+            for sid in sids:
+                current_snapshots.add(sid)
+                expired_snapshots.discard(sid)
+                if pid is not None and wid is not None:
+                    snapshot_windows[sid] = (pid, wid)
+                    while len(snapshot_windows) > 64:
+                        snapshot_windows.pop(next(iter(snapshot_windows)))
+                if peekaboo_mode in ("unified", "background") and pid is not None:
+                    session_snapshots[sid] = pid
+                    while len(session_snapshots) > 64:
+                        session_snapshots.pop(next(iter(session_snapshots)))
+    except Exception:
+        pass
+
+
+def check_expired_snapshot(message):
+    """Return an error response line if a Peekaboo call references an expired snapshot."""
+    if not peekaboo_mode:
+        return None
+    params = message.get("params") or {}
+    args = params.get("arguments")
+    if not isinstance(args, dict):
+        return None
+    snap = args.get("snapshot")
+    if not isinstance(snap, str) or not snap:
+        snap = args.get("snapshot_id")
+    if not isinstance(snap, str) or not snap:
+        return None
+    with backend_lock:
+        is_expired = (snap in expired_snapshots) or (
+            snap == "latest" and had_idle_stop and not current_snapshots
+        )
+    if not is_expired:
+        return None
+    text = (
+        f"Snapshot '{snap}' is from before the idle Peekaboo backend restart: "
+        "snapshot expired, call see again (or inspect_ui) to capture a fresh snapshot."
+    )
+    return encode({
+        "jsonrpc": "2.0",
+        "id": message.get("id"),
+        "result": {
+            "isError": True,
+            "content": [{"type": "text", "text": text}],
+        },
+    })
+
+
+def open_app_lock(pid):
+    app_dir = os.path.join(lock_root, "apps")
+    os.makedirs(app_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(app_dir, f"app-pid-{pid}.lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        os.close(fd)
+        raise RuntimeError("unsafe per-app lock inode")
+    return fd
+
+
+def write_line(line):
+    with output_lock:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+
+
+def encode(message):
+    return (json.dumps(message, separators=(",", ":")) + "\n").encode()
+
+
+def tools_signature(tools_result):
+    names = sorted(tool.get("name", "") for tool in (tools_result or {}).get("tools", []))
+    return json.dumps(names)
+
+
+def compute_fingerprint():
+    """Fast filesystem-only fingerprint of the backend binary/engine."""
+    file_entries = []
+    seen = set()
+
+    def stat_path(path):
+        if not isinstance(path, str) or not path or path in seen:
+            return
+        seen.add(path)
+        try:
+            real = os.path.realpath(path)
+            st = os.stat(real)
+            if stat.S_ISREG(st.st_mode):
+                file_entries.append([path, real, st.st_size, st.st_mtime_ns, st.st_ino])
+        except OSError:
+            pass
+
+    for token in command:
+        if os.path.sep in token or token.endswith((".py", ".js", ".cjs", ".mjs")):
+            stat_path(token)
+
+    core_lib = os.environ.get("AGENT_CHROME_CORE_LIB") if chrome else None
+    if core_lib:
+        stat_path(os.path.join(core_lib, "coreBundle.js"))
+        stat_path(os.path.join(os.path.dirname(core_lib), "package.json"))
+
+    payload = {
+        "version": CACHE_VERSION,
+        "mode": mode_tag,
+        "command": command,
+        "chrome_engine": os.environ.get("AGENT_CHROME_ENGINE", "patchright") if chrome else None,
+        "chrome_core_lib": core_lib,
+        "files": file_entries,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_cache():
+    try:
+        with open(cache_path, "r") as handle:
+            data = json.load(handle)
+        if (
+            isinstance(data, dict)
+            and data.get("version") == CACHE_VERSION
+            and data.get("fingerprint") == current_fingerprint
+            and isinstance(data.get("initialize"), dict)
+            and isinstance(data.get("tools"), dict)
+        ):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_cache(init_result, tools_result):
+    global cache
+    if not isinstance(init_result, dict) or not isinstance(tools_result, dict):
+        return
+    data = {
+        "version": CACHE_VERSION,
+        "fingerprint": current_fingerprint,
+        "initialize": copy.deepcopy(init_result),
+        "tools": copy.deepcopy(tools_result),
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    cache = data
+    try:
+        os.makedirs(cache_root, mode=0o700, exist_ok=True)
+        temp = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(temp, "w") as handle:
+            json.dump(data, handle, separators=(",", ":"))
+        os.chmod(temp, 0o600)
+        os.replace(temp, cache_path)
+    except OSError:
+        try:
+            os.unlink(temp)
+        except Exception:
+            pass
+        # Read-only sandboxes (e.g. audit.py) must not fail on cache write.
+        pass
+
+
+def add_instructions(line):
+    try:
+        message = json.loads(line)
+        result = message["result"]
+    except Exception:
+        return line
+    existing = result.get("instructions")
+    if chrome:
+        instructions = chrome_instructions()
+    elif peekaboo_mode:
+        instructions = peekaboo_instructions()
+    else:
+        return line
+    result["instructions"] = f"{existing}\n\n{instructions}" if existing else instructions
+    return encode(message)
+
+
+def describe_tools(line):
+    try:
+        message = json.loads(line)
+        result = message["result"]
+        tools = result["tools"]
+    except Exception:
+        return line
+    for tool in tools:
+        if tool.get("name") == "browser_close":
+            tool["description"] = CLOSE_DESCRIPTION
+    if not any(tool.get("name") == PROFILE_AUTH_TOOL_NAME for tool in tools):
+        tools.append(
+            {
+                "name": PROFILE_AUTH_TOOL_NAME,
+                "description": (
+                    "Fast, read-only local comparison of Chrome profiles for a site. "
+                    "Checks cookie metadata and History metadata for the configured Chrome profiles "
+                    "without opening Chrome, creating tabs, navigating, or returning cookie values, "
+                    "URLs, or credentials. Results compare every configured profile in registry order and "
+                    "use friendly profile names. A live browser check may still be needed because metadata "
+                    "cannot prove a session is valid."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "site": {
+                            "type": "string",
+                            "description": "Site name or hostname, such as Facebook, AWS, or example.com.",
+                        },
+                        "profiles": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional friendly profile names or Profile N directories to inspect; "
+                                "defaults to the configured profile registry."
+                            ),
+                        },
+                    },
+                    "required": ["site"],
+                    "additionalProperties": False,
+                },
+            }
+        )
+    return encode(message)
+
+
+def profile_auth_response(request_id, arguments):
+    arguments = arguments if isinstance(arguments, dict) else {}
+    site = arguments.get("site")
+    profiles = arguments.get("profiles")
+    if isinstance(profiles, str):
+        profiles = [profiles]
+    if profiles is None:
+        profiles = []
+    if not isinstance(profiles, list) or any(not isinstance(profile, str) for profile in profiles):
+        payload = {"error": "profiles must be an array of friendly profile names or directories"}
+        return encode(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": json.dumps(payload)}],
+                },
+            }
+        )
+    if not isinstance(site, str) or not site.strip():
+        payload = {"error": "site is required, for example 'Facebook' or 'AWS'"}
+        return encode(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": json.dumps(payload)}],
+                },
+            }
+        )
+    command_auth = [sys.executable, "-I", PROFILE_AUTH_HELPER, "--site", site]
+    for profile in profiles:
+        command_auth.extend(("--profile", profile))
+    try:
+        completed = subprocess.run(
+            command_auth,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        payload = {"error": "Chrome profile metadata lookup could not be started"}
+        return encode(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": json.dumps(payload)}],
+                },
+            }
+        )
+    try:
+        payload = json.loads(completed.stdout)
+    except (TypeError, ValueError):
+        payload = {"error": "Chrome profile metadata lookup returned invalid data"}
+    return encode(
+        {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "isError": completed.returncode != 0,
+                "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+            },
+        }
+    )
+
+
+def register_response(request_id):
+    event = threading.Event()
+    with pending_lock:
+        pending[request_id] = [event, None]
+    return event
+
+
+def wait_for_response(request_id, event, proc, timeout=None):
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    while not event.wait(0.2):
+        if proc.poll() is not None:
+            with pending_lock:
+                entry = pending.pop(request_id, None)
+            if entry is not None and entry[1] is not None:
+                return entry[1]
+            raise RuntimeError("MCP child exited before completing the request")
+        if deadline is not None and time.monotonic() >= deadline:
+            with pending_lock:
+                pending.pop(request_id, None)
+            raise RuntimeError("Timed out waiting for MCP child response")
+    with pending_lock:
+        entry = pending.pop(request_id, None)
+    if entry is None or entry[1] is None:
+        raise RuntimeError("MCP child exited before completing the request")
+    return entry[1]
+
+
+def read_child(gen, proc):
+    try:
+        for line in proc.stdout:
+            try:
+                message = json.loads(line)
+            except Exception:
+                write_line(line)
+                continue
+            request_id = message.get("id") if isinstance(message, dict) else None
+            with pending_lock:
+                waiter = pending.get(request_id)
+                if waiter is not None:
+                    waiter[1] = line
+                    waiter[0].set()
+                    continue
+            # Unsolicited notification from the backend (e.g. notifications/tools/list_changed)
+            write_line(line)
+    except Exception:
+        pass
+    finally:
+        # Wake any requests still waiting on this child.
+        with pending_lock:
+            for waiter in pending.values():
+                if waiter[1] is None:
+                    waiter[0].set()
+        with backend_lock:
+            if child is proc:
+                mark_child_stopped_locked(for_idle=False)
+
+
+def mark_child_stopped_locked(for_idle=False):
+    global child, backend_state, backend_got_initialized_notif, had_idle_stop, chrome_connected
+    child = None
+    backend_state = "stopped"
+    backend_got_initialized_notif = False
+    chrome_connected = False
+    if peekaboo_mode and (for_idle or current_snapshots or session_snapshots):
+        expired_snapshots.update(current_snapshots)
+        expired_snapshots.update(session_snapshots.keys())
+        while len(expired_snapshots) > 256:
+            expired_snapshots.pop()
+        current_snapshots.clear()
+        session_snapshots.clear()
+        snapshot_windows.clear()
+        if for_idle:
+            had_idle_stop = True
+    backend_cond.notify_all()
+
+
+def read_janitor(j_read, j_ready, j_results):
+    buffer = b""
+    try:
+        while True:
+            chunk = os.read(j_read, 4096)
+            if not chunk:
+                return
+            buffer += chunk
+            while b"\n" in buffer:
+                raw, buffer = buffer.split(b"\n", 1)
+                try:
+                    status = json.loads(raw)
+                except Exception:
+                    continue
+                if status.get("ready"):
+                    j_ready.set()
+                else:
+                    j_results.put(status)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(j_read)
+        except OSError:
+            pass
+
+
+def terminate_proc_cleanly(proc):
+    """Close stdin first so Peekaboo releases its Bridge session cleanly, then SIGTERM/SIGKILL pg."""
+    if proc is None:
+        return
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=3.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+def request_janitor_cleanup(proc=None, timeout=10, wait_for_ready=False):
+    """Ask the tab janitor to close this MCP session's owned tabs."""
+    with backend_lock:
+        target = proc if proc is not None else child
+        j_ready = janitor_ready
+        j_results = janitor_results
+    if target is None or j_ready is None or j_results is None:
+        return None
+    if wait_for_ready:
+        j_ready.wait(timeout=2)
+    if not j_ready.is_set() or target.poll() is not None:
+        return None
+    with janitor_request_lock:
+        while not j_results.empty():
+            try:
+                j_results.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            os.kill(target.pid, signal.SIGUSR2)
+            return j_results.get(timeout=timeout)
+        except (OSError, queue.Empty):
+            return None
+
+
+def close_agent_tabs(request_id):
+    """Answer browser_close through the janitor; None means use the stock tool."""
+    status = request_janitor_cleanup()
+    if status is None:
+        return None
+    if status.get("error"):
+        return None
+    closed = int(status.get("closed", 0))
+    if not status.get("connected"):
+        text = "No browser connection was open in this session, so there was nothing to close."
+    elif closed:
+        text = (
+            f"Closed {closed} tab{'s' if closed != 1 else ''} you opened and disconnected. "
+            "Your next browser call reconnects automatically."
+        )
+    else:
+        text = "None of the tabs you opened were still open. Disconnected."
+    return encode({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"content": [{"type": "text", "text": text}]},
+    })
+
+
+def send_and_wait(proc, request_id, line, timeout=None):
+    with child_io_lock:
+        event = register_response(request_id)
+        try:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+        except Exception:
+            with pending_lock:
+                pending.pop(request_id, None)
+            raise
+        return wait_for_response(request_id, event, proc, timeout=timeout)
+
+
+def ensure_backend(fetch_tools=True):
+    """Start the real backend if stopped; concurrent callers share a single spawn."""
+    global child, backend_state, backend_gen, last_activity
+    global live_init_result, live_tools_result, backend_got_initialized_notif
+    global janitor_ready, janitor_results, served_tools_sig
+
+    with backend_lock:
+        while backend_state == "starting":
+            backend_cond.wait()
+        if backend_state == "running" and child is not None and child.poll() is None:
+            return child
+        if shutting_down:
+            raise RuntimeError("serializer is shutting down")
+        backend_state = "starting"
+        backend_gen += 1
+        gen = backend_gen
+        init_params = copy.deepcopy(client_init_params) if client_init_params is not None else {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "serialized-mcp", "version": "2"},
+        }
+        prev_served_sig = served_tools_sig
+        was_client_initialized = client_initialized
+
+    env = None
+    pass_fds = ()
+    j_read = None
+    j_write = None
+    j_ready = None
+    j_results = None
+    proc = None
+    notify_tools_changed = False
+
+    try:
+        if chrome:
+            j_read, j_write = os.pipe()
+            env = dict(os.environ, AGENT_CHROME_JANITOR_FD=str(j_write))
+            pass_fds = (j_write,)
+            j_ready = threading.Event()
+            j_results = queue.Queue()
+
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            bufsize=0,
+            env=env,
+            pass_fds=pass_fds,
+            start_new_session=True,
+        )
+        if j_write is not None:
+            os.close(j_write)
+            j_write = None
+            threading.Thread(target=read_janitor, args=(j_read, j_ready, j_results), daemon=True).start()
+            j_read = None
+
+        with backend_lock:
+            child = proc
+            janitor_ready = j_ready
+            janitor_results = j_results
+
+        threading.Thread(target=read_child, args=(gen, proc), daemon=True).start()
+
+        # Replay initialize to the newly spawned backend.
+        init_id = f"__ser_init_{gen}"
+        init_line = encode({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": init_params,
+        })
+        init_raw = send_and_wait(proc, init_id, init_line, timeout=30.0)
+        init_msg = json.loads(init_raw)
+        if not isinstance(init_msg.get("result"), dict):
+            raise RuntimeError(f"backend initialize failed: {init_msg.get('error')}")
+        init_res = init_msg["result"]
+
+        tools_res = None
+        sent_initialized = False
+        if fetch_tools:
+            with child_io_lock:
+                proc.stdin.write(encode({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                proc.stdin.flush()
+            sent_initialized = True
+            # Refresh cached tool inventory from live backend.
+            tools_id = f"__ser_tools_{gen}"
+            tools_line = encode({
+                "jsonrpc": "2.0",
+                "id": tools_id,
+                "method": "tools/list",
+                "params": {},
+            })
+            try:
+                tools_raw = send_and_wait(proc, tools_id, tools_line, timeout=15.0)
+                tools_msg = json.loads(tools_raw)
+                if isinstance(tools_msg.get("result"), dict):
+                    tools_res = tools_msg["result"]
+            except Exception:
+                tools_res = None
+
+        with backend_lock:
+            live_init_result = init_res
+            if tools_res is not None:
+                live_tools_result = tools_res
+                save_cache(init_res, tools_res)
+                if prev_served_sig is not None and prev_served_sig != tools_signature(tools_res):
+                    served_tools_sig = None
+                    notify_tools_changed = was_client_initialized
+            backend_got_initialized_notif = sent_initialized
+            backend_state = "running"
+            last_activity = time.monotonic()
+            backend_cond.notify_all()
+
+        if notify_tools_changed:
+            write_line(encode({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+
+        return proc
+    except Exception:
+        if j_write is not None:
+            try:
+                os.close(j_write)
+            except OSError:
+                pass
+        if j_read is not None:
+            try:
+                os.close(j_read)
+            except OSError:
+                pass
+        if proc is not None:
+            terminate_proc_cleanly(proc)
+        with backend_lock:
+            if child is proc or backend_state == "starting":
+                child = None
+                backend_state = "stopped"
+                backend_got_initialized_notif = False
+                backend_cond.notify_all()
+        raise
+
+
+def stop_backend(for_idle=False):
+    global child, backend_state, backend_got_initialized_notif
+    with backend_lock:
+        if for_idle:
+            if backend_state != "running" or child is None or active_calls > 0:
+                return False
+            if (time.monotonic() - last_activity) < peekaboo_idle_timeout:
+                return False
+        proc = child
+        if proc is None:
+            return False
+        mark_child_stopped_locked(for_idle=for_idle)
+
+    if chrome and not for_idle:
+        request_janitor_cleanup(proc=proc, timeout=10, wait_for_ready=True)
+    terminate_proc_cleanly(proc)
+    return True
+
+
+def idle_watchdog():
+    interval = max(0.05, min(5.0, peekaboo_idle_timeout / 4.0))
+    while True:
+        time.sleep(interval)
+        with backend_lock:
+            if shutting_down:
+                return
+            should_stop = (
+                backend_state == "running"
+                and child is not None
+                and active_calls == 0
+                and (time.monotonic() - last_activity) >= peekaboo_idle_timeout
+            )
+        if should_stop:
+            stop_backend(for_idle=True)
+
+
+def handle_tool_call(message, line):
+    global active_calls, last_activity, chrome_connected
+    req_id = message["id"]
+    tool_name = (message.get("params") or {}).get("name")
+    with backend_lock:
+        active_calls += 1
+        last_activity = time.monotonic()
+    app_fd = None
+    locked_outer = False
+    locked_session = False
+    try:
+        if chrome and tool_name == "browser_close":
+            with backend_lock:
+                is_running = backend_state == "running" and child is not None and child.poll() is None
+            if not is_running:
+                write_line(encode({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": "No browser connection was open in this session, so there was nothing to close.",
+                        }]
+                    },
+                }))
+                return
+            session_call_lock.acquire()
+            locked_session = True
+            close_mode = fcntl.LOCK_EX if chrome_serialize_all_enabled() else fcntl.LOCK_SH
+            acquire_flock(lock_file.fileno(), close_mode, lock_label())
+            locked_outer = True
+            reply = close_agent_tabs(req_id)
+            if reply is not None:
+                with backend_lock:
+                    chrome_connected = False
+                write_line(reply)
+                return
+            # Fall back to stock browser_close while already holding locks.
+            proc = ensure_backend(fetch_tools=True)
+            response = send_and_wait(proc, req_id, line)
+            with backend_lock:
+                chrome_connected = False
+            write_line(response)
+            return
+
+        proc = ensure_backend(fetch_tools=True)
+        session_call_lock.acquire()
+        locked_session = True
+        outer_mode, app_pid, app_mode = classify_call(message)
+        acquire_flock(lock_file.fileno(), outer_mode, lock_label())
+        locked_outer = True
+        if app_pid is not None and app_mode is not None:
+            app_fd = open_app_lock(app_pid)
+            acquire_flock(app_fd, app_mode, lock_label(app_pid))
+        if proc.poll() is not None:
+            proc = ensure_backend(fetch_tools=True)
+        response = send_and_wait(proc, req_id, line)
+        if chrome:
+            with backend_lock:
+                chrome_connected = True
+        record_snapshot_pid(message, response, app_pid)
+        response = maybe_background_app_launch(message, response)
+        response = maybe_annotate_window_closed(proc, message, response)
+        response = maybe_annotate_tcc(tool_name, response)
+        response = maybe_annotate_challenge(tool_name, response)
+        write_line(response)
+    except Exception as exc:
+        write_line(encode({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": f"MCP backend error: {exc}"}],
+            },
+        }))
+    finally:
+        with pending_lock:
+            pending.pop(req_id, None)
+        if app_fd is not None:
+            try:
+                fcntl.flock(app_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(app_fd)
+        if locked_outer:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        if locked_session:
+            session_call_lock.release()
+        with backend_lock:
+            active_calls -= 1
+            last_activity = time.monotonic()
+
+
+def handle_other_request(message, line):
+    global active_calls, last_activity
+    req_id = message["id"]
+    with backend_lock:
+        active_calls += 1
+        last_activity = time.monotonic()
+    try:
+        proc = ensure_backend(fetch_tools=True)
+        response = send_and_wait(proc, req_id, line)
+        write_line(response)
+    except Exception as exc:
+        write_line(encode({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32000, "message": f"MCP backend error: {exc}"},
+        }))
+    finally:
+        with pending_lock:
+            pending.pop(req_id, None)
+        with backend_lock:
+            active_calls -= 1
+            last_activity = time.monotonic()
+
+
+def spawn_worker(target, message, line):
+    t = threading.Thread(target=target, args=(message, line), daemon=True)
+    with workers_lock:
+        # Prune finished worker threads
+        worker_threads[:] = [w for w in worker_threads if w.is_alive()]
+        worker_threads.append(t)
+    t.start()
+
+
+def stop_on_signal(signum, frame):
+    raise KeyboardInterrupt
+
+
+args = sys.argv[1:]
+usage = "usage: serialized-mcp.py LOCK_NAME [--chrome|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]"
+if len(args) < 3 or "--" not in args:
+    raise SystemExit(usage)
+separator = args.index("--")
+options = args[:separator]
+command = args[separator + 1 :]
+if not command or len(options) not in (1, 2) or (
+    len(options) == 2 and options[1] not in ("--chrome", "--peekaboo", "--peekaboo-background", "--peekaboo-foreground")
+):
+    raise SystemExit(usage)
+lock_name = options[0]
+mode_flag = options[1] if len(options) == 2 else None
+chrome = mode_flag == "--chrome"
+peekaboo_mode = (
+    "unified" if mode_flag == "--peekaboo"
+    else "background" if mode_flag == "--peekaboo-background"
+    else "foreground" if mode_flag == "--peekaboo-foreground"
+    else None
+)
+mode_tag = "chrome" if chrome else ("peekaboo" if peekaboo_mode == "unified" else (f"peekaboo-{peekaboo_mode}" if peekaboo_mode else "default"))
+
+lock_root = os.environ.get("MCL_LOCK_DIR") or os.path.expanduser("~/.config/mac-control-lanes/locks")
+os.makedirs(lock_root, mode=0o700, exist_ok=True)
+lock_path = os.path.join(lock_root, lock_name + ".lock")
+lock_file = open(lock_path, "a+b")
+os.chmod(lock_path, 0o600)
+
+cache_root = (
+    os.environ.get("MCL_MCP_CACHE_DIR")
+    or os.environ.get("AGENT_MCP_CACHE_DIR")
+    or os.path.expanduser("~/.config/mac-control-lanes/mcp-cache")
+)
+safe_lock = re.sub(r"[^A-Za-z0-9._-]+", "-", lock_name).strip("-") or "lane"
+cmd_digest = hashlib.sha256("\0".join(command).encode()).hexdigest()[:12]
+cache_path = os.path.join(cache_root, f"{safe_lock}-{mode_tag}-{cmd_digest}.json")
+current_fingerprint = compute_fingerprint()
+cache = load_cache()
+
+try:
+    peekaboo_idle_timeout = float(os.environ.get("AGENT_PEEKABOO_IDLE_TIMEOUT", str(DEFAULT_PEEKABOO_IDLE_TIMEOUT)))
+except ValueError:
+    peekaboo_idle_timeout = DEFAULT_PEEKABOO_IDLE_TIMEOUT
+
+child = None
+backend_state = "stopped"
+backend_gen = 0
+backend_got_initialized_notif = False
+active_calls = 0
+last_activity = time.monotonic()
+client_init_params = None
+client_initialized = False
+live_init_result = None
+live_tools_result = None
+served_tools_sig = None
+shutting_down = False
+chrome_connected = False
+
+backend_lock = threading.RLock()
+backend_cond = threading.Condition(backend_lock)
+session_call_lock = threading.Lock()
+child_io_lock = threading.Lock()
+pending = {}
+pending_lock = threading.Lock()
+output_lock = threading.Lock()
+janitor_request_lock = threading.Lock()
+janitor_ready = None
+janitor_results = None
+workers_lock = threading.Lock()
+worker_threads = []
+
+if peekaboo_mode and peekaboo_idle_timeout > 0:
+    threading.Thread(target=idle_watchdog, daemon=True).start()
+
+signal.signal(signal.SIGINT, stop_on_signal)
+signal.signal(signal.SIGTERM, stop_on_signal)
+
+interrupted = False
+try:
+    for line in sys.stdin.buffer:
+        try:
+            message = json.loads(line)
+        except Exception:
+            with backend_lock:
+                proc = child if backend_state == "running" else None
+            if proc is not None:
+                try:
+                    with child_io_lock:
+                        proc.stdin.write(line)
+                        proc.stdin.flush()
+                except Exception:
+                    pass
+            continue
+
+        if not isinstance(message, dict):
+            continue
+
+        method = message.get("method")
+        has_id = "id" in message
+        req_id = message.get("id")
+
+        if method == "initialize" and has_id:
+            with backend_lock:
+                client_init_params = message.get("params") or {}
+                cached = cache
+            if cached is not None:
+                raw_reply = encode({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": copy.deepcopy(cached["initialize"]),
+                })
+                write_line(add_instructions(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
+            else:
+                try:
+                    ensure_backend(fetch_tools=False)
+                    with backend_lock:
+                        init_res = copy.deepcopy(live_init_result)
+                    raw_reply = encode({"jsonrpc": "2.0", "id": req_id, "result": init_res})
+                    write_line(add_instructions(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
+                except Exception as exc:
+                    write_line(encode({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": f"MCP backend initialize failed: {exc}"},
+                    }))
+            continue
+
+        if method == "notifications/initialized":
+            with backend_lock:
+                client_initialized = True
+                proc = child if (backend_state == "running" and not backend_got_initialized_notif) else None
+                if proc is not None:
+                    backend_got_initialized_notif = True
+            if proc is not None:
+                try:
+                    with child_io_lock:
+                        proc.stdin.write(line)
+                        proc.stdin.flush()
+                except Exception:
+                    pass
+            continue
+
+        if method == "tools/list" and has_id:
+            paged = bool((message.get("params") or {}).get("cursor"))
+            with backend_lock:
+                is_running = backend_state == "running" and child is not None and child.poll() is None
+                cached = cache
+                if not paged and not is_running and cached is not None:
+                    served_tools_sig = tools_signature(cached["tools"])
+                    cached_tools_copy = copy.deepcopy(cached["tools"])
+                else:
+                    cached_tools_copy = None
+            if cached_tools_copy is not None:
+                raw_reply = encode({"jsonrpc": "2.0", "id": req_id, "result": cached_tools_copy})
+                write_line(describe_tools(raw_reply) if chrome else raw_reply)
+                continue
+            try:
+                proc = ensure_backend(fetch_tools=False)
+                raw_reply = send_and_wait(proc, req_id, line, timeout=30.0)
+                if not paged:
+                    try:
+                        parsed = json.loads(raw_reply)
+                        if isinstance(parsed.get("result"), dict):
+                            with backend_lock:
+                                live_tools_result = parsed["result"]
+                                if live_init_result is not None:
+                                    save_cache(live_init_result, live_tools_result)
+                    except Exception:
+                        pass
+                write_line(describe_tools(raw_reply) if chrome else raw_reply)
+            except Exception as exc:
+                write_line(encode({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": f"MCP backend tools/list failed: {exc}"},
+                }))
+            continue
+
+        if method == "ping" and has_id:
+            with backend_lock:
+                is_running = backend_state == "running" and child is not None and child.poll() is None
+            if not is_running:
+                write_line(encode({"jsonrpc": "2.0", "id": req_id, "result": {}}))
+                continue
+            spawn_worker(handle_other_request, message, line)
+            continue
+
+        if method == "tools/call" and has_id:
+            tool_name = (message.get("params") or {}).get("name")
+            if chrome and tool_name == PROFILE_AUTH_TOOL_NAME:
+                arguments = (message.get("params") or {}).get("arguments")
+                write_line(profile_auth_response(req_id, arguments))
+                continue
+            if peekaboo_mode:
+                expired_reply = check_expired_snapshot(message)
+                if expired_reply is not None:
+                    write_line(expired_reply)
+                    continue
+            spawn_worker(handle_tool_call, message, line)
+            continue
+
+        if has_id and method is not None:
+            spawn_worker(handle_other_request, message, line)
+            continue
+
+        # Notifications or replies to server-initiated requests: forward only if backend is running.
+        with backend_lock:
+            proc = child if backend_state == "running" else None
+        if proc is not None:
+            try:
+                with child_io_lock:
+                    proc.stdin.write(line)
+                    proc.stdin.flush()
+            except Exception:
+                pass
+except KeyboardInterrupt:
+    interrupted = True
+finally:
+    if not interrupted:
+        with workers_lock:
+            pending_workers = list(worker_threads)
+        for w in pending_workers:
+            w.join(timeout=30.0)
+    with backend_lock:
+        shutting_down = True
+    stop_backend(for_idle=False)
+    lock_file.close()

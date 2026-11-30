@@ -1,0 +1,319 @@
+import fcntl
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+sys.path.insert(0, str(SRC))
+import client_sync
+import settings
+
+
+class LanesTest(unittest.TestCase):
+    def setUp(self):
+        self.sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(self.sandbox.cleanup)
+        self.home = Path(self.sandbox.name).resolve()
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": os.environ["PATH"],
+            "MCL_PYTHON": sys.executable,
+            "TMPDIR": str(self.home),
+        }
+        self.config = self.home / ".config/mac-control-lanes/config.toml"
+        self.config.parent.mkdir(parents=True)
+        self.config.write_bytes((ROOT / "config.example.toml").read_bytes())
+
+    def test_dry_run_is_read_only_and_detects_clients(self):
+        paths = [
+            ".claude.json",
+            ".codex/config.toml",
+            ".gemini/settings.json",
+            ".gemini/antigravity/mcp_config.json",
+            "Library/Application Support/Claude/claude_desktop_config.json",
+            ".t3/userdata/providers/antigravity/fixture/config/mcp_config.json",
+        ]
+        for filename in paths:
+            path = self.home / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# existing\n" if path.suffix == ".toml" else '{"existing":true}')
+
+        def snapshot():
+            return {p: p.read_bytes() if p.is_file() else None for p in self.home.rglob("*")}
+
+        before = snapshot()
+        for _ in range(2):
+            result = subprocess.check_output([str(ROOT / "install.sh"), "--dry-run"], env=self.env, text=True)
+            self.assertIn("Dry run complete", result)
+            self.assertIn("peekaboo", result)
+            self.assertIn("chrome-main", result)
+            for path in paths:
+                self.assertIn(str(self.home / path), result)
+            self.assertIn(str(self.home / ".t3/userdata/providers/antigravity/fixture/GEMINI.md"), result)
+        self.assertEqual(snapshot(), before)
+
+    def test_client_merges_preserve_and_backup_originals(self):
+        cfg = settings.load(ROOT / "config.example.toml")
+        for kind, render, old in [
+            ("json", lambda raw, srv: client_sync.render_json(raw, srv), b'{"theme":"dark","mcpServers":{"mine":{"command":"mine"}}}'),
+            ("toml", lambda raw, srv: client_sync.render_codex(raw, srv), b'# keep this comment\n[features]\nflag = true\n[mcp_servers.mine]\ncommand = "mine"\n'),
+        ]:
+            servers = settings.lanes(cfg)
+            path = self.home / ("client." + kind)
+            path.write_bytes(old)
+            merged = render(old, servers)
+            with patch.object(client_sync, "CONF", self.home / kind):
+                client_sync.apply([(path, old, merged)])
+                client_sync.apply([(path, merged, render(merged, servers))])
+            self.assertEqual(path.read_bytes(), merged)
+            self.assertEqual(render(merged, servers), merged)
+            backups = list((self.home / kind / "backups").iterdir())
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), old)
+            self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+            if kind == "toml":
+                self.assertIn(old, merged)
+                self.assertEqual(tomllib.loads(merged.decode())["mcp_servers"]["mine"]["command"], "mine")
+            else:
+                self.assertEqual(json.loads(merged)["theme"], "dark")
+            del servers["chrome-main"]
+            self.assertNotIn(b"chrome-main", render(merged, servers))
+
+        # GEMINI.md preserves user rules and includes the bug-to-PR line
+        existing_md = b"# Custom user notes\nKeep me.\n"
+        merged_md = client_sync.render_gemini_md(existing_md, cfg)
+        self.assertIn(b"Keep me.", merged_md)
+        self.assertIn(b"open a PR to TheMakerOfWorlds/mac-control-lanes", merged_md)
+        self.assertEqual(client_sync.render_gemini_md(merged_md, cfg), merged_md)
+
+    def test_collision_and_stale_file(self):
+        servers = settings.lanes({})
+        with self.assertRaises(ValueError):
+            client_sync.render_codex(b'[mcp_servers.peekaboo]\ncommand="someone-else"\n', servers)
+        with self.assertRaises(ValueError):
+            client_sync.render_json(b'{"mcpServers":{"peekaboo":{"command":"someone-else"}}}', servers)
+        path = self.home / "changed"
+        path.write_bytes(b"concurrent edit")
+        with self.assertRaises(ValueError):
+            client_sync.apply([(path, b"original", b"update")])
+        self.assertEqual(path.read_bytes(), b"concurrent edit")
+
+    def test_remote_routing_and_bad_directories(self):
+        cfg = self.config.read_text()
+        self.config.write_text(cfg + '\n[remotes.studio]\nssh_host="desk"\nprofiles=["other"]\n')
+        servers = settings.lanes(settings.load(self.config))
+        self.assertEqual(servers["chrome-studio-other"]["args"], ["studio", "chrome", "other"])
+        self.assertEqual(servers["peekaboo-studio"]["args"], ["studio", "desktop"])
+        self.config.write_text(cfg.replace('"Default"', '"../outside"'))
+        with self.assertRaises(ValueError):
+            settings.load(self.config)
+
+    def test_profile_status_outside_lock_and_instructions(self):
+        data = self.home / "user data #fixture"
+        profile = data / "Default"
+        profile.mkdir(parents=True)
+        with sqlite3.connect(profile / "Cookies") as db:
+            db.execute("CREATE TABLE cookies(host_key,name,expires_utc,last_access_utc,creation_utc)")
+            db.executemany(
+                "INSERT INTO cookies VALUES (?, ?, 0, 0, 0)",
+                [("example.org", "session"), ("other-example.org", "session")],
+            )
+        with sqlite3.connect(profile / "History") as db:
+            db.execute("CREATE TABLE urls(url,last_visit_time)")
+            db.executemany(
+                "INSERT INTO urls VALUES (?, 0)",
+                [("https://example.org/private-path",), ("https://different.org/example.org",)],
+            )
+        registry_before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in profile.iterdir()}
+        locks = self.config.parent / "locks"
+        locks.mkdir()
+        (locks / "fixture.lock").touch()
+        messages = [
+            {"id": 1, "method": "initialize"},
+            {"id": 2, "method": "tools/list"},
+            {
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "chrome_profile_auth_status",
+                    "arguments": {"site": "example.org", "profiles": ["Main browser"]},
+                },
+            },
+        ]
+        cmd = [
+            sys.executable, "-I", str(SRC / "serialized-mcp.py"), "fixture", "--chrome", "--",
+            sys.executable, "-I", str(ROOT / "tests/fake-server.py"),
+        ]
+        with open(locks / "fixture.lock", "rb") as owner, subprocess.Popen(
+            cmd,
+            env=dict(self.env, AGENT_CHROME_USER_DATA_DIR=str(data)),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                replies = queue.Queue()
+
+                def read():
+                    for line in proc.stdout:
+                        replies.put(json.loads(line))
+
+                threading.Thread(target=read, daemon=True).start()
+                for msg in messages:
+                    proc.stdin.write(json.dumps(dict(jsonrpc="2.0", **msg)) + "\n")
+                proc.stdin.flush()
+                batch = [replies.get(timeout=5) for _ in messages]
+                result = {r["id"]: r["result"] for r in batch}
+            finally:
+                fcntl.flock(owner, fcntl.LOCK_UN)
+                proc.stdin.close()
+                proc.wait(timeout=8)
+        self.assertIn("You have full control of Chrome profile", result[1]["instructions"])
+        self.assertIn("open a PR to TheMakerOfWorlds/mac-control-lanes", result[1]["instructions"])
+        self.assertIn("chrome_profile_auth_status", [t["name"] for t in result[2]["tools"]])
+        text = result[3]["content"][0]["text"]
+        self.assertNotIn("private-path", text)
+        self.assertNotIn("different.org", text)
+        row = json.loads(text)["profiles"][0]
+        self.assertEqual((row["cookie_count"], row["history_match_count"], row["status"]), (1, 1, "likely_logged_in"))
+        self.assertEqual(registry_before, {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in profile.iterdir()})
+
+    def test_simultaneous_calls_are_serialized_by_lane(self):
+        record = self.home / "actions"
+        cmd = [
+            sys.executable, "-I", str(SRC / "serialized-mcp.py"), "fixture", "--",
+            sys.executable, "-I", str(ROOT / "tests/fake-server.py"),
+        ]
+        procs = [subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env) for _ in range(2)]
+        try:
+            for proc in procs:
+                call = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "sleep", "arguments": {"duration": 200, "record": str(record)}},
+                }
+                proc.stdin.write(json.dumps(call).encode() + b"\n")
+                proc.stdin.flush()
+            for proc in procs:
+                output, _ = proc.communicate(timeout=8)
+                self.assertIn("result", json.loads(output))
+            self.assertEqual(record.read_text().splitlines(), ["start", "end", "start", "end"])
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+
+    def test_pruner_respects_age_and_ignores_symlinks(self):
+        data_dir = self.home / ".local/share/mac-control-lanes"
+        out_dir = data_dir / "browser-output/chrome-Default"
+        out_dir.mkdir(parents=True)
+        old_file = out_dir / "old.png"
+        new_file = out_dir / "new.png"
+        outside = self.home / "outside.txt"
+        old_file.write_bytes(b"old")
+        new_file.write_bytes(b"new")
+        outside.write_bytes(b"keep")
+        link = out_dir / "link.txt"
+        link.symlink_to(outside)
+        old_time = time.time() - (25 * 3600)
+        os.utime(old_file, (old_time, old_time))
+        subprocess.run(
+            [sys.executable, "-I", str(SRC / "prune-agent-output.py"), "chrome", "chrome-Default"],
+            env=dict(self.env, MCL_DATA_DIR=str(data_dir)),
+            check=True,
+        )
+        self.assertFalse(old_file.exists())
+        self.assertTrue(new_file.exists())
+        self.assertTrue(outside.exists())
+
+    def test_doctor_reports_missing_installation(self):
+        result = subprocess.run([str(ROOT / "doctor.sh")], env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL Pinned Peekaboo", result.stdout)
+        self.assertIn("manual approval", result.stdout)
+
+    def test_update_and_rollback(self):
+        if os.environ.get("MCL_UPDATE_LOCKED"):
+            self.skipTest("nested inside update.sh")
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+        origin = self.home / "origin.git"
+        work = self.home / "work"
+        data_dir = self.home / ".local/share/mac-control-lanes"
+        notify_log = self.home / "notify.log"
+        notify_cmd = self.home / "notify.sh"
+        notify_cmd.write_text(f'#!/bin/sh\nprintf "%s | %s\\n" "$1" "$2" >> "{notify_log}"\n')
+        notify_cmd.chmod(0o700)
+
+        doctor_ok = self.home / "doctor-ok.sh"
+        doctor_ok.write_text("#!/bin/sh\nexit 0\n")
+        doctor_ok.chmod(0o700)
+        doctor_fail = self.home / "doctor-fail.sh"
+        doctor_fail.write_text("#!/bin/sh\nexit 1\n")
+        doctor_fail.chmod(0o700)
+
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+        shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        git_env = dict(
+            self.env,
+            GIT_AUTHOR_NAME="Test",
+            GIT_AUTHOR_EMAIL="test@example.org",
+            GIT_COMMITTER_NAME="Test",
+            GIT_COMMITTER_EMAIL="test@example.org",
+        )
+        subprocess.run(["git", "-C", str(work), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True, env=git_env, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, env=git_env, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(origin)], check=True, env=git_env, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, env=git_env, capture_output=True)
+        sha1 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+
+        base_env = dict(
+            self.env,
+            MCL_DATA_DIR=str(data_dir),
+            MCL_CONFIG_DIR=str(self.config.parent),
+            MCL_REPO_URL=str(origin),
+            MCL_GIT_PLAIN="1",
+            MCL_UPDATE_NOTIFY_CMD=str(notify_cmd),
+            MCL_DOCTOR_CMD=str(doctor_ok),
+        )
+        config_before = self.config.read_bytes()
+
+        # 1. First update applies sha1
+        subprocess.run([str(ROOT / "update.sh")], env=base_env, check=True)
+        current = data_dir / "current"
+        self.assertTrue(current.is_symlink())
+        self.assertEqual((current / ".release-sha").read_text().strip(), sha1)
+        rel1 = current.resolve()
+        self.assertEqual(len(notify_log.read_text().splitlines()), 1)
+        self.assertEqual(self.config.read_bytes(), config_before)
+
+        # 2. No-op run when already on origin/main sends no notification
+        subprocess.run([str(ROOT / "update.sh")], env=base_env, check=True)
+        self.assertEqual(len(notify_log.read_text().splitlines()), 1)
+
+        # 3. New commit where doctor.sh fails -> rolls back automatically to rel1
+        (work / "README.md").write_text((work / "README.md").read_text() + "\n")
+        subprocess.run(["git", "-C", str(work), "commit", "-am", "v2"], check=True, env=git_env, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, env=git_env, capture_output=True)
+        res = subprocess.run([str(ROOT / "update.sh")], env=dict(base_env, MCL_DOCTOR_CMD=str(doctor_fail)))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(current.resolve(), rel1)
+        self.assertEqual((current / ".release-sha").read_text().strip(), sha1)
+        self.assertIn("rolled back", notify_log.read_text())
+        self.assertEqual(self.config.read_bytes(), config_before)

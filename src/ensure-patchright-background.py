@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+import pathlib
+import sys
+
+
+def patch_bundle(path):
+    bundle = pathlib.Path(path)
+    source = bundle.read_text()
+    changed = False
+
+    constructor = """        this._profileDirectory = profileDirectory;
+        this._protocolVersion = parseInt(process.env.PWTEST_EXTENSION_PROTOCOL ?? VERSION.toString(), 10);"""
+    replacement = """        this._profileDirectory = profileDirectory;
+        this._background = process.env.PWTEST_EXTENSION_BACKGROUND === "true";
+        this._protocolVersion = parseInt(process.env.PWTEST_EXTENSION_PROTOCOL ?? VERSION.toString(), 10);"""
+    if replacement not in source:
+        if source.count(constructor) != 1:
+            raise RuntimeError(f"unexpected Patchright constructor layout in {bundle}")
+        source = source.replace(constructor, replacement, 1)
+        changed = True
+
+    token_query = """        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();"""
+    legacy_token_replacement = """        if (this._background)
+          url3.searchParams.set("background", "true");
+        if (this._background)
+          url3.searchParams.set("tabGroup", "false");
+        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();"""
+    token_replacement = """        if (this._background)
+          url3.searchParams.set("background", "true");
+        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();"""
+    if token_replacement not in source:
+        if source.count(legacy_token_replacement) == 1:
+            source = source.replace(legacy_token_replacement, token_replacement, 1)
+            changed = True
+        elif source.count(token_query) == 1:
+            source = source.replace(token_query, token_replacement, 1)
+            changed = True
+        else:
+            raise RuntimeError(f"unexpected Patchright URL layout in {bundle}")
+
+    open_arg = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
+          args.push("--no-sandbox");
+        args.push(href);"""
+    legacy_open_replacement = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
+          args.push("--no-sandbox");
+        if (this._background && this._token)
+          args.push("--open-in-background");
+        args.push(href);"""
+    open_replacement = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
+          args.push("--no-sandbox");
+        if (this._background && this._token)
+          args.push("--new-window", "--open-in-background");
+        args.push(href);"""
+    if open_replacement not in source:
+        if source.count(legacy_open_replacement) == 1:
+            source = source.replace(legacy_open_replacement, open_replacement, 1)
+            changed = True
+        elif source.count(open_arg) == 1:
+            source = source.replace(open_arg, open_replacement, 1)
+            changed = True
+        else:
+            raise RuntimeError(f"unexpected Patchright launch layout in {bundle}")
+
+    token_field = "        this._token = process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;"
+    token_field_replacement = token_field + "\n        this._connectMarker = void 0;"
+    if token_field_replacement not in source:
+        if source.count(token_field) != 1:
+            raise RuntimeError(f"unexpected Patchright token layout in {bundle}")
+        source = source.replace(token_field, token_field_replacement, 1)
+        changed = True
+
+    establish = """      async establishExtensionConnection(clientName) {
+        debugLogger2("Establishing extension connection");
+        await this._openConnectPageInBrowser(clientName);
+        debugLogger2("Waiting for incoming extension connection");
+        const deadline = this._token ? monotonicTime() + extensionConnectionTimeout : 0;
+        const { timedOut } = await raceAgainstDeadline(async () => {
+          await this._extensionConnectionPromise;
+          await this._handler.ready();
+        }, deadline);
+        if (timedOut) {
+          const profile = this._profileDirectory ? ` "${this._profileDirectory}"` : "";
+          throw new Error(`Playwright extension did not connect within ${extensionConnectionTimeout / 1e3}s after opening the connect page. Make sure the extension is installed in the Chrome profile${profile} and PLAYWRIGHT_MCP_EXTENSION_TOKEN matches its token.`);
+        }
+        debugLogger2("Extension connection established");
+      }"""
+    establish_replacement = """      async establishExtensionConnection(clientName) {
+        debugLogger2("Establishing extension connection");
+        try {
+          await this._openConnectPageInBrowser(clientName);
+          debugLogger2("Waiting for incoming extension connection");
+          const deadline = this._token ? monotonicTime() + extensionConnectionTimeout : 0;
+          const { timedOut } = await raceAgainstDeadline(async () => {
+            await this._extensionConnectionPromise;
+            await this._handler.ready();
+          }, deadline);
+          if (timedOut) {
+            const profile = this._profileDirectory ? ` "${this._profileDirectory}"` : "";
+            throw new Error(`Playwright extension did not connect within ${extensionConnectionTimeout / 1e3}s after opening the connect page. Make sure the extension is installed in the Chrome profile${profile} and PLAYWRIGHT_MCP_EXTENSION_TOKEN matches its token.`);
+          }
+          this._connectMarker = void 0;
+          debugLogger2("Extension connection established");
+        } catch (error) {
+          await this._closeConnectPage();
+          throw error;
+        }
+      }"""
+    if establish_replacement not in source:
+        if source.count(establish) != 1:
+            raise RuntimeError(f"unexpected Patchright connection layout in {bundle}")
+        source = source.replace(establish, establish_replacement, 1)
+        changed = True
+
+    href_context = """        const href = url3.toString();
+        const channel = registry.isChromiumAlias(this._browserChannel) ? "chromium" : this._browserChannel;"""
+    href_replacement = """        const href = url3.toString();
+        this._connectMarker = encodeURIComponent(mcpRelayEndpoint);
+        const channel = registry.isChromiumAlias(this._browserChannel) ? "chromium" : this._browserChannel;"""
+    if href_replacement not in source:
+        if source.count(href_context) != 1:
+            raise RuntimeError(f"unexpected Patchright connect URL layout in {bundle}")
+        source = source.replace(href_context, href_replacement, 1)
+        changed = True
+
+    stop_context = """      stop() {
+        this._closeConnections("Server stopped");
+        void this._wsServer.close().catch(logUnhandledError);
+      }"""
+    stop_replacement = """      async _closeConnectPage() {
+        const marker = this._connectMarker;
+        if (!marker || import_os27.default.platform() !== "darwin")
+          return;
+        this._connectMarker = void 0;
+        const app = this._browserChannel === "msedge" ? "Microsoft Edge" : this._browserChannel === "chromium" ? "Chromium" : "Google Chrome";
+        const script = `on run argv
+  set marker to item 1 of argv
+  tell application "${app}"
+    repeat with w in windows
+      repeat with t in tabs of w
+        try
+          set tabUrl to URL of t as text
+          if tabUrl contains marker then close t
+        end try
+      end repeat
+    end repeat
+  end tell
+end run`;
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled)
+              return;
+            settled = true;
+            resolve();
+          };
+          const child = (0, import_child_process5.spawn)("/usr/bin/osascript", ["-", marker], {
+            stdio: ["pipe", "ignore", "ignore"]
+          });
+          child.once("error", finish);
+          child.once("close", finish);
+          child.stdin.end(script);
+          setTimeout(() => {
+            try {
+              child.kill();
+            } catch {}
+            finish();
+          }, 2e3);
+        });
+      }
+      stop() {
+        this._closeConnections("Server stopped");
+        void this._wsServer.close().catch(logUnhandledError);
+      }"""
+    if stop_replacement not in source:
+        if source.count(stop_context) != 1:
+            raise RuntimeError(f"unexpected Patchright stop layout in {bundle}")
+        source = source.replace(stop_context, stop_replacement, 1)
+        changed = True
+
+    # Phase 4: Create new tabs inactive in background mode
+    create_orig = 'const tab2 = await this._sendToExtension("chrome.tabs.create", [{ url: url3 }]);'
+    create_new = 'const tab2 = await this._sendToExtension("chrome.tabs.create", [{ url: url3, active: process.env.PWTEST_EXTENSION_BACKGROUND !== "true" }]);'
+    if create_new not in source:
+        if source.count(create_orig) != 1:
+            raise RuntimeError(f"unexpected Patchright createTarget layout in {bundle}")
+        source = source.replace(create_orig, create_new, 1)
+        changed = True
+
+    # Phase 4: Suppress Page.bringToFront and Target.activateTarget in background mode
+    send_orig = (
+        '      async sendCommand(sessionId, method2, params2) {\n'
+        '        let tabSession = this._findTabSession((s) => s.sessionId === sessionId);'
+    )
+    send_new = (
+        '      async sendCommand(sessionId, method2, params2) {\n'
+        '        if (process.env.PWTEST_EXTENSION_BACKGROUND === "true" && (method2 === "Page.bringToFront" || method2 === "Target.activateTarget"))\n'
+        '          return {};\n'
+        '        let tabSession = this._findTabSession((s) => s.sessionId === sessionId);'
+    )
+    if send_new not in source:
+        if source.count(send_orig) != 1:
+            raise RuntimeError(f"unexpected Patchright sendCommand layout in {bundle}")
+        source = source.replace(send_orig, send_new, 1)
+        changed = True
+
+    bsend_orig = (
+        '      async sendBrowserCommand(method2, params2) {\n'
+        '        const tabSession = this._tabSessions.values().next().value;'
+    )
+    bsend_new = (
+        '      async sendBrowserCommand(method2, params2) {\n'
+        '        if (process.env.PWTEST_EXTENSION_BACKGROUND === "true" && (method2 === "Page.bringToFront" || method2 === "Target.activateTarget"))\n'
+        '          return {};\n'
+        '        const tabSession = this._tabSessions.values().next().value;'
+    )
+    if bsend_new not in source:
+        if source.count(bsend_orig) != 1:
+            raise RuntimeError(f"unexpected Patchright sendBrowserCommand layout in {bundle}")
+        source = source.replace(bsend_orig, bsend_new, 1)
+        changed = True
+
+    if changed:
+        bundle.write_text(source)
+    return changed
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: ensure-patchright-background.py BUNDLE")
+    patch_bundle(sys.argv[1])

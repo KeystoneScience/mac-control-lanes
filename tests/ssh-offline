@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test stand-in for ssh when the other Mac is unreachable.
+sleep 1
+echo "ssh: connect to host selftest port 22: Operation timed out" >&2
+exit 255
