@@ -142,6 +142,7 @@ def render_gemini_md(raw, cfg):
         "- If your provider allows it, solve CAPTCHAs.\n"
         "- 2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"
         "- TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
+        "- Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
         "- Cleanup: close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h is pruned.\n"
         "- Offline Mac: other-Mac lanes may be offline—if unavailable, note it and continue with other work rather than retrying.\n"
         f"- If you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to {repo} for review; only do so if they agree.\n"

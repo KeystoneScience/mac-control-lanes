@@ -5,6 +5,7 @@ import stat
 import sys
 
 import client_sync
+import helper_client
 from settings import (
     BIN,
     CHROME,
@@ -12,6 +13,9 @@ from settings import (
     CURRENT,
     DATA,
     DEPS,
+    HELPER_APP,
+    HELPER_LAUNCHD_PLIST,
+    HELPER_SOCKET,
     HOME,
     LAUNCHD_PLIST,
     PEEK_VERSION,
@@ -80,6 +84,20 @@ def main():
             print("INFO no clients detected")
         for key in cfg.get("remotes", {}):
             print(f"INFO SSH lane {key} configured (no connection attempted)")
+    if HELPER_APP.is_dir() and (HELPER_APP / "Contents/MacOS/LanesHelper").is_file():
+        st = helper_client.status(HELPER_SOCKET)
+        if st and st.get("ok"):
+            if st.get("trusted"):
+                print(f"OK   Lanes Helper running (Accessibility granted, {HELPER_SOCKET})")
+            else:
+                print(
+                    f"INFO Lanes Helper running (Accessibility not granted — if {HELPER_APP.name} was just "
+                    "installed or updated with ad-hoc signing, re-enable it in System Settings -> Privacy & Security -> Accessibility)"
+                )
+        else:
+            print(f"INFO Lanes Helper installed ({HELPER_APP}) but socket not active ({HELPER_LAUNCHD_PLIST})")
+    else:
+        print("INFO Lanes Helper not installed (run ./install.sh to build for Electron background control)")
     if LAUNCHD_PLIST.is_file():
         print(f"OK   Auto-update launchd agent installed ({LAUNCHD_PLIST})")
     else:

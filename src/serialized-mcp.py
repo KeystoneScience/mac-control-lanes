@@ -40,7 +40,18 @@ import threading
 import time
 import urllib.parse
 
+try:
+    import helper_client
+except Exception:
+    helper_client = None
+
+try:
+    import wait_for_user as wait_for_user_mod
+except Exception:
+    wait_for_user_mod = None
+
 PROFILE_AUTH_TOOL_NAME = "chrome_profile_auth_status"
+WAIT_FOR_USER_TOOL_NAME = "wait_for_user"
 PROFILE_AUTH_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chrome-profile-auth.py")
 DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
 CACHE_VERSION = 2
@@ -137,6 +148,7 @@ def peekaboo_instructions():
         "Foreground: pass `foreground: true` (or `capture_focus: \"foreground\"`) when foreground input is needed or a background call fails.\n"
         "Windows: restore minimized/off-screen windows by `window_id` (or `focus` in Stage Manager) before clicking; re-read `inspect_ui` before retrying an unconfirmed click.\n"
         "TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
+        "Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
         "Cleanup: close windows/apps you launched only for the task (e.g. Messages after fetching a 2FA code); leave open only if the user needs them and say which.\n"
         "Lifecycle: idle backend stops after 10 min (restarts lazily; re-snapshot if expired); temp captures >24h are pruned; also handles a user's unattached Chrome tab via AX.\n"
         f"{bug_to_pr_line()}"
@@ -162,7 +174,9 @@ session_snapshots = {}    # snapshot_id -> pid (int), background per-app lock tr
 snapshot_windows = {}     # snapshot_id -> (pid, window_id) for post-click re-observation
 current_snapshots = set() # snapshot_ids issued by the current Peekaboo backend generation
 expired_snapshots = set() # snapshot_ids from before a Peekaboo idle stop / restart
+helper_ax_pids = set()    # PIDs for which Lanes Helper already enabled AXManualAccessibility
 had_idle_stop = False
+ELEMENTS_FOUND_RE = re.compile(r"Elements found:\s*(\d+)")
 
 
 def extract_site_from_text(text):
@@ -414,6 +428,213 @@ def maybe_annotate_window_closed(proc, message, response_line):
                 "text": "[agent-control] The window closed after the click — likely succeeded; verify before retrying.",
             })
             return encode(reply)
+    except Exception:
+        pass
+    return response_line
+
+
+def _resolve_helper_pid_and_window(message, app_pid):
+    params = message.get("params") or {}
+    args = params.get("arguments") or {}
+    pid = app_pid
+    wid = args.get("window_id") if type(args.get("window_id")) is int and args.get("window_id") > 0 else None
+    if pid is None:
+        raw_pid = args.get("pid")
+        if type(raw_pid) is int and raw_pid > 0:
+            pid = raw_pid
+    if pid is None:
+        pid = parse_pid_target(args.get("app_target")) or parse_pid_target(args.get("app"))
+    snap = args.get("snapshot") or args.get("snapshot_id")
+    if isinstance(snap, str) and snap:
+        with backend_lock:
+            if pid is None:
+                pid = session_snapshots.get(snap)
+            tracked = snapshot_windows.get(snap)
+        if tracked:
+            if pid is None:
+                pid = tracked[0]
+            if wid is None:
+                wid = tracked[1]
+    return pid, wid
+
+
+def _parse_coords_arg(raw):
+    if isinstance(raw, str) and "," in raw:
+        parts = raw.split(",", 1)
+        try:
+            return float(parts[0].strip()), float(parts[1].strip())
+        except ValueError:
+            return None
+    if isinstance(raw, dict) and "x" in raw and "y" in raw:
+        try:
+            return float(raw["x"]), float(raw["y"])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def maybe_enable_electron_ax(message, app_pid):
+    """Enable AXManualAccessibility + AXEnhancedUserInterface via Lanes Helper for Electron/Chromium apps."""
+    if not peekaboo_mode or helper_client is None:
+        return
+    params = message.get("params") or {}
+    name = params.get("name")
+    args = params.get("arguments")
+    if name not in ("inspect_ui", "see", "click", "type", "press") or not isinstance(args, dict):
+        return
+    if args.get("foreground") is True:
+        return
+    pid, _ = _resolve_helper_pid_and_window(message, app_pid)
+    if pid is None:
+        return
+    with backend_lock:
+        if pid in helper_ax_pids:
+            return
+    if not helper_client.is_electron_or_chromium_pid(pid):
+        return
+    res = helper_client.enable_ax(pid)
+    if res and res.get("ok"):
+        with backend_lock:
+            helper_ax_pids.add(pid)
+
+
+def maybe_enable_sparse_ax_after_inspect(message, response_line, app_pid):
+    """If inspect_ui returned a sparse AX tree, proactively enable AXManualAccessibility for the next read."""
+    if not peekaboo_mode or helper_client is None:
+        return
+    params = message.get("params") or {}
+    if params.get("name") != "inspect_ui":
+        return
+    args = params.get("arguments")
+    if not isinstance(args, dict) or args.get("foreground") is True:
+        return
+    pid, _ = _resolve_helper_pid_and_window(message, app_pid)
+    if pid is None:
+        return
+    with backend_lock:
+        if pid in helper_ax_pids:
+            return
+    try:
+        reply = json.loads(response_line)
+        result = reply.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            return
+        combined = "\n".join(
+            item.get("text", "") for item in (result.get("content") or [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        m = ELEMENTS_FOUND_RE.search(combined)
+        if m and int(m.group(1)) <= 15:
+            res = helper_client.enable_ax(pid)
+            if res and res.get("ok"):
+                with backend_lock:
+                    helper_ax_pids.add(pid)
+    except Exception:
+        pass
+
+
+def maybe_helper_background_fallback(message, response_line, app_pid):
+    """Fall back to Lanes Helper for refused background type/key/click when available and trusted."""
+    if not peekaboo_mode or helper_client is None:
+        return response_line
+    params = message.get("params") or {}
+    tool_name = params.get("name")
+    args = params.get("arguments")
+    if tool_name not in ("type", "press", "click") or not isinstance(args, dict):
+        return response_line
+    if args.get("foreground") is True:
+        return response_line
+    try:
+        reply = json.loads(response_line)
+        result = reply.get("result")
+        if not isinstance(result, dict) or not result.get("isError"):
+            return response_line
+        pid, wid = _resolve_helper_pid_and_window(message, app_pid)
+        if pid is None:
+            return response_line
+
+        if tool_name == "type":
+            text = args.get("text")
+            if not isinstance(text, str) or not text:
+                return response_line
+            coords = _parse_coords_arg(args.get("coords"))
+            if coords and wid is not None:
+                c_res = helper_client.click(pid, wid, coords[0], coords[1])
+                if not (c_res and c_res.get("ok")):
+                    return response_line
+                time.sleep(0.05)
+            t_res = helper_client.type_text(pid, text, window_id=wid)
+            if t_res and t_res.get("ok"):
+                typed = t_res.get("typed", len(text))
+                return encode({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                f"[ok] Typed {typed} character(s) in background via Lanes Helper "
+                                f"(PID:{pid}" + (f", window {wid}" if wid else "") + "). "
+                                "Re-observe to verify."
+                            ),
+                        }],
+                    },
+                })
+            return response_line
+
+        if tool_name == "press":
+            key = args.get("key")
+            if not isinstance(key, str) or not key.strip():
+                return response_line
+            mods = args.get("modifiers")
+            chord_parts = []
+            if isinstance(mods, list):
+                chord_parts.extend(str(m).strip() for m in mods if str(m).strip())
+            elif isinstance(mods, str) and mods.strip():
+                chord_parts.extend(p.strip() for p in mods.replace(",", "+").split("+") if p.strip())
+            chord_parts.append(key.strip())
+            chord = "+".join(chord_parts)
+            k_res = helper_client.press_key(pid, chord, window_id=wid)
+            if k_res and k_res.get("ok"):
+                return encode({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                f"[ok] Pressed '{chord}' in background via Lanes Helper "
+                                f"(PID:{pid}" + (f", window {wid}" if wid else "") + "). "
+                                "Re-observe to verify."
+                            ),
+                        }],
+                    },
+                })
+            return response_line
+
+        if tool_name == "click":
+            coords = _parse_coords_arg(args.get("coords"))
+            if not coords or wid is None:
+                return response_line
+            button = "right" if args.get("right") else ("middle" if args.get("middle") else "left")
+            count = 3 if args.get("triple") else (2 if args.get("double") else 1)
+            c_res = helper_client.click(pid, wid, coords[0], coords[1], button=button, count=count)
+            if c_res and c_res.get("ok"):
+                return encode({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": (
+                                f"[ok] Clicked ({coords[0]:.0f}, {coords[1]:.0f}) in background via Lanes Helper "
+                                f"(PID:{pid}, window {wid}, button={button}, count={count}). "
+                                "Re-observe to verify."
+                            ),
+                        }],
+                    },
+                })
+            return response_line
     except Exception:
         pass
     return response_line
@@ -843,43 +1064,137 @@ def describe_tools(line):
         tools = result["tools"]
     except Exception:
         return line
-    for tool in tools:
-        if tool.get("name") == "browser_close":
-            tool["description"] = CLOSE_DESCRIPTION
-    if not any(tool.get("name") == PROFILE_AUTH_TOOL_NAME for tool in tools):
-        tools.append(
-            {
-                "name": PROFILE_AUTH_TOOL_NAME,
-                "description": (
-                    "Fast, read-only local comparison of Chrome profiles for a site. "
-                    "Checks cookie metadata and History metadata for the configured Chrome profiles "
-                    "without opening Chrome, creating tabs, navigating, or returning cookie values, "
-                    "URLs, or credentials. Results compare every configured profile in registry order and "
-                    "use friendly profile names. A live browser check may still be needed because metadata "
-                    "cannot prove a session is valid."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "site": {
-                            "type": "string",
-                            "description": "Site name or hostname, such as Facebook, AWS, or example.com.",
+    if chrome:
+        for tool in tools:
+            if tool.get("name") == "browser_close":
+                tool["description"] = CLOSE_DESCRIPTION
+        if not any(tool.get("name") == PROFILE_AUTH_TOOL_NAME for tool in tools):
+            tools.append(
+                {
+                    "name": PROFILE_AUTH_TOOL_NAME,
+                    "description": (
+                        "Fast, read-only local comparison of Chrome profiles for a site. "
+                        "Checks cookie metadata and History metadata for the configured Chrome profiles "
+                        "without opening Chrome, creating tabs, navigating, or returning cookie values, "
+                        "URLs, or credentials. Results compare every configured profile in registry order and "
+                        "use friendly profile names. A live browser check may still be needed because metadata "
+                        "cannot prove a session is valid."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "site": {
+                                "type": "string",
+                                "description": "Site name or hostname, such as Facebook, AWS, or example.com.",
+                            },
+                            "profiles": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "Optional friendly profile names or Profile N directories to inspect; "
+                                    "defaults to the configured profile registry."
+                                ),
+                            },
                         },
-                        "profiles": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": (
-                                "Optional friendly profile names or Profile N directories to inspect; "
-                                "defaults to the configured profile registry."
-                            ),
-                        },
+                        "required": ["site"],
+                        "additionalProperties": False,
                     },
-                    "required": ["site"],
-                    "additionalProperties": False,
-                },
-            }
-        )
+                }
+            )
+    elif peekaboo_mode and wait_for_user_mod is not None:
+        if not any(tool.get("name") == WAIT_FOR_USER_TOOL_NAME for tool in tools):
+            tools.append(
+                {
+                    "name": WAIT_FOR_USER_TOOL_NAME,
+                    "description": (
+                        "Lock-free wait for human interaction (e.g. password sheet, toggle, login) on this Mac. "
+                        "Polls cheap local signals (~1 Hz, no screenshots, no peekaboo.lock) and returns once the "
+                        "user interacts and goes idle, or once an optional `until` condition becomes true. Caps a "
+                        "single call at 300s and returns status='still_waiting' so you can call again."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "idle_seconds": {
+                                "type": "number",
+                                "description": "Seconds of HID idle after interaction before returning (default 8).",
+                            },
+                            "timeout_seconds": {
+                                "type": "number",
+                                "description": "Overall wait budget in seconds (default 600; single call capped at 300).",
+                            },
+                            "app": {
+                                "type": "string",
+                                "description": "Optional app display name to watch (e.g. 'System Settings').",
+                            },
+                            "window_title": {
+                                "type": "string",
+                                "description": "Optional window title substring to watch with `until: 'window_closed'`.",
+                            },
+                            "until": {
+                                "type": "string",
+                                "description": (
+                                    "Optional completion condition: 'window_closed', 'app_frontmost', "
+                                    "'helper_trusted', 'peekaboo_trusted', or 'file_exists:<path>'."
+                                ),
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
+                }
+            )
     return encode(message)
+
+
+def handle_wait_for_user(message, _line):
+    req_id = message.get("id")
+    params = message.get("params") or {}
+    args = params.get("arguments")
+    args = args if isinstance(args, dict) else {}
+    meta = params.get("_meta")
+    progress_token = meta.get("progressToken") if isinstance(meta, dict) else None
+
+    def on_progress(elapsed, msg):
+        if progress_token is None:
+            return
+        write_line(encode({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": progress_token,
+                "progress": int(round(elapsed)),
+                "message": msg,
+            },
+        }))
+
+    try:
+        if wait_for_user_mod is None:
+            raise RuntimeError("wait_for_user module unavailable")
+        res = wait_for_user_mod.run_wait(
+            idle_seconds=args.get("idle_seconds", 8.0),
+            timeout_seconds=args.get("timeout_seconds", 600.0),
+            app=args.get("app"),
+            window_title=args.get("window_title"),
+            until=args.get("until"),
+            on_progress=on_progress,
+        )
+        write_line(encode({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": False,
+                "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+            },
+        }))
+    except Exception as exc:
+        write_line(encode({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": f"wait_for_user error: {exc}"}],
+            },
+        }))
 
 
 def profile_auth_response(request_id, arguments):
@@ -1428,11 +1743,14 @@ def handle_tool_call(message, line):
                 needs_reattach = chrome_idle_detached
             if needs_reattach:
                 request_janitor_reattach(proc=proc)
+        maybe_enable_electron_ax(message, app_pid)
         response = send_and_wait(proc, req_id, line)
         if chrome:
             with backend_lock:
                 chrome_connected = True
         record_snapshot_pid(message, response, app_pid)
+        maybe_enable_sparse_ax_after_inspect(message, response, app_pid)
+        response = maybe_helper_background_fallback(message, response, app_pid)
         response = maybe_background_app_launch(message, response)
         response = maybe_annotate_window_closed(proc, message, response)
         response = maybe_annotate_tcc(tool_name, response)
@@ -1656,7 +1974,7 @@ try:
                     cached_tools_copy = None
             if cached_tools_copy is not None:
                 raw_reply = encode({"jsonrpc": "2.0", "id": req_id, "result": cached_tools_copy})
-                write_line(describe_tools(raw_reply) if chrome else raw_reply)
+                write_line(describe_tools(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
                 continue
             try:
                 proc = ensure_backend(fetch_tools=False)
@@ -1671,7 +1989,7 @@ try:
                                     save_cache(live_init_result, live_tools_result)
                     except Exception:
                         pass
-                write_line(describe_tools(raw_reply) if chrome else raw_reply)
+                write_line(describe_tools(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
             except Exception as exc:
                 write_line(encode({
                     "jsonrpc": "2.0",
@@ -1694,6 +2012,9 @@ try:
             if chrome and tool_name == PROFILE_AUTH_TOOL_NAME:
                 arguments = (message.get("params") or {}).get("arguments")
                 write_line(profile_auth_response(req_id, arguments))
+                continue
+            if peekaboo_mode and tool_name == WAIT_FOR_USER_TOOL_NAME:
+                spawn_worker(handle_wait_for_user, message, line)
                 continue
             if peekaboo_mode:
                 expired_reply = check_expired_snapshot(message)

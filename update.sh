@@ -210,6 +210,23 @@ client_sync.sync_gemini_md(settings.load())
 ' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE" || true
 fi
 
+# Rebuild Lanes Helper only when helper/ source hash changes (preserves TCC grant otherwise).
+if [ -d "$CURRENT_LINK/helper" ] && [ -d "$DATA_DIR/Lanes Helper.app" ]; then
+    HELPER_RES=$(MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$PY" -I -B -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import install
+res = install.install_helper()
+print(json.dumps(res))
+' "$CURRENT_LINK/src" 2>>"$LOG_FILE" | tail -n 1 || true)
+    case "$HELPER_RES" in
+        *'"rebuilt": true'*'"trusted": false'*)
+            log_msg "Lanes Helper updated and requires Accessibility re-grant"
+            notify "Lanes Helper updated" "Lanes Helper updated — re-enable it in Accessibility"
+            ;;
+    esac
+fi
+
 # Verify with doctor.sh; automatically roll back on any failure.
 DOCTOR_CMD="${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}"
 if ! MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$DOCTOR_CMD" >/dev/null 2>>"$LOG_FILE"; then

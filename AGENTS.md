@@ -29,7 +29,11 @@ Install Peekaboo and check Accessibility + Screen Recording permissions without 
 
 - Exit `0`: both permissions are already granted — proceed to Step 3.
 - Exit `2`: Peekaboo is installed and System Settings has been opened to the missing Privacy pane(s). Tell the user in **one short message** exactly which two toggles to flip on for **Peekaboo** (**Accessibility** and **Screen & System Audio Recording**) and which System Settings pane opened (`Privacy & Security → Accessibility` and `Screen & System Audio Recording`).
-- Then poll until both are granted (`./install.sh --peekaboo-only`), or—if your harness only delivers messages at turn end—wait for the user's reply and re-run `./install.sh --peekaboo-only --no-wait`.
+- Then poll until both are granted (`./install.sh --peekaboo-only`), or call `wait_for_user(until="peekaboo_trusted", app="System Settings")` if the `peekaboo` MCP lane is already active, or—if your harness only delivers messages at turn end—wait for the user's reply and re-run `./install.sh --peekaboo-only --no-wait`.
+
+### 2b. Lanes Helper (Electron background control, optional but recommended)
+
+`./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. Once Peekaboo is granted, use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
 
 ## 3. Detect Chrome profiles and ask their purpose
 

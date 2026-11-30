@@ -1,5 +1,7 @@
 Agents: follow [AGENTS.md](AGENTS.md)
 
+<img src="assets/lanes-helper-icon.png" alt="Mac Control Lanes" width="128" height="128">
+
 # Mac Control Lanes
 
 Give multiple MCP clients named access to your Mac desktop and to individual, signed-in Google Chrome profiles. A *lane* is one target with coordinated locking. Claude Code, Codex, Gemini CLI, Antigravity and Claude Desktop can all use the same launchers. A second Mac over SSH is optional.
@@ -7,6 +9,7 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 ## Key capabilities
 
 - **Unified native control (`peekaboo`):** One full-capability desktop lane per Mac. Targeted actions run in the background without focusing apps or moving the cursor; pass `foreground: true` only when foreground input is needed. Per-app locking lets parallel agents work on different apps simultaneously; idle Peekaboo stops after 10 minutes and restarts lazily.
+- **Electron background helper (`Lanes Helper.app`):** An invisible (`LSBackgroundOnly`, no Dock or menu-bar icon) LaunchAgent compiled locally from `helper/` with Command Line Tools (`swiftc` / `clang`, no Xcode required). It enables `AXManualAccessibility` + `AXEnhancedUserInterface` per PID and provides `CGEventPostToPid` / SkyLight background click and typing fallbacks for Electron apps (VS Code, Discord, Slack, Claude). It signs with an existing `Developer ID Application` or `Apple Development` identity when available (keeping Accessibility grants across rebuilds); with ad-hoc signing, `install.sh` and `update.sh` skip rebuilding unless `helper/` source changes, and if a helper update changes the binary, `update.sh` notifies you to re-enable it once in Accessibility.
 - **Concurrent real Chrome profiles (`chrome-<id>`):** Each session opens in its own normal Chrome window behind the user's with a per-session tab group and inactive new tabs (no focus steal). Unused initial `about:blank` tabs are cleaned up automatically once the first real tab exists (never touching user tabs), and `chrome.debugger` automatically detaches after 45 s of inactivity (configurable via `AGENT_CHROME_IDLE_DETACH_TIMEOUT`; `0` disables) to clear Chrome's yellow debugging infobar without closing tabs, transparently re-attaching on the next tool call. Multiple agents can share the same profile concurrently in separate windows.
   - *Optional tip:* if you also want to suppress the yellow infobar during active tool calls, launch Chrome with `--silent-debugger-extension-api` (only applies when Chrome is started with that flag; `mac-control-lanes` never restarts your running Chrome).
 - **Lazy start:** MCP `initialize`, `tools/list`, and `ping` are answered from a per-lane cache with zero spawned Node or Peekaboo processes until the first tool call.

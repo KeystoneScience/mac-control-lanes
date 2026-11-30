@@ -17,6 +17,7 @@ from pathlib import Path
 
 import client_sync
 import doctor
+import helper_client
 from settings import (
     APP,
     BIN,
@@ -25,6 +26,10 @@ from settings import (
     DATA,
     DEFAULT_REPO,
     DEPS,
+    HELPER_APP,
+    HELPER_LAUNCHD_LABEL,
+    HELPER_LAUNCHD_PLIST,
+    HELPER_SOCKET,
     HOME,
     LAUNCHD_LABEL,
     LAUNCHD_PLIST,
@@ -46,6 +51,7 @@ ASSETS = {
 RELEASE_ITEMS = (
     "src",
     "deps",
+    "helper",
     "tests",
     "config.example.toml",
     "install.sh",
@@ -238,6 +244,123 @@ def write_runtime(node, repo):
         atomic_write(path, content)
 
 
+HELPER_SOURCE_FILES = (
+    "AppIcon.icns",
+    "Info.plist",
+    "LanesHelper.m",
+    "LanesHelper.swift",
+    "build.sh",
+)
+
+
+def helper_source_hash(helper_dir=None):
+    """Compute a deterministic SHA-256 over helper/ source files."""
+    base = Path(helper_dir) if helper_dir is not None else (ROOT / "helper")
+    h = hashlib.sha256()
+    for name in HELPER_SOURCE_FILES:
+        p = base / name
+        if p.is_file():
+            h.update(name.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def install_helper(
+    *,
+    helper_dir=None,
+    data_dir=None,
+    config_dir=None,
+    helper_app=None,
+    helper_plist=None,
+    helper_socket=None,
+    runner=subprocess.run,
+    status_fn=None,
+):
+    """Build Lanes Helper.app only when helper/ source hash changes, and ensure its LaunchAgent runs.
+
+    Returns dict {"installed": bool, "rebuilt": bool, "trusted": bool}.
+    """
+    hdir = Path(helper_dir) if helper_dir is not None else (ROOT / "helper")
+    ddir = Path(data_dir) if data_dir is not None else DATA
+    cdir = Path(config_dir) if config_dir is not None else CONFIG.parent
+    app = Path(helper_app) if helper_app is not None else HELPER_APP
+    plist_path = Path(helper_plist) if helper_plist is not None else HELPER_LAUNCHD_PLIST
+    sock_path = Path(helper_socket) if helper_socket is not None else HELPER_SOCKET
+    get_status = status_fn or (lambda: helper_client.status(sock_path))
+
+    build_script = hdir / "build.sh"
+    if not build_script.is_file() or not (shutil.which("swiftc") or shutil.which("clang")):
+        print("INFO Skipping Lanes Helper (Command Line Tools not found; install for Electron background control)")
+        return {"installed": False, "rebuilt": False, "trusted": False}
+
+    exe = app / "Contents/MacOS/LanesHelper"
+    hash_file = ddir / ".lanes-helper-source-sha256"
+    current_hash = helper_source_hash(hdir)
+    stored_hash = hash_file.read_text(encoding="utf-8").strip() if hash_file.is_file() else ""
+    needs_rebuild = (not exe.is_file()) or (stored_hash != current_hash)
+
+    rebuilt = False
+    if needs_rebuild:
+        runner(["/bin/sh", str(build_script), str(ddir)], check=True)
+        if not exe.is_file():
+            return {"installed": False, "rebuilt": False, "trusted": False}
+        atomic_write(hash_file, (current_hash + "\n").encode("utf-8"), 0o600)
+        rebuilt = True
+    else:
+        print("OK   Lanes Helper source unchanged; keeping existing signed app")
+
+    plist = {
+        "Label": HELPER_LAUNCHD_LABEL,
+        "ProgramArguments": [str(exe)],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ProcessType": "Background",
+        "EnvironmentVariables": {
+            "MCL_CONFIG_DIR": str(cdir),
+            "MCL_HELPER_SOCKET": str(sock_path),
+        },
+        "StandardOutPath": str(ddir / "helper.stdout.log"),
+        "StandardErrorPath": str(ddir / "helper.stderr.log"),
+    }
+    raw = plistlib.dumps(plist, fmt=plistlib.FMT_XML)
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    plist_changed = (not plist_path.exists()) or (plist_path.read_bytes() != raw)
+    if plist_changed:
+        atomic_write(plist_path, raw, 0o644)
+
+    st = get_status()
+    if rebuilt or plist_changed or st is None:
+        if rebuilt and not (st and st.get("ok") and st.get("trusted")):
+            runner(
+                ["/usr/bin/tccutil", "reset", "Accessibility", HELPER_LAUNCHD_LABEL],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        uid = str(os.getuid())
+        runner(
+            ["/bin/launchctl", "bootout", f"gui/{uid}/{HELPER_LAUNCHD_LABEL}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        runner(
+            ["/bin/launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st = get_status()
+            if st is not None:
+                break
+            time.sleep(0.2)
+
+    trusted = bool(st and st.get("ok") and st.get("trusted"))
+    if trusted:
+        print("OK   Lanes Helper running (Accessibility granted)")
+    else:
+        print(f"INFO Lanes Helper installed at {app}; grant Accessibility in System Settings for Electron background control.")
+    return {"installed": True, "rebuilt": rebuilt, "trusted": trusted}
+
+
 def install_launchd_agent():
     plist = {
         "Label": LAUNCHD_LABEL,
@@ -340,10 +463,11 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     ) < 20:
         raise ValueError("Install Node.js 20+ and npm on PATH, then rerun")
 
-    # Step 1 & 2: Peekaboo first, then permissions.
+    # Step 1 & 2: Peekaboo first, then permissions, then Lanes Helper.
     with tempfile.TemporaryDirectory(dir=DATA) as temp:
         install_peekaboo(Path(temp), paths)
     ensure_peekaboo_permissions(paths)
+    install_helper()
 
     # Step 3: Auto-detect Chrome profiles (asking before writing config.toml).
     _prompt_detect_profiles(detect_mod)

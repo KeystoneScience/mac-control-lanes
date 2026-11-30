@@ -1,0 +1,117 @@
+"""Client for Lanes Helper.app Unix domain socket (~/.config/mac-control-lanes/helper.sock)."""
+import json
+import os
+import socket
+import subprocess
+from pathlib import Path
+
+ELECTRON_CHROMIUM_MARKERS = (
+    "Electron Framework.framework",
+    "Codex Framework.framework",
+    "Google Chrome Framework.framework",
+    "Chromium Framework.framework",
+)
+
+
+def socket_path():
+    override = os.environ.get("MCL_HELPER_SOCKET")
+    if override:
+        return Path(override).expanduser()
+    conf = os.environ.get("MCL_CONFIG_DIR") or str(Path.home() / ".config/mac-control-lanes")
+    return Path(conf).expanduser() / "helper.sock"
+
+
+def _request(payload, timeout=3.0, sock_path=None):
+    path = Path(sock_path) if sock_path else socket_path()
+    if not path.is_socket():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(path))
+            conn.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            chunks = []
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+        raw = b"".join(chunks).split(b"\n", 1)[0]
+        return json.loads(raw.decode("utf-8")) if raw else None
+    except (OSError, ValueError):
+        return None
+
+
+def status(sock_path=None):
+    return _request({"op": "status"}, timeout=2.0, sock_path=sock_path)
+
+
+def is_trusted(sock_path=None):
+    res = status(sock_path=sock_path)
+    return bool(res and res.get("ok") and res.get("trusted"))
+
+
+def enable_ax(pid, sock_path=None):
+    return _request({"op": "enable-ax", "pid": int(pid)}, timeout=2.0, sock_path=sock_path)
+
+
+def click(pid, window_id, x, y, button="left", count=1, sock_path=None):
+    return _request(
+        {
+            "op": "click",
+            "pid": int(pid),
+            "windowId": int(window_id),
+            "x": float(x),
+            "y": float(y),
+            "button": str(button),
+            "count": int(count),
+        },
+        timeout=5.0,
+        sock_path=sock_path,
+    )
+
+
+def type_text(pid, text, window_id=None, sock_path=None):
+    req = {"op": "type", "pid": int(pid), "text": str(text)}
+    if window_id is not None:
+        req["windowId"] = int(window_id)
+    return _request(req, timeout=max(5.0, len(text) * 0.02 + 2.0), sock_path=sock_path)
+
+
+def press_key(pid, chord, window_id=None, sock_path=None):
+    req = {"op": "key", "pid": int(pid), "chord": str(chord)}
+    if window_id is not None:
+        req["windowId"] = int(window_id)
+    return _request(req, timeout=5.0, sock_path=sock_path)
+
+
+def is_electron_or_chromium_pid(pid):
+    """Best-effort check whether a PID belongs to an Electron or Chromium-based app."""
+    try:
+        out = subprocess.check_output(
+            ["/bin/ps", "-p", str(int(pid)), "-o", "comm="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        ).strip()
+        if not out:
+            return False
+        exe = Path(out)
+        # Walk up to *.app/Contents
+        for parent in exe.parents:
+            if parent.name == "Contents":
+                frameworks = parent / "Frameworks"
+                for marker in ELECTRON_CHROMIUM_MARKERS:
+                    if (frameworks / marker).exists():
+                        return True
+                plist = parent / "Info.plist"
+                if plist.is_file():
+                    raw = plist.read_bytes()
+                    if b"ElectronAsarIntegrity" in raw or b"AtomApplication" in raw:
+                        return True
+                break
+    except Exception:
+        pass
+    return False
