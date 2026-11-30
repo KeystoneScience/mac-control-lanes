@@ -292,6 +292,7 @@ class LanesTest(unittest.TestCase):
         result = subprocess.run([str(ROOT / "doctor.sh")], env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL Pinned Peekaboo", result.stdout)
+        self.assertIn("WARN Lanes Helper not installed", result.stdout)
         self.assertIn("manual approval", result.stdout)
 
     def test_update_and_rollback(self):
@@ -338,6 +339,7 @@ class LanesTest(unittest.TestCase):
             MCL_GIT_PLAIN="1",
             MCL_UPDATE_NOTIFY_CMD=str(notify_cmd),
             MCL_DOCTOR_CMD=str(doctor_ok),
+            MCL_SKIP_HELPER_UPDATE="1",
         )
         config_before = self.config.read_bytes()
 

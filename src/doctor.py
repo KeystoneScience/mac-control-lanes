@@ -97,7 +97,7 @@ def main():
         else:
             print(f"INFO Lanes Helper installed ({HELPER_APP}) but socket not active ({HELPER_LAUNCHD_PLIST})")
     else:
-        print("INFO Lanes Helper not installed (run ./install.sh to build for Electron background control)")
+        print("WARN Lanes Helper not installed (run ./install.sh to build for Electron background control)")
     if LAUNCHD_PLIST.is_file():
         print(f"OK   Auto-update launchd agent installed ({LAUNCHD_PLIST})")
     else:
