@@ -1011,11 +1011,12 @@ def read_child(gen, proc):
 
 
 def mark_child_stopped_locked(for_idle=False):
-    global child, backend_state, backend_got_initialized_notif, had_idle_stop, chrome_connected
+    global child, backend_state, backend_got_initialized_notif, had_idle_stop, chrome_connected, chrome_idle_detached
     child = None
     backend_state = "stopped"
     backend_got_initialized_notif = False
     chrome_connected = False
+    chrome_idle_detached = False
     if peekaboo_mode and (for_idle or current_snapshots or session_snapshots):
         expired_snapshots.update(current_snapshots)
         expired_snapshots.update(session_snapshots.keys())
@@ -1030,6 +1031,7 @@ def mark_child_stopped_locked(for_idle=False):
 
 
 def read_janitor(j_read, j_ready, j_results):
+    global chrome_idle_detached
     buffer = b""
     try:
         while True:
@@ -1045,6 +1047,9 @@ def read_janitor(j_read, j_ready, j_results):
                     continue
                 if status.get("ready"):
                     j_ready.set()
+                elif status.get("idleDetached"):
+                    with backend_lock:
+                        chrome_idle_detached = True
                 else:
                     j_results.put(status)
     except OSError:
@@ -1093,6 +1098,35 @@ def terminate_proc_cleanly(proc):
         proc.wait(timeout=2.0)
     except Exception:
         pass
+
+
+def request_janitor_reattach(proc=None, timeout=10):
+    """Ask the tab janitor to re-attach idle-detached tabs before a tool call."""
+    global chrome_idle_detached
+    with backend_lock:
+        target = proc if proc is not None else child
+        j_ready = janitor_ready
+        j_results = janitor_results
+    if target is None or j_ready is None or j_results is None:
+        return None
+    if not j_ready.is_set() or target.poll() is not None:
+        return None
+    with janitor_request_lock:
+        while not j_results.empty():
+            try:
+                j_results.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            os.kill(target.pid, signal.SIGHUP)
+            res = j_results.get(timeout=timeout)
+            with backend_lock:
+                chrome_idle_detached = False
+            return res
+        except (OSError, queue.Empty):
+            with backend_lock:
+                chrome_idle_detached = False
+            return None
 
 
 def request_janitor_cleanup(proc=None, timeout=10, wait_for_ready=False):
@@ -1389,6 +1423,11 @@ def handle_tool_call(message, line):
             acquire_flock(app_fd, app_mode, lock_label(app_pid))
         if proc.poll() is not None:
             proc = ensure_backend(fetch_tools=True)
+        if chrome:
+            with backend_lock:
+                needs_reattach = chrome_idle_detached
+            if needs_reattach:
+                request_janitor_reattach(proc=proc)
         response = send_and_wait(proc, req_id, line)
         if chrome:
             with backend_lock:
@@ -1519,6 +1558,7 @@ live_tools_result = None
 served_tools_sig = None
 shutting_down = False
 chrome_connected = False
+chrome_idle_detached = False
 
 backend_lock = threading.RLock()
 backend_cond = threading.Condition(backend_lock)

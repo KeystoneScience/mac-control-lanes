@@ -1,0 +1,169 @@
+import json
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+JANITOR = ROOT / "src" / "chrome-tab-janitor.cjs"
+
+
+class ChromeTabJanitorTest(unittest.TestCase):
+    def setUp(self):
+        self.node = shutil.which("node")
+        if not self.node:
+            self.skipTest("node not on PATH")
+
+    def _run_node(self, script):
+        res = subprocess.run(
+            [self.node, "-e", script],
+            env={"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "AGENT_CHROME_JANITOR_TEST": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            self.fail(f"node failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        return json.loads(res.stdout)
+
+    def test_unused_initial_blank_tab_closed_on_first_real_tab_and_user_tabs_preserved(self):
+        script = f"""
+const {{ EventEmitter }} = require('events');
+const {{ ExtensionSession }} = require({json.dumps(str(JANITOR))});
+
+class FakeSocket extends EventEmitter {{
+  constructor() {{
+    super();
+    this.readyState = 1;
+    this.sent = [];
+  }}
+  send(data) {{
+    const msg = JSON.parse(String(data));
+    this.sent.push(msg);
+    if (msg.id && String(msg.id).startsWith('agent-control-')) {{
+      setImmediate(() => this.emit('message', JSON.stringify({{ id: msg.id, result: {{}} }})));
+    }}
+  }}
+  close() {{ this.readyState = 3; this.emit('close'); }}
+}}
+
+(async () => {{
+  const sock = new FakeSocket();
+  const sess = new ExtensionSession(sock);
+
+  // Initial connect/blank tab before extension.initialized
+  sock.emit('message', JSON.stringify({{ method: 'chrome.tabs.onCreated', params: [{{ id: 10, url: 'about:blank' }}] }}));
+  sock.emit('message', JSON.stringify({{ method: 'extension.initialized', params: [] }}));
+  // User drags tab 99 into the group (no openerTabId -> must never be owned or closed)
+  sock.emit('message', JSON.stringify({{ method: 'chrome.tabs.onCreated', params: [{{ id: 99, url: 'https://user.example' }}] }}));
+
+  // Agent creates a new real tab (tab 20)
+  sock.send(JSON.stringify({{ id: 1, method: 'chrome.tabs.create', params: [{{ url: 'https://example.com', active: false }}] }}));
+  sock.emit('message', JSON.stringify({{ id: 1, result: {{ id: 20 }} }}));
+
+  await new Promise(r => setTimeout(r, 30));
+
+  const removedIds = sock.sent
+    .filter(m => m.method === 'chrome.tabs.remove')
+    .flatMap(m => m.params);
+
+  // Now test that if initial blank tab IS navigated directly, it is kept.
+  const sock2 = new FakeSocket();
+  const sess2 = new ExtensionSession(sock2);
+  sock2.emit('message', JSON.stringify({{ method: 'chrome.tabs.onCreated', params: [{{ id: 30, url: 'about:blank' }}] }}));
+  sock2.emit('message', JSON.stringify({{ method: 'extension.initialized', params: [] }}));
+  sock2.send(JSON.stringify({{ id: 2, method: 'chrome.debugger.sendCommand', params: [{{ tabId: 30 }}, 'Page.navigate', {{ url: 'https://example.org' }}] }}));
+  sock2.send(JSON.stringify({{ id: 3, method: 'chrome.tabs.create', params: [{{ url: 'https://other.example', active: false }}] }}));
+  sock2.emit('message', JSON.stringify({{ id: 3, result: {{ id: 31 }} }}));
+  await new Promise(r => setTimeout(r, 30));
+
+  const removedIds2 = sock2.sent
+    .filter(m => m.method === 'chrome.tabs.remove')
+    .flatMap(m => m.params);
+
+  console.log(JSON.stringify({{
+    removedIds,
+    owned1: [...sess.owned],
+    removedIds2,
+    owned2: [...sess2.owned],
+  }}));
+}})();
+"""
+        data = self._run_node(script)
+        self.assertEqual(data["removedIds"], [10])
+        self.assertEqual(data["owned1"], [20])
+        self.assertNotIn(99, data["owned1"])
+        self.assertEqual(data["removedIds2"], [])
+        self.assertEqual(sorted(data["owned2"]), [30, 31])
+
+    def test_idle_detach_and_transparent_reattach(self):
+        script = f"""
+const {{ EventEmitter }} = require('events');
+const {{ ExtensionSession }} = require({json.dumps(str(JANITOR))});
+
+class FakeSocket extends EventEmitter {{
+  constructor() {{
+    super();
+    this.readyState = 1;
+    this.sent = [];
+  }}
+  send(data) {{
+    const msg = JSON.parse(String(data));
+    this.sent.push(msg);
+    if (msg.id && String(msg.id).startsWith('agent-control-')) {{
+      setImmediate(() => this.emit('message', JSON.stringify({{ id: msg.id, result: {{}} }})));
+    }}
+  }}
+  close() {{ this.readyState = 3; this.emit('close'); }}
+}}
+
+(async () => {{
+  const sock = new FakeSocket();
+  const sess = new ExtensionSession(sock);
+  sess.idleDetachMs = 0; // trigger explicitly for deterministic test
+
+  const relayEvents = [];
+  sock.on('message', raw => {{
+    const m = JSON.parse(String(raw));
+    if (m.method) relayEvents.push(m);
+  }});
+
+  sock.send(JSON.stringify({{ id: 1, method: 'chrome.debugger.attach', params: [{{ tabId: 42 }}, '1.3'] }}));
+  sock.emit('message', JSON.stringify({{ id: 1, result: {{}} }}));
+
+  const detached = await sess.detachAllIdle();
+  const detachCalls = sock.sent.filter(m => m.method === 'chrome.debugger.detach').map(m => m.params[0].tabId);
+  const removeCalls = sock.sent.filter(m => m.method === 'chrome.tabs.remove');
+
+  // Simulate BrowserModel reacting to chrome.tabs.onCreated by calling chrome.debugger.attach
+  sock.on('message', raw => {{
+    const m = JSON.parse(String(raw));
+    if (m.method === 'chrome.tabs.onCreated' && m.params[0] && m.params[0].id === 42) {{
+      sock.send(JSON.stringify({{ id: 99, method: 'chrome.debugger.attach', params: [{{ tabId: 42 }}, '1.3'] }}));
+      setImmediate(() => sock.emit('message', JSON.stringify({{ id: 99, result: {{}} }})));
+    }}
+  }});
+
+  const reattached = await sess.reattachAllIdle();
+
+  console.log(JSON.stringify({{
+    detached,
+    detachCalls,
+    removeCallsCount: removeCalls.length,
+    sawIdleOnDetach: relayEvents.some(e => e.method === 'chrome.debugger.onDetach' && e.params[1] === 'idle'),
+    reattached,
+    attachedAfter: [...sess.attachedTabs],
+  }}));
+}})();
+"""
+        data = self._run_node(script)
+        self.assertEqual(data["detached"], 1)
+        self.assertEqual(data["detachCalls"], [42])
+        self.assertEqual(data["removeCallsCount"], 0)
+        self.assertTrue(data["sawIdleOnDetach"])
+        self.assertEqual(data["reattached"], 1)
+        self.assertEqual(data["attachedAfter"], [42])
+
+
+if __name__ == "__main__":
+    unittest.main()
