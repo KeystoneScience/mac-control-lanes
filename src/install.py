@@ -102,6 +102,7 @@ def install_peekaboo(stage, paths):
 
 def open_peekaboo_app(paths, runner=subprocess.run, sleep_fn=time.sleep):
     """Open Peekaboo in the background (`open -g`) and wait briefly for its bridge socket."""
+    keep_peekaboo_running(paths, runner=runner)
     socket = HOME / "Library/Application Support/Peekaboo/bridge.sock"
     if not bridge_live(socket):  # missing, or stale with no listener
         runner(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=True)
@@ -109,6 +110,23 @@ def open_peekaboo_app(paths, runner=subprocess.run, sleep_fn=time.sleep):
         while not bridge_live(socket) and time.monotonic() < deadline:
             sleep_fn(0.25)
     return socket
+
+
+def keep_peekaboo_running(paths, runner=subprocess.run):
+    """Opt Peekaboo out of AppKit Automatic Termination.
+
+    Started in the background with no windows, macOS otherwise quits the bridge app within
+    seconds, and the desktop lanes lose the bridge that holds Screen Recording.
+    """
+    if sys.platform != "darwin" or not (paths["peekaboo_app"] / "Contents/Info.plist").exists():
+        return
+    try:
+        bundle = plistlib.loads((paths["peekaboo_app"] / "Contents/Info.plist").read_bytes()).get("CFBundleIdentifier")
+    except Exception:
+        return
+    if bundle:
+        runner(["/usr/bin/defaults", "write", bundle, "NSDisableAutomaticTermination", "-bool", "YES"],
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
 def bridge_live(path):

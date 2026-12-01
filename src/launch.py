@@ -90,6 +90,8 @@ def run(kind, args):
             deadline = time.monotonic() + 5
             while not bridge_accepts(socket) and time.monotonic() < deadline:
                 time.sleep(0.2)
+            if bridge_accepts(socket):
+                time.sleep(1.5)  # the freshly started host accepts before it is ready to serve
         pin = ["--bridge-socket", str(socket)] if bridge_accepts(socket) else []
         command = [
             str(paths["peekaboo_cli"]), "mcp", *pin,

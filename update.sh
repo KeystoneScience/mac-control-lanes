@@ -224,6 +224,7 @@ if settings.DEPS.exists():
     with tempfile.TemporaryDirectory(dir=settings.DATA) as temp:
         install.install_engines(pathlib.Path(temp))
 install.write_runtime(json.loads(runtime.read_text())["node"], cfg.get("repo", settings.DEFAULT_REPO))
+install.keep_peekaboo_running(settings.resolved_paths(cfg))
 client_sync.apply(client_sync.plan(cfg, settings.lanes(cfg)))
 ' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE"
 }
