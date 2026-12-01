@@ -25,12 +25,12 @@ def targets(cfg):
     add("json", HOME / ".claude.json", (HOME / ".claude").is_dir() or bool(shutil.which("claude")))
     add("codex", HOME / ".codex/config.toml", bool(shutil.which("codex")))
     # Claude Code and Codex read user config from these dirs when set (e.g. per-provider homes).
-    claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    if claude_dir and Path(claude_dir).expanduser().is_absolute():
-        add("json", Path(claude_dir) / ".claude.json", Path(claude_dir).expanduser().is_dir())
-    codex_home = os.environ.get("CODEX_HOME", "").strip()
-    if codex_home and Path(codex_home).expanduser().is_absolute():
-        add("codex", Path(codex_home) / "config.toml", Path(codex_home).expanduser().is_dir())
+    claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or ".").expanduser()
+    if claude_dir.is_absolute():
+        add("json", claude_dir / ".claude.json", claude_dir.is_dir())
+    codex_home = Path(os.environ.get("CODEX_HOME", "").strip() or ".").expanduser()
+    if codex_home.is_absolute():
+        add("codex", codex_home / "config.toml", codex_home.is_dir())
     add("json", HOME / ".gemini/settings.json", bool(shutil.which("gemini")))
     add(
         "json",

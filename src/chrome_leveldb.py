@@ -1,12 +1,10 @@
 """Pure-Python stdlib reader for Chrome extension localStorage in LevelDB.
 
 Reads `.log` (WAL) and `.ldb` (SSTable, including Snappy-compressed blocks)
-without taking Chrome's LOCK file, by copying files to a temporary directory.
+in place, read-only, without taking Chrome's LOCK file.
 """
 import re
-import shutil
 import struct
-import tempfile
 from pathlib import Path
 
 EXT_ID = "mmlmfjhmonkocbjadbfplnigmagldckm"
@@ -311,7 +309,7 @@ def extension_storage_key(ext_id=EXT_ID, key_name="auth-token"):
 def read_extension_auth_token(profile_dir, ext_id=EXT_ID, key_name="auth-token"):
     """Read and validate the newest extension auth-token from a Chrome profile's LevelDB.
 
-    Copies `.log` and `.ldb` files to a temporary directory so Chrome's LOCK is never touched.
+    Reads `.log` and `.ldb` files in place (read-only, never touches Chrome's LOCK; nothing is copied).
     Returns the validated 43-character token string, or None if not found/deleted/invalid.
     """
     leveldb_dir = Path(profile_dir) / "Local Storage" / "leveldb"
@@ -320,28 +318,17 @@ def read_extension_auth_token(profile_dir, ext_id=EXT_ID, key_name="auth-token")
 
     target_key = extension_storage_key(ext_id=ext_id, key_name=key_name)
     entries = []
-
-    with tempfile.TemporaryDirectory(prefix="mcl-ldb-") as tmp:
-        tmp_dir = Path(tmp)
-        for src in leveldb_dir.iterdir():
-            if src.suffix not in (".log", ".ldb"):
+    for path in sorted(leveldb_dir.iterdir()):
+        try:
+            if not path.is_file():
                 continue
-            if not src.is_file():
-                continue
-            dst = tmp_dir / src.name
-            try:
-                shutil.copy2(src, dst)
-            except OSError:
-                continue
-
-        for path in sorted(tmp_dir.iterdir()):
-            try:
-                if path.suffix == ".ldb":
-                    entries.extend(parse_ldb_file(path, target_key))
-                elif path.suffix == ".log":
-                    entries.extend(parse_log_file(path, target_key))
-            except OSError:
-                continue
+            if path.suffix == ".ldb":
+                entries.extend(parse_ldb_file(path, target_key))
+            elif path.suffix == ".log":
+                entries.extend(parse_log_file(path, target_key))
+        except (OSError, ValueError, struct.error):
+            # Files can be compacted away or half-written while Chrome runs; skip them.
+            continue
 
     if not entries:
         return None

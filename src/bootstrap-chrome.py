@@ -208,7 +208,8 @@ def bootstrap_profile(
         # of manage.html. Read it from the profile's LevelDB instead of clicking Copy and reading the clipboard.
         token = read_token_fn(chrome_dir / directory)
         if not token:
-            _open_chrome_tab(directory, MANAGE_URL, runner=runner, background=True)
+            # Foreground on purpose: the cmd+w cleanup below closes the front tab, which must be this one.
+            _open_chrome_tab(directory, MANAGE_URL, runner=runner)
             opened_tabs += 1
             deadline = time.monotonic() + 12.0
             while not token:
