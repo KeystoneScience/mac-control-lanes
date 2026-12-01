@@ -72,7 +72,41 @@ static BOOL isProcessAlive(pid_t pid) {
     return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
 }
 
-static BOOL getWindowBounds(pid_t pid, CGWindowID windowID, CGRect *outBounds) {
+static pid_t frontmostPid(void) {
+    NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    return app ? app.processIdentifier : 0;
+}
+
+static BOOL isStageManagerEnabled(void) {
+    CFPropertyListRef val = CFPreferencesCopyAppValue(CFSTR("GloballyEnabled"), CFSTR("com.apple.WindowManager"));
+    if (!val) return NO;
+    BOOL enabled = NO;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        enabled = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int n = 0;
+        CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &n);
+        enabled = (n != 0);
+    }
+    CFRelease(val);
+    return enabled;
+}
+
+static BOOL intersectsAnyDisplay(CGRect rect) {
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
+        return YES;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (CGRectIntersectsRect(CGDisplayBounds(displays[i]), rect)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL getWindowInfo(pid_t pid, CGWindowID windowID, CGRect *outBounds, BOOL *outOnScreen) {
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, windowID);
     if (!list) return NO;
     BOOL found = NO;
@@ -82,23 +116,110 @@ static BOOL getWindowBounds(pid_t pid, CGWindowID windowID, CGRect *outBounds) {
         NSDictionary *bdict = info[(NSString *)kCGWindowBounds];
         if (owner && [owner intValue] == pid && bdict) {
             found = CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bdict, outBounds);
+            if (outOnScreen) {
+                NSNumber *on = info[(NSString *)kCGWindowIsOnscreen];
+                *outOnScreen = (on && [on boolValue]) ? YES : NO;
+            }
         }
     }
     CFRelease(list);
     return found;
 }
 
-static void postKeyStroke(pid_t pid, CGKeyCode code, CGEventFlags flags) {
+static NSDictionary *checkWindowVisibility(pid_t pid, CGWindowID windowID) {
+    if (windowID > 0) {
+        CGRect bounds = CGRectZero;
+        BOOL onScreen = NO;
+        if (!getWindowInfo(pid, windowID, &bounds, &onScreen)) {
+            return @{@"ok": @NO, @"error": @"window_not_found"};
+        }
+        BOOL onDisplay = intersectsAnyDisplay(bounds);
+        if (bounds.size.width < 50 || bounds.size.height < 50 || !onScreen || !onDisplay) {
+            return @{
+                @"ok": @NO,
+                @"error": @"window_shelved",
+                @"pid": @(pid),
+                @"windowId": @(windowID),
+                @"onScreen": @(onScreen),
+                @"stageManager": @(isStageManagerEnabled()),
+                @"bounds": @{
+                    @"x": @(bounds.origin.x),
+                    @"y": @(bounds.origin.y),
+                    @"width": @(bounds.size.width),
+                    @"height": @(bounds.size.height),
+                },
+                @"reason": @"Target window is off-stage or shelved (Stage Manager, minimized, or on another Space); background input would be dropped.",
+            };
+        }
+        return nil;
+    }
+
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return nil;
+    int normalCount = 0;
+    int onScreenCount = 0;
+    for (NSDictionary *info in (__bridge NSArray *)list) {
+        NSNumber *owner = info[(NSString *)kCGWindowOwnerPID];
+        NSNumber *layer = info[(NSString *)kCGWindowLayer];
+        NSDictionary *bdict = info[(NSString *)kCGWindowBounds];
+        if (!owner || [owner intValue] != pid || !layer || [layer intValue] != 0 || !bdict) continue;
+        CGRect b = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bdict, &b)) continue;
+        if (b.size.width < 50 || b.size.height < 50) continue;
+        normalCount += 1;
+        NSNumber *on = info[(NSString *)kCGWindowIsOnscreen];
+        if (on && [on boolValue] && intersectsAnyDisplay(b)) {
+            onScreenCount += 1;
+        }
+    }
+    CFRelease(list);
+    if (normalCount > 0 && onScreenCount == 0) {
+        return @{
+            @"ok": @NO,
+            @"error": @"window_shelved",
+            @"pid": @(pid),
+            @"onScreen": @NO,
+            @"stageManager": @(isStageManagerEnabled()),
+            @"reason": @"All windows for target process are off-stage or shelved (Stage Manager, minimized, or on another Space); background input would be dropped.",
+        };
+    }
+    return nil;
+}
+
+static BOOL gDryRun = NO;
+
+static BOOL hasEventPermission(void) {
+    return gDryRun || AXIsProcessTrusted() || CGPreflightPostEventAccess();
+}
+
+static void postKeyStroke(pid_t pid, CGKeyCode code, CGEventFlags flags, useconds_t delayUs) {
+    if (gDryRun) return;
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, code, true);
     if (down) {
         CGEventSetFlags(down, flags);
         postEventToPid(down, pid);
         CFRelease(down);
     }
-    usleep(6000);
+    if (delayUs > 0) usleep(delayUs);
     CGEventRef up = CGEventCreateKeyboardEvent(NULL, code, false);
     if (up) {
         CGEventSetFlags(up, flags);
+        postEventToPid(up, pid);
+        CFRelease(up);
+    }
+}
+
+static void postUnicodeChunk(pid_t pid, const UniChar *units, NSUInteger count) {
+    if (count == 0 || gDryRun) return;
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+    if (down) {
+        CGEventKeyboardSetUnicodeString(down, count, units);
+        postEventToPid(down, pid);
+        CFRelease(down);
+    }
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+    if (up) {
+        CGEventKeyboardSetUnicodeString(up, count, units);
         postEventToPid(up, pid);
         CFRelease(up);
     }
@@ -210,14 +331,16 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
             ![xNum isKindOfClass:[NSNumber class]] || ![yNum isKindOfClass:[NSNumber class]]) {
             return @{@"ok": @NO, @"error": @"click requires pid, windowId, x, y"};
         }
-        if (!AXIsProcessTrusted() && !CGPreflightPostEventAccess()) {
+        if (!hasEventPermission()) {
             return @{@"ok": @NO, @"error": @"accessibility_not_granted"};
         }
         pid_t pid = (pid_t)[pidNum intValue];
         CGWindowID wid = (CGWindowID)[widNum unsignedIntValue];
         if (!isProcessAlive(pid)) return @{@"ok": @NO, @"error": @"process_not_running"};
+        NSDictionary *visErr = checkWindowVisibility(pid, wid);
+        if (visErr) return visErr;
         CGRect bounds = CGRectZero;
-        if (!getWindowBounds(pid, wid, &bounds)) return @{@"ok": @NO, @"error": @"window_not_found"};
+        if (!getWindowInfo(pid, wid, &bounds, NULL)) return @{@"ok": @NO, @"error": @"window_not_found"};
 
         NSString *button = [req[@"button"] isKindOfClass:[NSString class]] ? [req[@"button"] lowercaseString] : @"left";
         int count = [req[@"count"] isKindOfClass:[NSNumber class]] ? [req[@"count"] intValue] : 1;
@@ -233,9 +356,10 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
             downType = kCGEventOtherMouseDown; upType = kCGEventOtherMouseUp; cgBtn = kCGMouseButtonCenter; btnNum = 2;
         }
 
+        pid_t beforeFront = frontmostPid();
         CGPoint pt = CGPointMake([xNum doubleValue], [yNum doubleValue]);
         CGPoint winPt = CGPointMake(pt.x - bounds.origin.x, pt.y - bounds.origin.y);
-        BOOL activated = activateWindowTargetOnly(pid, wid);
+        BOOL targetFocused = activateWindowTargetOnly(pid, wid);
         usleep(12000);
 
         void (^stampAndPost)(CGEventType, int64_t) = ^(CGEventType type, int64_t clickState) {
@@ -258,7 +382,18 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
             stampAndPost(upType, i);
             if (i < count) usleep(25000);
         }
-        return @{@"ok": @YES, @"pid": @(pid), @"windowId": @(wid), @"activated": @(activated), @"count": @(count)};
+        pid_t afterFront = frontmostPid();
+        BOOL activated = (afterFront == pid && beforeFront != pid);
+        BOOL frontmostUnchanged = (afterFront == beforeFront);
+        return @{
+            @"ok": @YES,
+            @"pid": @(pid),
+            @"windowId": @(wid),
+            @"activated": @(activated),
+            @"frontmostUnchanged": @(frontmostUnchanged),
+            @"targetFocused": @(targetFocused),
+            @"count": @(count),
+        };
     }
 
     if ([op isEqualToString:@"type"]) {
@@ -267,48 +402,162 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
         if (![pidNum isKindOfClass:[NSNumber class]] || !text) {
             return @{@"ok": @NO, @"error": @"type requires pid and text"};
         }
-        if (!AXIsProcessTrusted() && !CGPreflightPostEventAccess()) {
+        if (!hasEventPermission()) {
             return @{@"ok": @NO, @"error": @"accessibility_not_granted"};
         }
         pid_t pid = (pid_t)[pidNum intValue];
         if (!isProcessAlive(pid)) return @{@"ok": @NO, @"error": @"process_not_running"};
         NSNumber *widNum = req[@"windowId"];
-        if ([widNum isKindOfClass:[NSNumber class]] && [widNum unsignedIntValue] > 0) {
-            activateWindowTargetOnly(pid, (CGWindowID)[widNum unsignedIntValue]);
-            usleep(12000);
-        }
+        CGWindowID wid = ([widNum isKindOfClass:[NSNumber class]] && [widNum unsignedIntValue] > 0)
+            ? (CGWindowID)[widNum unsignedIntValue]
+            : 0;
+        NSDictionary *visErr = checkWindowVisibility(pid, wid);
+        if (visErr) return visErr;
+
         NSUInteger len = [text length];
-        NSUInteger typed = 0;
+        NSUInteger totalChars = 0;
+        for (NSUInteger i = 0; i < len; ) {
+            NSRange r = [text rangeOfComposedCharacterSequenceAtIndex:i];
+            totalChars += 1;
+            i += r.length;
+        }
+
+        NSString *prefMethod = [req[@"method"] isKindOfClass:[NSString class]] ? [req[@"method"] lowercaseString] : nil;
+        if (![prefMethod isEqualToString:@"cgevent"] && AXIsProcessTrusted()) {
+            [self handleRequest:@{@"op": @"enable-ax", @"pid": @(pid)}];
+            AXUIElementRef app = AXUIElementCreateApplication(pid);
+            AXUIElementSetMessagingTimeout(app, 0.25f);
+            CFTypeRef focusedRef = NULL;
+            if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) == kAXErrorSuccess &&
+                focusedRef && CFGetTypeID(focusedRef) == AXUIElementGetTypeID()) {
+                AXUIElementRef focused = (AXUIElementRef)focusedRef;
+                AXUIElementSetMessagingTimeout(focused, 0.25f);
+
+                CFTypeRef roleRef = NULL;
+                NSString *role = @"";
+                if (AXUIElementCopyAttributeValue(focused, kAXRoleAttribute, &roleRef) == kAXErrorSuccess && roleRef) {
+                    if (CFGetTypeID(roleRef) == CFStringGetTypeID()) {
+                        role = (__bridge NSString *)roleRef;
+                    }
+                    CFRelease(roleRef);
+                }
+                NSSet *textRoles = [NSSet setWithObjects:@"AXTextArea", @"AXTextField", @"AXComboBox", @"AXSearchField", @"AXWebArea", nil];
+                NSSet *strictRoles = [NSSet setWithObjects:@"AXTextArea", @"AXTextField", @"AXComboBox", @"AXSearchField", nil];
+
+                Boolean selSettable = false;
+                if (AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute, &selSettable) == kAXErrorSuccess &&
+                    selSettable && (role.length == 0 || [textRoles containsObject:role])) {
+                    if (AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess) {
+                        CFRelease(focusedRef);
+                        CFRelease(app);
+                        return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_selected_text"};
+                    }
+                }
+
+                Boolean valSettable = false;
+                if ([strictRoles containsObject:role] &&
+                    AXUIElementIsAttributeSettable(focused, kAXValueAttribute, &valSettable) == kAXErrorSuccess &&
+                    valSettable) {
+                    CFTypeRef curRef = NULL;
+                    NSString *curStr = @"";
+                    if (AXUIElementCopyAttributeValue(focused, kAXValueAttribute, &curRef) == kAXErrorSuccess && curRef) {
+                        if (CFGetTypeID(curRef) == CFStringGetTypeID()) {
+                            curStr = [(__bridge NSString *)curRef copy];
+                        }
+                        CFRelease(curRef);
+                    }
+                    CFTypeRef rangeRef = NULL;
+                    CFRange selRange = CFRangeMake(0, 0);
+                    BOOL hasRange = NO;
+                    if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
+                        if (CFGetTypeID(rangeRef) == AXValueGetTypeID() &&
+                            AXValueGetType((AXValueRef)rangeRef) == kAXValueCFRangeType &&
+                            AXValueGetValue((AXValueRef)rangeRef, kAXValueCFRangeType, &selRange)) {
+                            hasRange = YES;
+                        }
+                        CFRelease(rangeRef);
+                    }
+                    if (hasRange && selRange.location >= 0 && selRange.length >= 0 &&
+                        (NSUInteger)(selRange.location + selRange.length) <= curStr.length) {
+                        NSString *updated = [curStr stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)selRange.location, (NSUInteger)selRange.length)
+                                                                            withString:text];
+                        if (AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)updated) == kAXErrorSuccess) {
+                            CFRange newSel = CFRangeMake(selRange.location + (CFIndex)text.length, 0);
+                            AXValueRef axRange = AXValueCreate(kAXValueCFRangeType, &newSel);
+                            if (axRange) {
+                                AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute, axRange);
+                                CFRelease(axRange);
+                            }
+                            CFRelease(focusedRef);
+                            CFRelease(app);
+                            return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
+                        }
+                    } else if (curStr.length == 0) {
+                        if (AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess) {
+                            CFRelease(focusedRef);
+                            CFRelease(app);
+                            return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
+                        }
+                    }
+                }
+                CFRelease(focusedRef);
+            } else if (focusedRef) {
+                CFRelease(focusedRef);
+            }
+            CFRelease(app);
+        }
+
+        if (wid > 0) {
+            activateWindowTargetOnly(pid, wid);
+            usleep(10000);
+        }
+
+        // Chunk into <= 20 UTF-16 code units per CGEvent with zero per-character delay.
+        UniChar chunk[20];
+        NSUInteger chunkLen = 0;
         for (NSUInteger i = 0; i < len; ) {
             NSRange r = [text rangeOfComposedCharacterSequenceAtIndex:i];
             NSString *sub = [text substringWithRange:r];
             if ([sub isEqualToString:@"\n"] || [sub isEqualToString:@"\r"]) {
-                postKeyStroke(pid, kVK_Return, 0);
+                if (chunkLen > 0) { postUnicodeChunk(pid, chunk, chunkLen); chunkLen = 0; }
+                postKeyStroke(pid, kVK_Return, 0, 0);
             } else if ([sub isEqualToString:@"\t"]) {
-                postKeyStroke(pid, kVK_Tab, 0);
+                if (chunkLen > 0) { postUnicodeChunk(pid, chunk, chunkLen); chunkLen = 0; }
+                postKeyStroke(pid, kVK_Tab, 0, 0);
             } else {
                 NSUInteger ulen = [sub length];
-                UniChar *buf = (UniChar *)malloc(ulen * sizeof(UniChar));
-                [sub getCharacters:buf range:NSMakeRange(0, ulen)];
-                CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
-                if (down) {
-                    CGEventKeyboardSetUnicodeString(down, ulen, buf);
-                    postEventToPid(down, pid);
-                    CFRelease(down);
+                if (chunkLen > 0 && chunkLen + ulen > 20) {
+                    postUnicodeChunk(pid, chunk, chunkLen);
+                    chunkLen = 0;
                 }
-                CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
-                if (up) {
-                    CGEventKeyboardSetUnicodeString(up, ulen, buf);
-                    postEventToPid(up, pid);
-                    CFRelease(up);
+                if (ulen <= 20) {
+                    [sub getCharacters:(chunk + chunkLen) range:NSMakeRange(0, ulen)];
+                    chunkLen += ulen;
+                    if (chunkLen == 20) {
+                        postUnicodeChunk(pid, chunk, chunkLen);
+                        chunkLen = 0;
+                    }
+                } else {
+                    UniChar *big = (UniChar *)malloc(ulen * sizeof(UniChar));
+                    [sub getCharacters:big range:NSMakeRange(0, ulen)];
+                    NSUInteger idx = 0;
+                    while (idx < ulen) {
+                        NSUInteger take = (ulen - idx > 20) ? 20 : (ulen - idx);
+                        if (take > 1 && big[idx + take - 1] >= 0xD800 && big[idx + take - 1] <= 0xDBFF) {
+                            take -= 1;
+                        }
+                        postUnicodeChunk(pid, big + idx, take);
+                        idx += take;
+                    }
+                    free(big);
                 }
-                free(buf);
             }
-            typed += 1;
-            usleep(4000);
             i += r.length;
         }
-        return @{@"ok": @YES, @"pid": @(pid), @"typed": @(typed)};
+        if (chunkLen > 0) {
+            postUnicodeChunk(pid, chunk, chunkLen);
+        }
+        return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"cgevent_chunked"};
     }
 
     if ([op isEqualToString:@"key"]) {
@@ -317,7 +566,7 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
         if (![pidNum isKindOfClass:[NSNumber class]] || !chord.length) {
             return @{@"ok": @NO, @"error": @"key requires pid and chord"};
         }
-        if (!AXIsProcessTrusted() && !CGPreflightPostEventAccess()) {
+        if (!hasEventPermission()) {
             return @{@"ok": @NO, @"error": @"accessibility_not_granted"};
         }
         pid_t pid = (pid_t)[pidNum intValue];
@@ -354,8 +603,13 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
             }
         }
         NSNumber *widNum = req[@"windowId"];
-        if ([widNum isKindOfClass:[NSNumber class]] && [widNum unsignedIntValue] > 0) {
-            activateWindowTargetOnly(pid, (CGWindowID)[widNum unsignedIntValue]);
+        CGWindowID wid = ([widNum isKindOfClass:[NSNumber class]] && [widNum unsignedIntValue] > 0)
+            ? (CGWindowID)[widNum unsignedIntValue]
+            : 0;
+        NSDictionary *visErr = checkWindowVisibility(pid, wid);
+        if (visErr) return visErr;
+        if (wid > 0) {
+            activateWindowTargetOnly(pid, wid);
             usleep(12000);
         }
         CGEventFlags active = 0;
@@ -364,7 +618,7 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
             CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)[modCodes[i] unsignedShortValue], true);
             if (ev) { CGEventSetFlags(ev, active); postEventToPid(ev, pid); CFRelease(ev); }
         }
-        postKeyStroke(pid, (CGKeyCode)[keyNum unsignedShortValue], flags);
+        postKeyStroke(pid, (CGKeyCode)[keyNum unsignedShortValue], flags, 2000);
         for (NSInteger i = (NSInteger)modCodes.count - 1; i >= 0; i--) {
             active &= ~(CGEventFlags)[modFlags[i] unsignedLongLongValue];
             CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)[modCodes[i] unsignedShortValue], false);
@@ -383,12 +637,12 @@ int main(int argc, const char *argv[]) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
 
-        if (!AXIsProcessTrusted()) {
+        NSDictionary *env = [[NSProcessInfo processInfo] environment];
+        gDryRun = [env[@"MCL_HELPER_TEST_DRY_RUN"] isEqualToString:@"1"];
+        if (![env[@"MCL_HELPER_NO_PROMPT"] isEqualToString:@"1"] && !AXIsProcessTrusted()) {
             NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
             AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
         }
-
-        NSDictionary *env = [[NSProcessInfo processInfo] environment];
         NSString *configDir = env[@"MCL_CONFIG_DIR"] ?: [NSHomeDirectory() stringByAppendingPathComponent:@".config/mac-control-lanes"];
         NSString *sockPath = env[@"MCL_HELPER_SOCKET"] ?: [configDir stringByAppendingPathComponent:@"helper.sock"];
         NSString *sockDir = [sockPath stringByDeletingLastPathComponent];

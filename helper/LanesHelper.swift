@@ -100,21 +100,113 @@ private enum SkyLightBridge {
 private final class HelperEngine {
     private let lock = NSLock()
     private var axEnabledPids: Set<pid_t> = []
+    private let dryRun: Bool = ProcessInfo.processInfo.environment["MCL_HELPER_TEST_DRY_RUN"] == "1"
+
+    private func hasEventPermission() -> Bool {
+        dryRun || AXIsProcessTrusted() || CGPreflightPostEventAccess()
+    }
 
     func isProcessAlive(_ pid: pid_t) -> Bool {
         pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
     }
 
-    func windowBounds(pid: pid_t, windowID: CGWindowID) -> CGRect? {
+    func frontmostPid() -> pid_t {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    }
+
+    func isStageManagerEnabled() -> Bool {
+        guard let val = CFPreferencesCopyAppValue(
+            "GloballyEnabled" as CFString,
+            "com.apple.WindowManager" as CFString)
+        else { return false }
+        if let num = val as? NSNumber {
+            return num.boolValue
+        }
+        return false
+    }
+
+    func intersectsAnyDisplay(_ rect: CGRect) -> Bool {
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(UInt32(displays.count), &displays, &count) == .success, count > 0 else {
+            return true
+        }
+        for i in 0..<Int(count) {
+            if CGDisplayBounds(displays[i]).intersects(rect) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func windowInfo(pid: pid_t, windowID: CGWindowID) -> (bounds: CGRect, onScreen: Bool)? {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
               let info = list.first,
               let ownerPid = info[kCGWindowOwnerPID as String] as? Int32,
               ownerPid == pid,
-              let boundsDict = info[kCGWindowBounds as String] as? [String: Any]
+              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
         else {
             return nil
         }
-        return CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
+        let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        return (bounds, onScreen)
+    }
+
+    /// Detects missing, tiny/thumbnail, off-screen, or Stage Manager-shelved windows.
+    /// Returns nil if the target is visible on-stage, or an error payload otherwise.
+    func checkWindowVisibility(pid: pid_t, windowID: CGWindowID?) -> [String: Any]? {
+        if let wid = windowID {
+            guard let info = windowInfo(pid: pid, windowID: wid) else {
+                return ["ok": false, "error": "window_not_found"]
+            }
+            let b = info.bounds
+            let onDisplay = intersectsAnyDisplay(b)
+            if b.width < 50 || b.height < 50 || !info.onScreen || !onDisplay {
+                return [
+                    "ok": false,
+                    "error": "window_shelved",
+                    "pid": Int(pid),
+                    "windowId": Int(wid),
+                    "onScreen": info.onScreen,
+                    "stageManager": isStageManagerEnabled(),
+                    "bounds": ["x": b.minX, "y": b.minY, "width": b.width, "height": b.height],
+                    "reason": "Target window is off-stage or shelved (Stage Manager, minimized, or on another Space); background input would be dropped.",
+                ]
+            }
+            return nil
+        }
+
+        // No explicit windowId: check if the process has normal windows and all are off-stage/shelved.
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var normalCount = 0
+        var onScreenCount = 0
+        for info in list {
+            guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let b = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  b.width >= 50, b.height >= 50
+            else { continue }
+            normalCount += 1
+            let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            if onScreen && intersectsAnyDisplay(b) {
+                onScreenCount += 1
+            }
+        }
+        if normalCount > 0 && onScreenCount == 0 {
+            return [
+                "ok": false,
+                "error": "window_shelved",
+                "pid": Int(pid),
+                "onScreen": false,
+                "stageManager": isStageManagerEnabled(),
+                "reason": "All windows for target process are off-stage or shelved (Stage Manager, minimized, or on another Space); background input would be dropped.",
+            ]
+        }
+        return nil
     }
 
     func handle(_ req: [String: Any]) -> [String: Any] {
@@ -164,7 +256,8 @@ private final class HelperEngine {
                 return ["ok": false, "error": "type requires pid and text"]
             }
             let wid = (req["windowId"] as? Int).flatMap { $0 > 0 ? CGWindowID($0) : nil }
-            return backgroundType(pid: pid_t(rawPid), windowID: wid, text: text)
+            let method = (req["method"] as? String)?.lowercased()
+            return backgroundType(pid: pid_t(rawPid), windowID: wid, text: text, preferredMethod: method)
 
         case "key":
             guard let rawPid = req["pid"] as? Int, rawPid > 0,
@@ -228,15 +321,19 @@ private final class HelperEngine {
         button: String,
         count: Int) -> [String: Any]
     {
-        guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else {
+        guard hasEventPermission() else {
             return ["ok": false, "error": "accessibility_not_granted"]
         }
         guard isProcessAlive(pid) else {
             return ["ok": false, "error": "process_not_running"]
         }
-        guard let bounds = windowBounds(pid: pid, windowID: windowID) else {
+        if let visErr = checkWindowVisibility(pid: pid, windowID: windowID) {
+            return visErr
+        }
+        guard let info = windowInfo(pid: pid, windowID: windowID) else {
             return ["ok": false, "error": "window_not_found"]
         }
+        let bounds = info.bounds
 
         let (downType, upType, cgButton, buttonNum): (CGEventType, CGEventType, CGMouseButton, Int64)
         switch button.lowercased() {
@@ -248,8 +345,9 @@ private final class HelperEngine {
             (downType, upType, cgButton, buttonNum) = (.leftMouseDown, .leftMouseUp, .left, 0)
         }
 
+        let beforeFront = frontmostPid()
         let windowPoint = CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY)
-        let activated = SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
+        let targetFocused = SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
         usleep(12_000)
 
         func stampAndPost(_ type: CGEventType, clickState: Int64) {
@@ -277,56 +375,188 @@ private final class HelperEngine {
             stampAndPost(upType, clickState: Int64(i))
             if i < count { usleep(25_000) }
         }
+        let afterFront = frontmostPid()
+        let activated = (afterFront == pid && beforeFront != pid)
+        let frontmostUnchanged = (afterFront == beforeFront)
         return [
             "ok": true,
             "pid": Int(pid),
             "windowId": Int(windowID),
             "activated": activated,
+            "frontmostUnchanged": frontmostUnchanged,
+            "targetFocused": targetFocused,
             "count": count,
         ]
     }
 
-    private func backgroundType(pid: pid_t, windowID: CGWindowID?, text: String) -> [String: Any] {
-        guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else {
+    /// Fastest typing path: insert text directly into the focused AX text element
+    /// via AXSelectedText or AXValue + AXSelectedTextRange splice.
+    private func tryAXType(pid: pid_t, text: String) -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        _ = enableAX(pid: pid)
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let rawFocused = focusedRef,
+              CFGetTypeID(rawFocused) == AXUIElementGetTypeID()
+        else { return nil }
+        let focused = rawFocused as! AXUIElement
+        AXUIElementSetMessagingTimeout(focused, 0.25)
+
+        var roleRef: CFTypeRef?
+        let role: String = (AXUIElementCopyAttributeValue(focused, kAXRoleAttribute as CFString, &roleRef) == .success)
+            ? ((roleRef as? String) ?? "")
+            : ""
+        let textRoles: Set<String> = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField", "AXWebArea"]
+
+        // Path A: AXSelectedText replaces selection / inserts at caret instantaneously.
+        var selSettable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &selSettable) == .success,
+           selSettable.boolValue,
+           (role.isEmpty || textRoles.contains(role))
+        {
+            if AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
+                return "ax_selected_text"
+            }
+        }
+
+        // Path B: AXValue splice at AXSelectedTextRange (for native text controls where AXSelectedText is read-only).
+        let strictTextRoles: Set<String> = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"]
+        var valSettable: DarwinBoolean = false
+        if strictTextRoles.contains(role),
+           AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &valSettable) == .success,
+           valSettable.boolValue
+        {
+            var curRef: CFTypeRef?
+            let curStr: NSString = (AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &curRef) == .success)
+                ? ((curRef as? NSString) ?? "")
+                : ""
+            var rangeRef: CFTypeRef?
+            var selRange = CFRange(location: 0, length: 0)
+            var hasRange = false
+            if AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+               let rawRange = rangeRef,
+               CFGetTypeID(rawRange) == AXValueGetTypeID()
+            {
+                let axVal = rawRange as! AXValue
+                if AXValueGetType(axVal) == .cfRange, AXValueGetValue(axVal, .cfRange, &selRange) {
+                    hasRange = true
+                }
+            }
+            if hasRange, selRange.location >= 0, selRange.length >= 0,
+               selRange.location + selRange.length <= curStr.length
+            {
+                let updated = curStr.replacingCharacters(
+                    in: NSRange(location: selRange.location, length: selRange.length),
+                    with: text)
+                if AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, updated as CFString) == .success {
+                    var newSel = CFRange(location: selRange.location + (text as NSString).length, length: 0)
+                    if let axRange = AXValueCreate(.cfRange, &newSel) {
+                        _ = AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, axRange)
+                    }
+                    return "ax_value"
+                }
+            } else if curStr.length == 0 {
+                if AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, text as CFString) == .success {
+                    return "ax_value"
+                }
+            }
+        }
+        return nil
+    }
+
+    private func postUnicodeChunk(pid: pid_t, units: [UniChar]) {
+        guard !units.isEmpty else { return }
+        if dryRun { return }
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
+            down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            SkyLightBridge.post(down, to: pid)
+        }
+        if let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+            up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            SkyLightBridge.post(up, to: pid)
+        }
+    }
+
+    private func backgroundType(pid: pid_t, windowID: CGWindowID?, text: String, preferredMethod: String? = nil) -> [String: Any] {
+        guard hasEventPermission() else {
             return ["ok": false, "error": "accessibility_not_granted"]
         }
         guard isProcessAlive(pid) else {
             return ["ok": false, "error": "process_not_running"]
         }
-        if let windowID {
-            _ = SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
-            usleep(12_000)
+        if let visErr = checkWindowVisibility(pid: pid, windowID: windowID) {
+            return visErr
         }
 
-        var count = 0
+        let totalChars = text.count
+        if preferredMethod != "cgevent", let axMethod = tryAXType(pid: pid, text: text) {
+            return ["ok": true, "pid": Int(pid), "typed": totalChars, "method": axMethod]
+        }
+
+        if let windowID {
+            _ = SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
+            usleep(10_000)
+        }
+
+        // Fallback: chunk into <= 20 UTF-16 code units per CGEvent with no per-character delay.
+        let maxChunk = 20
+        var buf: [UniChar] = []
+        buf.reserveCapacity(maxChunk)
+
+        func flush() {
+            if !buf.isEmpty {
+                postUnicodeChunk(pid: pid, units: buf)
+                buf.removeAll(keepingCapacity: true)
+            }
+        }
+
         for ch in text {
             if ch == "\n" || ch == "\r" {
-                postKeyStroke(pid: pid, keyCode: CGKeyCode(kVK_Return), flags: [])
+                flush()
+                postKeyStroke(pid: pid, keyCode: CGKeyCode(kVK_Return), flags: [], delayUs: 0)
             } else if ch == "\t" {
-                postKeyStroke(pid: pid, keyCode: CGKeyCode(kVK_Tab), flags: [])
+                flush()
+                postKeyStroke(pid: pid, keyCode: CGKeyCode(kVK_Tab), flags: [], delayUs: 0)
             } else {
-                let utf16 = Array(String(ch).utf16)
-                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
-                    down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                    SkyLightBridge.post(down, to: pid)
+                let units = Array(String(ch).utf16)
+                if !buf.isEmpty && buf.count + units.count > maxChunk {
+                    flush()
                 }
-                if let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-                    up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-                    SkyLightBridge.post(up, to: pid)
+                if units.count <= maxChunk {
+                    buf.append(contentsOf: units)
+                    if buf.count == maxChunk {
+                        flush()
+                    }
+                } else {
+                    // Unusually long grapheme cluster: slice safely without splitting surrogate pairs.
+                    var idx = 0
+                    while idx < units.count {
+                        var take = min(maxChunk, units.count - idx)
+                        if take > 1 && (0xD800...0xDBFF).contains(units[idx + take - 1]) {
+                            take -= 1
+                        }
+                        postUnicodeChunk(pid: pid, units: Array(units[idx..<(idx + take)]))
+                        idx += take
+                    }
                 }
             }
-            count += 1
-            usleep(4_000)
         }
-        return ["ok": true, "pid": Int(pid), "typed": count]
+        flush()
+        return ["ok": true, "pid": Int(pid), "typed": totalChars, "method": "cgevent_chunked"]
     }
 
     private func backgroundKey(pid: pid_t, windowID: CGWindowID?, chord: String) -> [String: Any] {
-        guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else {
+        guard hasEventPermission() else {
             return ["ok": false, "error": "accessibility_not_granted"]
         }
         guard isProcessAlive(pid) else {
             return ["ok": false, "error": "process_not_running"]
+        }
+        if let visErr = checkWindowVisibility(pid: pid, windowID: windowID) {
+            return visErr
         }
         let parts = chord.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         guard let keyName = parts.last, let keyCode = Self.keyCodeMap[keyName] else {
@@ -375,12 +605,13 @@ private final class HelperEngine {
         return ["ok": true, "pid": Int(pid), "chord": chord]
     }
 
-    private func postKeyStroke(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags) {
+    private func postKeyStroke(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags, delayUs: useconds_t = 2_000) {
+        if dryRun { return }
         if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
             down.flags = flags
             SkyLightBridge.post(down, to: pid)
         }
-        usleep(6_000)
+        if delayUs > 0 { usleep(delayUs) }
         if let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
             up.flags = flags
             SkyLightBridge.post(up, to: pid)
@@ -533,12 +764,11 @@ struct LanesHelperMain {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
 
-        if !AXIsProcessTrusted() {
+        let env = ProcessInfo.processInfo.environment
+        if env["MCL_HELPER_NO_PROMPT"] != "1" && !AXIsProcessTrusted() {
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
         }
-
-        let env = ProcessInfo.processInfo.environment
         let configDir = env["MCL_CONFIG_DIR"]
             ?? (NSHomeDirectory() + "/.config/mac-control-lanes")
         let socketPath = env["MCL_HELPER_SOCKET"]

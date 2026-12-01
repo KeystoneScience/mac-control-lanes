@@ -73,11 +73,13 @@ def click(pid, window_id, x, y, button="left", count=1, sock_path=None):
     )
 
 
-def type_text(pid, text, window_id=None, sock_path=None):
+def type_text(pid, text, window_id=None, method=None, sock_path=None):
     req = {"op": "type", "pid": int(pid), "text": str(text)}
     if window_id is not None:
         req["windowId"] = int(window_id)
-    return _request(req, timeout=max(5.0, len(text) * 0.02 + 2.0), sock_path=sock_path)
+    if method is not None:
+        req["method"] = str(method)
+    return _request(req, timeout=max(10.0, len(text) * 0.02 + 5.0), sock_path=sock_path)
 
 
 def press_key(pid, chord, window_id=None, sock_path=None):

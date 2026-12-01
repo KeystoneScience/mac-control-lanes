@@ -1,12 +1,14 @@
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -156,6 +158,83 @@ class LanesHelperTest(unittest.TestCase):
         self.assertEqual(helper_client.type_text(1234, "hello", window_id=56, sock_path=sock_path)["typed"], 5)
         t.join(timeout=3)
         self.assertEqual([r["op"] for r in received], ["status", "enable-ax", "click", "type"])
+
+    def test_compiled_helper_fast_type_disconnect_and_window_errors(self):
+        if sys.platform != "darwin" or not (shutil.which("clang") or shutil.which("swiftc")):
+            self.skipTest("macOS compiler required")
+        build_dir = self.root / "helper-build"
+        build_dir.mkdir()
+        subprocess.run(
+            ["/bin/sh", str(ROOT / "helper/build.sh"), str(build_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        exe = build_dir / "Lanes Helper.app/Contents/MacOS/LanesHelper"
+        self.assertTrue(exe.is_file())
+
+        sock_dir = Path(tempfile.mkdtemp(prefix="mclh-live-", dir="/tmp"))
+        sock_path = sock_dir / "h.sock"
+        self.addCleanup(lambda: (sock_path.unlink(missing_ok=True), sock_dir.rmdir()))
+
+        env = dict(
+            os.environ,
+            MCL_HELPER_SOCKET=str(sock_path),
+            MCL_HELPER_NO_PROMPT="1",
+            MCL_HELPER_TEST_DRY_RUN="1",
+        )
+        proc = subprocess.Popen(
+            [str(exe)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not sock_path.is_socket():
+                time.sleep(0.05)
+            self.assertTrue(sock_path.is_socket(), "LanesHelper failed to bind test socket")
+
+            st = helper_client.status(sock_path=sock_path)
+            self.assertTrue(st and st.get("ok"))
+
+            # 1. Fast typing: 330+ chars (ASCII + newline + tab + Unicode) must complete in < 1.0s.
+            payload = ("The quick brown fox jumps over the lazy dog 1234567890! " * 6) + "\n\tDone."
+            self.assertGreaterEqual(len(payload), 330)
+            t0 = time.monotonic()
+            res = helper_client.type_text(os.getpid(), payload, method="cgevent", sock_path=sock_path)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res and res.get("ok"), f"unexpected type response: {res}")
+            self.assertEqual(res.get("typed"), len(payload))
+            self.assertEqual(res.get("method"), "cgevent_chunked")
+            self.assertLess(elapsed, 1.0, f"330-char type took {elapsed:.3f}s (target < 1.0s)")
+
+            # 2. Client disconnect mid-request must not crash or stall the helper.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw:
+                raw.connect(str(sock_path))
+                req = {"op": "type", "pid": os.getpid(), "text": payload, "method": "cgevent"}
+                raw.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            # Immediately follow up with another request to confirm helper finished and stayed healthy.
+            st2 = helper_client.status(sock_path=sock_path)
+            self.assertTrue(st2 and st2.get("ok"))
+
+            # 3. Invalid/missing windowId returns clear error rather than false success.
+            bad_click = helper_client.click(os.getpid(), 999999999, 10, 10, sock_path=sock_path)
+            self.assertIsNotNone(bad_click)
+            self.assertFalse(bad_click.get("ok"))
+            self.assertEqual(bad_click.get("error"), "window_not_found")
+
+            bad_type = helper_client.type_text(os.getpid(), "hi", window_id=999999999, sock_path=sock_path)
+            self.assertIsNotNone(bad_type)
+            self.assertFalse(bad_type.get("ok"))
+            self.assertEqual(bad_type.get("error"), "window_not_found")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 if __name__ == "__main__":
