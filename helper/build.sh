@@ -75,8 +75,10 @@ fi
 
 if [ -n "$SIGN_ID" ]; then
     if ! codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1; then
-        echo "helper/build.sh: signing with \"$SIGN_ID\" failed; using ad-hoc (Accessibility must be re-granted after each rebuild)" >&2
-        codesign --force --sign - --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1
+        # Usually a locked keychain (e.g. building over SSH). Keep the installed, properly signed app:
+        # an ad-hoc replacement would lose its Accessibility grant. The next GUI-session run retries.
+        echo "helper/build.sh: signing with \"$SIGN_ID\" failed (keychain locked?); keeping the installed app" >&2
+        exit 1
     fi
 else
     codesign --force --sign - --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1
