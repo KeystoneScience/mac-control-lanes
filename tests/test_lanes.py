@@ -64,6 +64,17 @@ class LanesTest(unittest.TestCase):
             self.assertIn(str(self.home / ".t3/userdata/providers/antigravity/fixture/GEMINI.md"), result)
         self.assertEqual(snapshot(), before)
 
+    def test_dry_run_honors_claude_config_dir_and_codex_home(self):
+        claude_dir = self.home / "alt/claude"
+        codex_home = self.home / "alt/codex"
+        claude_dir.mkdir(parents=True)
+        codex_home.mkdir(parents=True)
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(claude_dir), "CODEX_HOME": str(codex_home)}
+        result = subprocess.check_output([str(ROOT / "install.sh"), "--dry-run"], env=env, text=True)
+        self.assertIn(str(claude_dir / ".claude.json"), result)
+        self.assertIn(str(codex_home / "config.toml"), result)
+        self.assertFalse((claude_dir / ".claude.json").exists())
+
     def test_client_merges_preserve_and_backup_originals(self):
         cfg = settings.load(ROOT / "config.example.toml")
         for kind, render, old in [

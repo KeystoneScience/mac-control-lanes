@@ -1,4 +1,4 @@
-"""Automated Playwright Extension installation and pairing via Peekaboo CLI."""
+"""Automated Playwright Extension installation (Peekaboo) and pairing (token read from Chrome LevelDB)."""
 import argparse
 import os
 import re
@@ -8,9 +8,9 @@ import sys
 import time
 from pathlib import Path
 
+from chrome_leveldb import EXT_ID, read_extension_auth_token
 from settings import BIN, CHROME, CONFIG, HOME, atomic_write, load, resolved_paths
 
-EXT_ID = "mmlmfjhmonkocbjadbfplnigmagldckm"
 STORE_URL = f"https://chromewebstore.google.com/detail/{EXT_ID}"
 MANAGE_URL = f"chrome-extension://{EXT_ID}/manage.html"
 TOKEN_PREFIX = "PLAYWRIGHT_MCP_EXTENSION_TOKEN="
@@ -99,8 +99,9 @@ class StepFailure(RuntimeError):
         self.detail = detail
 
 
-def _peekaboo_base(paths):
-    cmd = [str(paths["peekaboo_cli"])]
+def _peekaboo_cmd(paths, *args):
+    """Build a Peekaboo argv; runtime flags such as --bridge-socket must follow the leaf command."""
+    cmd = [str(paths["peekaboo_cli"]), *args]
     sock = HOME / "Library/Application Support/Peekaboo/bridge.sock"
     if sock.is_socket():
         cmd.extend(["--bridge-socket", str(sock)])
@@ -118,20 +119,20 @@ def _run_step(step, cmd, runner=subprocess.run, timeout=30):
     return res
 
 
-def _open_chrome_tab(directory, url, runner=subprocess.run):
+def _open_chrome_tab(directory, url, runner=subprocess.run, background=False):
+    cmd = ["/usr/bin/open", *(["-g"] if background else []), "-na", "Google Chrome"]
     _run_step(
         "open-chrome-tab",
-        ["/usr/bin/open", "-na", "Google Chrome", "--args", f"--profile-directory={directory}", url],
+        [*cmd, "--args", f"--profile-directory={directory}", url],
         runner=runner,
         timeout=15,
     )
 
 
 def _close_tabs(paths, count, runner=subprocess.run, sleep_fn=time.sleep):
-    base = _peekaboo_base(paths)
     for _ in range(count):
         runner(
-            [*base, "press", "cmd+w", "--app", "Google Chrome", "--foreground"],
+            _peekaboo_cmd(paths, "press", "cmd+w", "--app", "Google Chrome", "--foreground"),
             capture_output=True,
             text=True,
             timeout=10,
@@ -144,7 +145,8 @@ def _fallback_pair(key, profile, step, detail):
     directory = profile["directory"]
     label = profile.get("label") or key
     print(f"WARN {key} ({directory}): automated step '{step}' failed ({detail}).")
-    print(f"     Manual fallback: open {MANAGE_URL} in \"{label}\" ({directory}) and copy the token.")
+    print(f"     Manual fallback: install the Playwright Extension in \"{label}\" ({directory}) from {STORE_URL},")
+    print(f"     then run pair-chrome {key} (it reads the pairing token from Chrome automatically).")
     if sys.stdin.isatty():
         pair_bin = BIN / "pair-chrome"
         if pair_bin.is_file() and os.access(pair_bin, os.X_OK):
@@ -167,6 +169,7 @@ def bootstrap_profile(
     read_clipboard=_default_read_clipboard,
     write_clipboard=_default_write_clipboard,
     fallback_fn=_fallback_pair,
+    read_token_fn=read_extension_auth_token,
 ):
     directory = profile["directory"]
     token_path = paths["tokens_dir"] / directory
@@ -176,7 +179,6 @@ def bootstrap_profile(
         print(f"SKIP {key} ({directory}): extension and pairing token already present.")
         return "skipped"
 
-    base = _peekaboo_base(paths)
     opened_tabs = 0
     try:
         if not has_ext:
@@ -185,14 +187,14 @@ def bootstrap_profile(
             sleep_fn(3.0)
             _run_step(
                 "click-add-to-chrome",
-                [*base, "click", "Add to Chrome", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"],
+                _peekaboo_cmd(paths, "click", "Add to Chrome", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"),
                 runner=runner,
                 timeout=20,
             )
             sleep_fn(1.5)
             _run_step(
                 "click-add-extension",
-                [*base, "click", "Add extension", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"],
+                _peekaboo_cmd(paths, "click", "Add extension", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"),
                 runner=runner,
                 timeout=20,
             )
@@ -202,33 +204,19 @@ def bootstrap_profile(
                     raise StepFailure("wait-extension-install", "extension files did not appear in Chrome profile")
                 sleep_fn(1.0)
 
-        _open_chrome_tab(directory, MANAGE_URL, runner=runner)
-        opened_tabs += 1
-        sleep_fn(2.0)
-
-        with ClipboardGuard(read_fn=read_clipboard, write_fn=write_clipboard) as clip:
-            clicked = False
-            last_err = None
-            for query in COPY_BUTTON_QUERIES:
-                try:
-                    _run_step(
-                        "click-copy-token",
-                        [*base, "click", query, "--app", "Google Chrome", "--foreground", "--wait-for", "5s"],
-                        runner=runner,
-                        timeout=15,
-                    )
-                    clicked = True
-                    break
-                except StepFailure as err:
-                    last_err = err
-            if not clicked:
-                raise last_err or StepFailure("click-copy-token", "Copy button not found")
-
-            sleep_fn(0.5)
-            token = parse_extension_token(clip.read())
-            if not token:
-                raise StepFailure("validate-token", "clipboard did not contain a valid 43-character extension token")
-            atomic_write(token_path, token.encode("ascii"), 0o600)
+        # The extension keeps its pairing token in localStorage ("auth-token"), generated on the first load
+        # of manage.html. Read it from the profile's LevelDB instead of clicking Copy and reading the clipboard.
+        token = read_token_fn(chrome_dir / directory)
+        if not token:
+            _open_chrome_tab(directory, MANAGE_URL, runner=runner, background=True)
+            opened_tabs += 1
+            deadline = time.monotonic() + 12.0
+            while not token:
+                if time.monotonic() >= deadline:
+                    raise StepFailure("read-token", "no valid 43-character auth-token in the profile's Local Storage")
+                sleep_fn(0.5)
+                token = read_token_fn(chrome_dir / directory)
+        atomic_write(token_path, token.encode("ascii"), 0o600)
 
         print(f"OK   {key} ({directory}): extension paired and token saved with mode 0600.")
         return "ok"

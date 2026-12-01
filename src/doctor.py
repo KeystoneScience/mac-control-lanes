@@ -119,7 +119,10 @@ def main():
             if path.exists() or path.is_symlink():
                 info = path.lstat()
                 check(
-                    stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_uid == os.getuid(),
+                    stat.S_ISREG(info.st_mode)
+                    and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_uid == os.getuid()
+                    and info.st_size > 0,
                     f"{key} pairing-file ownership and mode",
                 )
             else:
