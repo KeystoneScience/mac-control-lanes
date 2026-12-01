@@ -9,7 +9,6 @@ import platform
 import plistlib
 import shlex
 import shutil
-import socket as socket_mod
 import subprocess
 import sys
 import tempfile
@@ -42,6 +41,7 @@ from settings import (
     lanes,
     load,
     resolved_paths,
+    peekaboo_bridge_running,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -104,10 +104,10 @@ def open_peekaboo_app(paths, runner=subprocess.run, sleep_fn=time.sleep):
     """Open Peekaboo in the background (`open -g`) and wait briefly for its bridge socket."""
     keep_peekaboo_running(paths, runner=runner)
     socket = HOME / "Library/Application Support/Peekaboo/bridge.sock"
-    if not bridge_live(socket):  # missing, or stale with no listener
+    if not peekaboo_bridge_running(paths["peekaboo_app"], socket):  # missing, or stale with no listener
         runner(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=True)
         deadline = time.monotonic() + 8.0
-        while not bridge_live(socket) and time.monotonic() < deadline:
+        while not peekaboo_bridge_running(paths["peekaboo_app"], socket) and time.monotonic() < deadline:
             sleep_fn(0.25)
     return socket
 
@@ -129,24 +129,11 @@ def keep_peekaboo_running(paths, runner=subprocess.run):
                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def bridge_live(path):
-    """True when the Peekaboo bridge socket exists and accepts a connection."""
-    if not path.is_socket():
-        return False
-    try:
-        with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as sock:
-            sock.settimeout(0.5)
-            sock.connect(str(path))
-        return True
-    except OSError:
-        return False
-
-
 def check_peekaboo_permissions(paths, runner=subprocess.run):
     """Return (accessibility_ok, screen_recording_ok) from `peekaboo permissions status --json`."""
     socket = HOME / "Library/Application Support/Peekaboo/bridge.sock"
     cmd = [str(paths["peekaboo_cli"]), "permissions", "status", "--json"]
-    if bridge_live(socket):
+    if peekaboo_bridge_running(paths["peekaboo_app"], socket):
         cmd.extend(["--bridge-socket", str(socket)])
     res = runner(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0 or not res.stdout.strip():

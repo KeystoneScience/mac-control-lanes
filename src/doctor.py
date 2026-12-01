@@ -1,7 +1,6 @@
 """Local, read-only checks. Never opens Chrome, starts Peekaboo or reads tokens."""
 import json
 import os
-import socket
 import stat
 import subprocess
 import sys
@@ -24,20 +23,9 @@ from settings import (
     PEEK_VERSION,
     lanes,
     load,
+    peekaboo_bridge_running,
     resolved_paths,
 )
-
-
-def _socket_accepts(path):
-    if not path.is_socket():
-        return False
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(1.0)
-            sock.connect(str(path))
-        return True
-    except OSError:
-        return False
 
 
 def _extension_present(ext_root):
@@ -114,7 +102,7 @@ def main():
         os.access(paths["peekaboo_cli"], os.X_OK) and (paths["peekaboo_app"] / "Contents/Info.plist").exists(),
         f"Pinned Peekaboo {PEEK_VERSION} CLI and bridge app",
     )
-    if _socket_accepts(HOME / "Library/Application Support/Peekaboo/bridge.sock"):
+    if peekaboo_bridge_running(paths["peekaboo_app"]):
         print("OK   Peekaboo bridge app running")
     else:
         # The CLI falls back to Peekaboo's on-demand daemon, so this degrades rather than breaks.

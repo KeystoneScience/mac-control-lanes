@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from settings import CHROME, DATA, DEFAULT_REPO, DEPS, SRC, atomic_write, lanes, load, resolved_paths
+from settings import CHROME, DATA, DEFAULT_REPO, DEPS, SRC, atomic_write, lanes, load, peekaboo_bridge_running, resolved_paths
 
 
 def current_extension_token(profile_dir):
@@ -18,20 +18,6 @@ def current_extension_token(profile_dir):
         return read_extension_auth_token(profile_dir)
     except Exception:
         return None
-
-
-def bridge_accepts(path):
-    if not path.is_socket():
-        return False
-    import socket as _socket
-
-    try:
-        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.5)
-            sock.connect(str(path))
-        return True
-    except OSError:
-        return False
 
 
 def python(script):
@@ -82,17 +68,17 @@ def run(kind, args):
         ]
     elif kind == "desktop-backend" and not args:
         socket = Path.home() / "Library/Application Support/Peekaboo/bridge.sock"
-        if not bridge_accepts(socket):
+        if not peekaboo_bridge_running(paths["peekaboo_app"], socket):
             # Missing or stale (the bridge app quit): start it in the background and give it a few
             # seconds. `peekaboo mcp` only uses the bridge (which holds Screen Recording) when pinned.
             subprocess.Popen(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             deadline = time.monotonic() + 5
-            while not bridge_accepts(socket) and time.monotonic() < deadline:
+            while not peekaboo_bridge_running(paths["peekaboo_app"], socket) and time.monotonic() < deadline:
                 time.sleep(0.2)
-            if bridge_accepts(socket):
+            if peekaboo_bridge_running(paths["peekaboo_app"], socket):
                 time.sleep(1.5)  # the freshly started host accepts before it is ready to serve
-        pin = ["--bridge-socket", str(socket)] if bridge_accepts(socket) else []
+        pin = ["--bridge-socket", str(socket)] if peekaboo_bridge_running(paths["peekaboo_app"], socket) else []
         command = [
             str(paths["peekaboo_cli"]), "mcp", *pin,
             "--allow-foreground", "--allow-temporary-clipboard",

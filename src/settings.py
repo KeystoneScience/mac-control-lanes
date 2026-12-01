@@ -199,3 +199,25 @@ def atomic_write(path, data, mode=0o600):
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+BRIDGE_SOCKET = HOME / "Library/Application Support/Peekaboo/bridge.sock"
+
+
+def peekaboo_bridge_running(peekaboo_app, socket=BRIDGE_SOCKET):
+    """True when the Peekaboo bridge app is running and its socket exists.
+
+    Never connects to the socket: Peekaboo 4.9.10's bridge quits on a connection that closes
+    without a handshake, so a "does it accept?" probe would kill the bridge it checks.
+    """
+    if not Path(socket).is_socket():
+        return False
+    import subprocess
+
+    exe = str(Path(peekaboo_app) / "Contents/MacOS/")
+    try:
+        res = subprocess.run(["/usr/bin/pgrep", "-f", exe], capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0 and bool(res.stdout.strip())
+

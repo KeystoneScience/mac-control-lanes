@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from chrome_leveldb import EXT_ID, read_extension_auth_token
-from settings import BIN, CHROME, CONFIG, HOME, atomic_write, load, resolved_paths
+from settings import BIN, CHROME, CONFIG, HOME, atomic_write, load, peekaboo_bridge_running, resolved_paths
 
 STORE_URL = f"https://chromewebstore.google.com/detail/{EXT_ID}"
 MANAGE_URL = f"chrome-extension://{EXT_ID}/manage.html"
@@ -103,23 +103,9 @@ def _peekaboo_cmd(paths, *args):
     """Build a Peekaboo argv; runtime flags such as --bridge-socket must follow the leaf command."""
     cmd = [str(paths["peekaboo_cli"]), *args]
     sock = HOME / "Library/Application Support/Peekaboo/bridge.sock"
-    if _socket_live(sock):  # a stale socket would fail every step; the CLI falls back on its own
+    if peekaboo_bridge_running(paths.get("peekaboo_app", Path("/Applications/Peekaboo.app")), sock):  # never pin a dead bridge
         cmd.extend(["--bridge-socket", str(sock)])
     return cmd
-
-
-def _socket_live(path):
-    if not path.is_socket():
-        return False
-    import socket as _socket
-
-    try:
-        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            s.connect(str(path))
-        return True
-    except OSError:
-        return False
 
 
 def _run_step(step, cmd, runner=subprocess.run, timeout=30):
