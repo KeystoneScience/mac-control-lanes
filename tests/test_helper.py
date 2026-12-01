@@ -172,6 +172,8 @@ class LanesHelperTest(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            # Ad-hoc: tests must not depend on the login keychain (locked over SSH / in CI).
+            env=dict(os.environ, MCL_HELPER_SIGN_IDENTITY="-"),
         )
         exe = build_dir / "Lanes Helper.app/Contents/MacOS/LanesHelper"
         self.assertTrue(exe.is_file())
