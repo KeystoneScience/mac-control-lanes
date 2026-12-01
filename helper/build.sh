@@ -74,8 +74,10 @@ if [ -z "$SIGN_ID" ] && security find-identity -p codesigning 2>/dev/null | grep
 fi
 
 if [ -n "$SIGN_ID" ]; then
-    codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1 \
-        || codesign --force --sign - --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1
+    if ! codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1; then
+        echo "helper/build.sh: signing with \"$SIGN_ID\" failed; using ad-hoc (Accessibility must be re-granted after each rebuild)" >&2
+        codesign --force --sign - --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1
+    fi
 else
     codesign --force --sign - --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1
 fi

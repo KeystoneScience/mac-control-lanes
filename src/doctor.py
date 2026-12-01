@@ -1,6 +1,7 @@
 """Local, read-only checks. Never opens Chrome, starts Peekaboo or reads tokens."""
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -25,6 +26,18 @@ from settings import (
     load,
     resolved_paths,
 )
+
+
+def _socket_accepts(path):
+    if not path.is_socket():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(1.0)
+            sock.connect(str(path))
+        return True
+    except OSError:
+        return False
 
 
 def is_helper_agent_loaded(runner=subprocess.run):
@@ -90,10 +103,14 @@ def main():
         os.access(paths["peekaboo_cli"], os.X_OK) and (paths["peekaboo_app"] / "Contents/Info.plist").exists(),
         f"Pinned Peekaboo {PEEK_VERSION} CLI and bridge app",
     )
-    check(
-        (HOME / "Library/Application Support/Peekaboo/bridge.sock").is_socket(),
-        "Peekaboo bridge socket (open the installed app if missing)",
-    )
+    if _socket_accepts(HOME / "Library/Application Support/Peekaboo/bridge.sock"):
+        print("OK   Peekaboo bridge app running")
+    else:
+        # The CLI falls back to Peekaboo's on-demand daemon, so this degrades rather than breaks.
+        print(
+            "WARN Peekaboo bridge app not running (stale or missing bridge.sock); Peekaboo falls back to its "
+            f"on-demand daemon. Restore with: open -g -a \"{paths['peekaboo_app']}\""
+        )
     for entry, version in (("patchright-core", "1.64.3"), ("@playwright/mcp", "0.0.85")):
         manifest = DEPS / "node_modules" / entry / "package.json"
         check(manifest.exists() and json.loads(manifest.read_text())["version"] == version, f"{entry} {version}")

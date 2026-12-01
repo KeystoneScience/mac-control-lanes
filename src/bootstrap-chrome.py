@@ -129,16 +129,40 @@ def _open_chrome_tab(directory, url, runner=subprocess.run, background=False):
     )
 
 
-def _close_tabs(paths, count, runner=subprocess.run, sleep_fn=time.sleep):
-    for _ in range(count):
-        runner(
-            _peekaboo_cmd(paths, "press", "cmd+w", "--app", "Google Chrome", "--foreground"),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        sleep_fn(0.3)
+def _chrome_app_target(chrome_dir=CHROME, runner=subprocess.run):
+    """Peekaboo app target for the Chrome process that owns `chrome_dir`.
+
+    Other Chrome instances started with their own --user-data-dir make "Google Chrome" ambiguous.
+    """
+    try:
+        res = runner(["/bin/ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "Google Chrome"
+    main_bin = "Google Chrome.app/Contents/MacOS/Google Chrome"
+    for line in (res.stdout or "").splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if not pid.isdigit() or main_bin not in command or "Helper" in command:
+            continue
+        match = re.search(r"--user-data-dir=(.+?)(?= --|$)", command)
+        if match is None or Path(match.group(1)).expanduser() == Path(chrome_dir):
+            return f"PID:{pid}"
+    return "Google Chrome"
+
+
+def saved_token_current(token_path, profile_dir, read_token_fn=read_extension_auth_token):
+    """True when the saved pairing file matches the extension's current token (compared in memory only)."""
+    if not token_file_valid(token_path):
+        return False
+    try:
+        live = read_token_fn(profile_dir)
+    except OSError:
+        live = None
+    if live is None:
+        return True  # cannot read the live value; trust the saved file
+    try:
+        return token_path.read_text(encoding="ascii").strip() == live
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def _fallback_pair(key, profile, step, detail):
@@ -150,12 +174,11 @@ def _fallback_pair(key, profile, step, detail):
     if sys.stdin.isatty():
         pair_bin = BIN / "pair-chrome"
         if pair_bin.is_file() and os.access(pair_bin, os.X_OK):
-            subprocess.run([str(pair_bin), key], check=False)
-            return
+            return subprocess.run([str(pair_bin), key], check=False).returncode == 0
         save_script = Path(__file__).resolve().parent / "save-chrome-token.py"
-        subprocess.run([sys.executable, "-E", "-s", "-B", str(save_script), key], check=False)
-    else:
-        print(f"     Run manually: {BIN / 'pair-chrome'} {key}")
+        return subprocess.run([sys.executable, "-E", "-s", "-B", str(save_script), key], check=False).returncode == 0
+    print(f"     Run manually: {BIN / 'pair-chrome'} {key}")
+    return False
 
 
 def bootstrap_profile(
@@ -174,27 +197,28 @@ def bootstrap_profile(
     directory = profile["directory"]
     token_path = paths["tokens_dir"] / directory
     has_ext = extension_installed(directory, chrome_dir)
-    has_tok = token_file_valid(token_path)
-    if has_ext and has_tok:
+    if has_ext and saved_token_current(token_path, chrome_dir / directory, read_token_fn):
         print(f"SKIP {key} ({directory}): extension and pairing token already present.")
         return "skipped"
 
-    opened_tabs = 0
+    # Tabs this run opens are left open and reported: a keystroke close can't prove which tab it hits.
+    opened = []
     try:
         if not has_ext:
+            target = _chrome_app_target(chrome_dir, runner=runner)
             _open_chrome_tab(directory, STORE_URL, runner=runner)
-            opened_tabs += 1
+            opened.append("Chrome Web Store")
             sleep_fn(3.0)
             _run_step(
                 "click-add-to-chrome",
-                _peekaboo_cmd(paths, "click", "Add to Chrome", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"),
+                _peekaboo_cmd(paths, "click", "Add to Chrome", "--app", target, "--foreground", "--wait-for", "10s"),
                 runner=runner,
                 timeout=20,
             )
             sleep_fn(1.5)
             _run_step(
                 "click-add-extension",
-                _peekaboo_cmd(paths, "click", "Add extension", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"),
+                _peekaboo_cmd(paths, "click", "Add extension", "--app", target, "--foreground", "--wait-for", "10s"),
                 runner=runner,
                 timeout=20,
             )
@@ -208,9 +232,8 @@ def bootstrap_profile(
         # of manage.html. Read it from the profile's LevelDB instead of clicking Copy and reading the clipboard.
         token = read_token_fn(chrome_dir / directory)
         if not token:
-            # Foreground on purpose: the cmd+w cleanup below closes the front tab, which must be this one.
-            _open_chrome_tab(directory, MANAGE_URL, runner=runner)
-            opened_tabs += 1
+            _open_chrome_tab(directory, MANAGE_URL, runner=runner, background=True)
+            opened.append("Playwright Extension")
             deadline = time.monotonic() + 12.0
             while not token:
                 if time.monotonic() >= deadline:
@@ -222,11 +245,13 @@ def bootstrap_profile(
         print(f"OK   {key} ({directory}): extension paired and token saved with mode 0600.")
         return "ok"
     except StepFailure as err:
-        fallback_fn(key, profile, err.step, err.detail)
+        if fallback_fn(key, profile, err.step, err.detail) is True and token_file_valid(token_path):
+            return "ok"
         return "fallback"
     finally:
-        if opened_tabs:
-            _close_tabs(paths, opened_tabs, runner=runner, sleep_fn=sleep_fn)
+        if opened:
+            label = profile.get("label") or key
+            print(f"     Left open in \"{label}\": {', '.join(opened)} tab(s); close them when done.")
 
 
 def bootstrap_all(cfg=None, profile_keys=None, dry_run=False, chrome_dir=CHROME):
@@ -237,7 +262,10 @@ def bootstrap_all(cfg=None, profile_keys=None, dry_run=False, chrome_dir=CHROME)
         print("No Chrome profiles configured in config.toml.")
         return 0
 
-    selected = list(profile_keys) if profile_keys else list(profiles.keys())
+    skip = set(cfg.get("skip_profiles", []))
+    selected = list(profile_keys) if profile_keys else [
+        k for k, p in profiles.items() if k not in skip and p["directory"] not in skip
+    ]
     for key in selected:
         if key not in profiles:
             raise ValueError(f"Unknown Chrome profile ID: {key}")
@@ -245,7 +273,9 @@ def bootstrap_all(cfg=None, profile_keys=None, dry_run=False, chrome_dir=CHROME)
     pending = []
     for key in selected:
         directory = profiles[key]["directory"]
-        if extension_installed(directory, chrome_dir) and token_file_valid(paths["tokens_dir"] / directory):
+        if extension_installed(directory, chrome_dir) and saved_token_current(
+            paths["tokens_dir"] / directory, chrome_dir / directory
+        ):
             print(f"SKIP {key} ({directory}): extension and pairing token already present.")
         else:
             pending.append(key)

@@ -31,10 +31,6 @@ Install Peekaboo and check Accessibility + Screen Recording permissions without 
 - Exit `2`: Peekaboo is installed and System Settings has been opened to the missing Privacy pane(s). Tell the user in **one short message** exactly which two toggles to flip on for **Peekaboo** (**Accessibility** and **Screen & System Audio Recording**) and which System Settings pane opened (`Privacy & Security → Accessibility` and `Screen & System Audio Recording`).
 - Then poll until both are granted (`./install.sh --peekaboo-only`), or call `wait_for_user(until="peekaboo_trusted", app="System Settings")` if the `peekaboo` MCP lane is already active, or—if your harness only delivers messages at turn end—wait for the user's reply and re-run `./install.sh --peekaboo-only --no-wait`.
 
-### 2b. Lanes Helper (Electron background control, optional but recommended)
-
-`./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. Once Peekaboo is granted, use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
-
 ## 3. Detect Chrome profiles and ask their purpose
 
 Run read-only profile detection (never launches Chrome or touches profile data):
@@ -53,7 +49,7 @@ Write their answers non-interactively to `~/.config/mac-control-lanes/config.tom
   --id 'Profile 1=work' --use 'Profile 1=Work email, docs'
 ```
 
-Use `--skip 'Profile N'` for any profile the user wants excluded. For profiles already present in `~/.config/mac-control-lanes/config.toml`, edit their `use` lines directly without overwriting other sections.
+Use `--skip 'Profile N'` for any profile the user wants excluded; it is saved as `skip_profiles` in config.toml so later installs and bootstraps never re-add it. For profiles already present in `~/.config/mac-control-lanes/config.toml`, edit their `use` lines directly without overwriting other sections.
 
 ## 4. Run the rest of the installer and verify
 
@@ -67,8 +63,13 @@ This installs Patchright 1.64.3 and Playwright MCP 0.0.85, stages `~/.local/shar
 
 Fix failures yourself where possible:
 - **Peekaboo bridge socket missing:** run `open -g -a "$HOME/.local/share/mac-control-lanes/peekaboo-4.9.10/Peekaboo.app"` and re-run `./doctor.sh`.
-- **Automated Chrome pairing failed for `<id>`:** retry once with `"$HOME/.local/share/mac-control-lanes/bin/bootstrap-chrome" <id>`. If it still fails, give the user the manual fallback: `"$HOME/.local/share/mac-control-lanes/bin/pair-chrome" <id>` (token copied from `chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html`).
+- **Automated Chrome pairing failed for `<id>`:** retry once with `"$HOME/.local/share/mac-control-lanes/bin/bootstrap-chrome" <id>`. If the extension itself is missing, ask the user to install the Playwright Extension in that profile from the Chrome Web Store (`https://chromewebstore.google.com/detail/mmlmfjhmonkocbjadbfplnigmagldckm`); pairing then happens automatically (the lane reads the token from Chrome when it starts, or run `"$HOME/.local/share/mac-control-lanes/bin/pair-chrome" <id>`).
 - **Nonstandard MCP client path:** add it under `[client_paths]` in `~/.config/mac-control-lanes/config.toml` and re-run `./install.sh --skip-chrome-bootstrap`.
+
+
+### 4b. Lanes Helper Accessibility (Electron background control, optional but recommended)
+
+Step 4's `./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. After step 4 (the installer also opens that pane and waits up to 60 s), use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
 
 ## 5. Optional second Mac (SSH lanes)
 

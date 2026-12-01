@@ -84,27 +84,57 @@ def render_codex(raw, servers):
     lines = source.splitlines(keepends=True)
     starts = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == BEGIN]
     ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == END]
+    previous = {}
     if starts or ends:
         if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
             raise ValueError("Invalid mac-control-lanes markers")
+        try:
+            previous = tomllib.loads("".join(lines[starts[0] + 1 : ends[0]])).get("mcp_servers", {})
+        except tomllib.TOMLDecodeError:
+            previous = {}
         del lines[starts[0] : ends[0] + 1]
     prefix = "".join(lines)
     existing = tomllib.loads(prefix).get("mcp_servers", {})
     for key in servers:
         if key in existing:
             raise ValueError(f"Existing MCP server uses the name {key}")
+    merged = {}
     block = [BEGIN]
     for key, server in servers.items():
+        # Keep user-set fields (enabled, tool allow/deny lists, env, timeouts...) on surviving servers.
+        extra = {k: v for k, v in (previous.get(key) or {}).items() if k not in ("command", "args")}
+        merged[key] = {**extra, "command": server["command"], "args": server["args"]}
         block.extend([
             f"[mcp_servers.{key}]",
             "command = " + json.dumps(server["command"], ensure_ascii=False),
             "args = " + json.dumps(server["args"], ensure_ascii=False),
+            *(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in extra.items()),
             "",
         ])
     text = prefix + ("" if not prefix or prefix.endswith("\n") else "\n") + "\n".join([*block, END, ""])
-    if tomllib.loads(text)["mcp_servers"] != {**existing, **servers}:
+    if tomllib.loads(text)["mcp_servers"] != {**existing, **merged}:
         raise ValueError("Unexpected TOML merge result")
+    if raw is not None and text == source:
+        return raw
     return text.encode()
+
+
+def _toml_key(key):
+    return key if key.replace("-", "").replace("_", "").isalnum() and key.isascii() else json.dumps(key)
+
+
+def _toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in value.items()) + " }"
+    raise ValueError(f"Unsupported TOML value in mac-control-lanes block: {value!r}")
 
 
 def describe_lanes(cfg):

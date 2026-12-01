@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 
+CACHE_REFRESH_AFTER = float(os.environ.get("MCL_REMOTE_CACHE_REFRESH_AFTER", "600"))  # seconds
 INIT_WAIT = 5.0           # no cache: how long initialize waits for a live handshake
 RETRY_AFTER = 5.0         # after a failure, calls this soon fail immediately
 CACHE_DIR = os.path.expanduser(os.environ.get("MCL_REMOTE_CACHE_DIR") or "~/.cache/mac-control-lanes/remote-mcp")
@@ -140,6 +141,13 @@ def save_cache(**updates):
     cache = data
 
 
+def cache_age():
+    try:
+        return time.time() - os.path.getmtime(cache_path)
+    except OSError:
+        return float("inf")
+
+
 def tools_signature(tools_result):
     names = sorted(tool.get("name", "") for tool in (tools_result or {}).get("tools", []))
     return json.dumps(names)
@@ -169,6 +177,7 @@ class Connection:
         self.init_result = None
         self.timed_out = False
         self.tools_result = None   # live tool list; None until known, or once the remote says it changed
+        self.refresh_only = False  # started only to refresh the cache; closed once that is done
         self.stderr_tail = collections.deque(maxlen=12)
         self.write_lock = threading.Lock()
         self.proc = subprocess.Popen(
@@ -303,7 +312,7 @@ def on_remote_initialized(connection, message):
 
 def on_remote_tools(connection, message):
     """The reply to the proxy's own tools/list completes the connection."""
-    global state, served_signature
+    global state, served_signature, conn
     with lock:
         if conn is not connection:
             return
@@ -316,6 +325,15 @@ def on_remote_tools(connection, message):
             notify = stale and client_initialized
         state = "online"
         changed.notify_all()
+        if connection.refresh_only and not pending:
+            # Background cache refresh done and nothing else needs this lane: close it so idle
+            # sessions hold no SSH connection or remote process.
+            conn = None
+            state = "offline"
+            changed.notify_all()
+            connection.close()
+            connection.kill()
+            return
     log("connected")
     if notify:
         to_client({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
@@ -386,6 +404,8 @@ def start_connect():
 def wait_online(timeout, retry=True):
     deadline = time.monotonic() + timeout
     with lock:
+        if conn is not None:
+            conn.refresh_only = False   # a real request is waiting on this connection
         if state == "offline":
             if retry and time.monotonic() - last_failure >= RETRY_AFTER:
                 start_connect()
@@ -401,6 +421,7 @@ def wait_online(timeout, retry=True):
 
 def forward(message, line, method=None):
     """Send a client request to the remote; call with the lock held while online."""
+    conn.refresh_only = False   # a real request: keep this connection
     message_id = message.get("id")
     if message_id is not None and "method" in message:
         pending[message_id] = (method or message["method"], (message.get("params") or {}).get("name"))
@@ -426,6 +447,12 @@ def handle_initialize(message):
         have_real_cache = cache is not None and not cache.get("seed")
         if not have_real_cache:
             start_connect()   # seed or no cache: refresh in the background
+        elif cache_age() > CACHE_REFRESH_AFTER and state == "offline":
+            # Serve the cache now; refresh it in the background so instructions and tools
+            # changed on the other Mac reach the next session even if this one never calls the lane.
+            start_connect()
+            if conn is not None:
+                conn.refresh_only = True
     live = None
     if cache is None:
         wait_online(INIT_WAIT, retry=False)

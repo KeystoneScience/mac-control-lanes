@@ -75,6 +75,16 @@ class LanesTest(unittest.TestCase):
         self.assertIn(str(codex_home / "config.toml"), result)
         self.assertFalse((claude_dir / ".claude.json").exists())
 
+    def test_codex_render_keeps_user_fields_on_managed_servers(self):
+        servers = {"chrome-a": {"command": "/x/agent-chrome-mcp", "args": ["a"]}}
+        first = client_sync.render_codex(b'model = "x"\n', servers).decode()
+        edited = first.replace('args = ["a"]\n', 'args = ["a"]\nenabled = false\ndisabled_tools = ["browser_close"]\n')
+        again = client_sync.render_codex(edited.encode(), servers)
+        row = tomllib.loads(again.decode())["mcp_servers"]["chrome-a"]
+        self.assertIs(row["enabled"], False)
+        self.assertEqual(row["disabled_tools"], ["browser_close"])
+        self.assertEqual(client_sync.render_codex(again, servers), again)
+
     def test_client_merges_preserve_and_backup_originals(self):
         cfg = settings.load(ROOT / "config.example.toml")
         for kind, render, old in [

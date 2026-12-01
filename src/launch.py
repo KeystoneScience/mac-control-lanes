@@ -7,7 +7,17 @@ import sys
 import time
 from pathlib import Path
 
-from settings import CHROME, DATA, DEFAULT_REPO, DEPS, SRC, lanes, load, resolved_paths
+from settings import CHROME, DATA, DEFAULT_REPO, DEPS, SRC, atomic_write, lanes, load, resolved_paths
+
+
+def current_extension_token(profile_dir):
+    """The Playwright Extension's current pairing token from the profile's Local Storage, or None."""
+    try:
+        from chrome_leveldb import read_extension_auth_token
+
+        return read_extension_auth_token(profile_dir)
+    except Exception:
+        return None
 
 
 def python(script):
@@ -79,11 +89,22 @@ def run(kind, args):
         )
         env.pop("PLAYWRIGHT_MCP_EXTENSION_TOKEN", None)
         token = paths["tokens_dir"] / directory
+        saved = None
         if token.exists():
             st = token.lstat()
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
                 raise ValueError("Pairing token must be an owned regular file with mode 0600")
-            env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = token.read_text().strip()
+            saved = token.read_text().strip()
+        live = current_extension_token(CHROME / directory)
+        if live and live != saved:
+            # Extension installed after setup, or its token was rotated: pair automatically.
+            try:
+                atomic_write(token, live.encode("ascii"), 0o600)
+            except OSError:
+                pass
+            saved = live
+        if saved:
+            env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = saved
         lock_name = "chrome-" + directory.replace(" ", "-")
         output = DATA / "browser-output" / lock_name
         output.mkdir(mode=0o700, parents=True, exist_ok=True)

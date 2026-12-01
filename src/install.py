@@ -213,14 +213,16 @@ def stage_release(stage):
     link = stage / "current-link"
     link.symlink_to(dest)
     os.replace(link, CURRENT)
-    # Keep current and the 1 previous release for rollback.
+    # Keep current, the previous release, and anything younger than 7 days: running agent sessions
+    # keep loading files from the release they started with.
     existing = sorted(
         (p for p in RELEASES.iterdir() if p.is_dir()),
         key=lambda p: p.stat().st_mtime_ns,
         reverse=True,
     )
+    cutoff = time.time() - 7 * 86400
     for old in existing[2:]:
-        if old.resolve() != dest.resolve():
+        if old.resolve() != dest.resolve() and old.stat().st_mtime < cutoff:
             shutil.rmtree(old, ignore_errors=True)
     return dest
 
@@ -340,6 +342,9 @@ def install_helper(
     current_hash = helper_source_hash(hdir)
     stored_hash = hash_file.read_text(encoding="utf-8").strip() if hash_file.is_file() else ""
     needs_rebuild = (not exe.is_file()) or (stored_hash != current_hash)
+    if not needs_rebuild and _helper_is_adhoc(app) and _stable_signing_identity_available():
+        print("INFO Lanes Helper is ad-hoc signed but a stable signing identity is available; re-signing")
+        needs_rebuild = True
 
     rebuilt = False
     if needs_rebuild:
@@ -372,7 +377,9 @@ def install_helper(
 
     st = get_status()
     if rebuilt or plist_changed or st is None:
-        if rebuilt and not (st and st.get("ok") and st.get("trusted") in (True, 1)):
+        # Ad-hoc signatures change on every build, and a stale grant then blocks re-granting. A stable
+        # identity keeps its grant across rebuilds, so never reset it automatically.
+        if rebuilt and _helper_is_adhoc(app) and not (st and st.get("ok") and st.get("trusted") in (True, 1)):
             runner(
                 ["/usr/bin/tccutil", "reset", "Accessibility", HELPER_LAUNCHD_LABEL],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
@@ -396,6 +403,28 @@ def install_helper(
     else:
         print(f"INFO Lanes Helper installed at {app}; grant Accessibility in System Settings for Electron background control.")
     return {"installed": True, "rebuilt": rebuilt, "trusted": trusted}
+
+
+def _helper_is_adhoc(app):
+    try:
+        res = subprocess.run(["/usr/bin/codesign", "-dv", str(app)], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "Signature=adhoc" in (res.stderr or "")
+
+
+def _stable_signing_identity_available():
+    if os.environ.get("MCL_HELPER_SIGN_IDENTITY", "") == "-":
+        return False
+    try:
+        res = subprocess.run(
+            ["/usr/bin/security", "find-identity", "-p", "codesigning"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    out = res.stdout or ""
+    return any(name in out for name in ('"Mac Control Lanes Local Signing"', "Developer ID Application", "Apple Development"))
 
 
 def ensure_helper_accessibility(
@@ -499,12 +528,13 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     cfg = load(CONFIG if CONFIG.exists() else EXAMPLE)
     paths = resolved_paths(cfg)
     repo = cfg.get("repo", DEFAULT_REPO)
-    servers = lanes(cfg)
-    changes = client_sync.plan(cfg, servers)
     detect_mod = _load_module("detect_profiles", "detect-profiles.py")
 
     print(f"1. Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
     print("2. Peekaboo permissions -> Accessibility & Screen Recording")
+    if not peekaboo_only:
+        servers = lanes(cfg)
+        changes = client_sync.plan(cfg, servers)
     if peekaboo_only:
         if dry:
             print("Dry run complete. No changes made.")
@@ -580,14 +610,18 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
         install_launchd_agent()
 
     # Step 5: Bootstrap Chrome extension via Peekaboo.
+    bootstrap_rc = 0
     if not skip_chrome_bootstrap:
         bootstrap_mod = _load_module("bootstrap_chrome", "bootstrap-chrome.py")
-        bootstrap_mod.bootstrap_all(cfg)
+        bootstrap_rc = bootstrap_mod.bootstrap_all(cfg) or 0
 
     # Step 6: Doctor verification.
     print("\nRunning doctor checks...")
-    doctor.main()
+    doctor_rc = doctor.main() or 0
     print("Restart MCP clients to load their server lists.")
+    if bootstrap_rc or doctor_rc:
+        print("Setup finished with problems (see WARN/FAIL lines above).")
+        return 1
     return 0
 
 

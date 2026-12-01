@@ -124,6 +124,7 @@ try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit(0)
+os.set_inheritable(lock.fileno(), True)  # the shell started by exec keeps holding the lock
 env = dict(os.environ, MCL_UPDATE_LOCKED="1")
 os.execvpe("/bin/sh", ["/bin/sh", sys.argv[2], *sys.argv[3:]], env)
 ' "$LOCK_FILE" "$0" "$@"
@@ -131,13 +132,22 @@ fi
 
 REMOTE_URL="$(repo_url)"
 
-if [ ! -d "$REPO_DIR/.git" ]; then
-    rm -rf "$REPO_DIR"
+if ! git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [ -e "$REPO_DIR" ]; then
+        if [ "$REPO_DIR" != "$DATA_DIR/repo" ]; then
+            log_msg "$REPO_DIR exists but is not a git checkout; refusing to replace it"
+            exit 1
+        fi
+        rm -rf "$REPO_DIR"
+    fi
     if ! git_cmd clone --quiet --branch main --single-branch "$REMOTE_URL" "$REPO_DIR" 2>>"$LOG_FILE"; then
         log_msg "clone failed from $REMOTE_URL"
         exit 1
     fi
 else
+    if [ "$(git -C "$REPO_DIR" config --get remote.origin.url 2>/dev/null || true)" != "$REMOTE_URL" ]; then
+        git -C "$REPO_DIR" remote set-url origin "$REMOTE_URL" 2>>"$LOG_FILE" || true
+    fi
     if ! git_cmd -C "$REPO_DIR" fetch --quiet origin main 2>>"$LOG_FILE"; then
         log_msg "fetch failed from origin/main"
         exit 1
@@ -154,15 +164,19 @@ fi
 
 sync_helper() {
     # Install or rebuild Lanes Helper when missing or when helper/ source hash changes
-    # (preserves Accessibility TCC grant when helper/ sources are unchanged).
+    # (preserves Accessibility TCC grant when helper/ sources are unchanged). Returns 1 on failure.
     if [ -d "$CURRENT_LINK/helper" ] && [ "${MCL_SKIP_HELPER_UPDATE:-0}" != "1" ]; then
-        HELPER_RES=$(MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$PY" -I -B -c '
+        if ! HELPER_OUT=$(MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$PY" -I -B -c '
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import install
 res = install.install_helper()
 print(json.dumps(res))
-' "$CURRENT_LINK/src" 2>>"$LOG_FILE" | tail -n 1 || true)
+' "$CURRENT_LINK/src" 2>>"$LOG_FILE"); then
+            log_msg "Lanes Helper install/rebuild failed"
+            return 1
+        fi
+        HELPER_RES=$(printf '%s\n' "$HELPER_OUT" | tail -n 1)
         case "$HELPER_RES" in
             *'"rebuilt": true'*'"trusted": false'*)
                 log_msg "Lanes Helper updated and requires Accessibility re-grant"
@@ -170,12 +184,30 @@ print(json.dumps(res))
                 ;;
         esac
     fi
+    return 0
+}
+
+provision_release() {
+    # Bring launchers, engines and client registrations in line with the active release (as install.sh does).
+    MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$PY" -I -B -c '
+import json, sys, tempfile, pathlib
+sys.path.insert(0, sys.argv[1])
+import client_sync, install, settings
+runtime = settings.DATA / "runtime.json"
+if not runtime.is_file() or not settings.CONFIG.is_file():
+    sys.exit(0)  # never installed with install.sh; nothing to provision
+cfg = settings.load()
+if settings.DEPS.exists():
+    with tempfile.TemporaryDirectory(dir=settings.DATA) as temp:
+        install.install_engines(pathlib.Path(temp))
+install.write_runtime(json.loads(runtime.read_text())["node"], cfg.get("repo", settings.DEFAULT_REPO))
+client_sync.apply(client_sync.plan(cfg, settings.lanes(cfg)))
+' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE"
 }
 
 if [ "$REMOTE_SHA" = "$CURRENT_SHA" ]; then
-    if [ ! -d "$DATA_DIR/Lanes Helper.app" ]; then
-        sync_helper
-    fi
+    # Retry a helper build that failed or is missing (cheap no-op when the source hash already matches).
+    sync_helper || true
     printf 'no change (already at %s)\n' "$SHORT_SHA"
     exit 0
 fi
@@ -183,6 +215,10 @@ fi
 PREV_TARGET=""
 if [ -L "$CURRENT_LINK" ]; then
     PREV_TARGET="$(readlink "$CURRENT_LINK")"
+fi
+PREV_DEPS=""
+if [ -L "$DATA_DIR/deps" ]; then
+    PREV_DEPS="$(readlink "$DATA_DIR/deps")"
 fi
 
 STAMP="$(date '+%Y%m%d%H%M%S')"
@@ -223,46 +259,41 @@ fi
 # Atomically swap `current` to the new release, keeping the previous release intact.
 atomic_symlink "$STAGE_DIR" "$CURRENT_LINK"
 
-# Refresh managed GEMINI.md instruction blocks (preserving user rules, with 0600 backups).
-if [ -f "$CONFIG_DIR/config.toml" ]; then
-    MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$PY" -I -B -c '
-import sys
-sys.path.insert(0, sys.argv[1])
-import client_sync, settings
-client_sync.sync_gemini_md(settings.load())
-' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE" || true
-fi
-
-sync_helper
-
-# Verify with doctor.sh; automatically roll back on any failure.
-DOCTOR_CMD="${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}"
-if ! MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$DOCTOR_CMD" >/dev/null 2>>"$LOG_FILE"; then
+# Launchers, engines, client registrations and managed instructions (0600 backups), then Lanes Helper.
+VERIFY_STEP="provisioning"
+if provision_release && VERIFY_STEP="Lanes Helper" && sync_helper && VERIFY_STEP="doctor.sh" \
+    && MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}" >/dev/null 2>>"$LOG_FILE"; then
+    :
+else
     if [ -n "$PREV_TARGET" ] && [ -d "$PREV_TARGET" ]; then
         atomic_symlink "$PREV_TARGET" "$CURRENT_LINK"
+        if [ -n "$PREV_DEPS" ] && [ -d "$PREV_DEPS" ]; then
+            atomic_symlink "$PREV_DEPS" "$DATA_DIR/deps"
+        fi
+        # Put launchers, instructions and Lanes Helper back in line with the restored release.
+        provision_release || true
+        sync_helper || true
         rm -rf "$STAGE_DIR"
-        log_msg "doctor.sh failed for $SHORT_SHA; rolled back to $PREV_TARGET"
-        notify "Mac Control Lanes rolled back" "Update $SHORT_SHA failed doctor.sh and was rolled back."
+        log_msg "$VERIFY_STEP failed for $SHORT_SHA; rolled back to $PREV_TARGET"
+        notify "Mac Control Lanes rolled back" "Update $SHORT_SHA failed $VERIFY_STEP and was rolled back."
     else
-        log_msg "doctor.sh failed for $SHORT_SHA; no previous release to roll back to"
-        notify "Mac Control Lanes update failed" "Update $SHORT_SHA failed doctor.sh."
+        rm -f "$STAGE_DIR/.release-sha"  # keep it active (nothing else to run) but retry on the next run
+        log_msg "$VERIFY_STEP failed for $SHORT_SHA; no previous release to roll back to"
+        notify "Mac Control Lanes update failed" "Update $SHORT_SHA failed $VERIFY_STEP."
     fi
     exit 1
 fi
 
-# Keep current and the 1 previous release directory to keep disk use small.
+# Keep current, the previous release, and any release younger than 7 days (long-running agent
+# sessions still load files from the release they started with). Releases are small source trees.
 "$PY" -I -B -c '
-import pathlib, shutil, sys
+import pathlib, shutil, sys, time
 releases = pathlib.Path(sys.argv[1])
 keep = {pathlib.Path(p).resolve() for p in sys.argv[2:] if p and pathlib.Path(p).exists()}
-dirs = sorted((p for p in releases.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-for old in dirs:
-    if old.resolve() in keep:
-        continue
-    if len(keep) < 2:
-        keep.add(old.resolve())
-        continue
-    shutil.rmtree(old, ignore_errors=True)
+cutoff = time.time() - 7 * 86400
+for old in releases.iterdir():
+    if old.is_dir() and old.resolve() not in keep and old.stat().st_mtime < cutoff:
+        shutil.rmtree(old, ignore_errors=True)
 ' "$RELEASES_DIR" "$STAGE_DIR" "$PREV_TARGET"
 
 log_msg "updated to $SHORT_SHA (previous: ${PREV_TARGET:-none})"

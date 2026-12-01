@@ -44,10 +44,10 @@ You need macOS 15+, a logged-in graphical session, Google Chrome, Python 3.11+ a
 
 2. Grant **Accessibility** and **Screen & System Audio Recording** to Peekaboo when `./install.sh` opens System Settings — this is the only manual macOS step. The installer polls until both are granted, then continues automatically.
 
-3. Confirm the auto-detected Chrome profiles written to `~/.config/mac-control-lanes/config.toml` (you can also preview them standalone with `./python.sh src/detect-profiles.py --dry-run` and edit the `use` hints anytime). Next, `bootstrap-chrome` takes over the screen for ~1 min per profile to install the **Playwright Extension** and store each mode-`0600` pairing token from `chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html`. If any step fails—or if you passed `--skip-chrome-bootstrap`—pair manually:
+3. Confirm the auto-detected Chrome profiles written to `~/.config/mac-control-lanes/config.toml` (you can also preview them standalone with `./python.sh src/detect-profiles.py --dry-run` and edit the `use` hints anytime). Exclude a profile with `--skip 'Profile N'` (saved as `skip_profiles`). Next, `bootstrap-chrome` takes over the screen for ~1 min per profile to install the **Playwright Extension** and store each mode-`0600` pairing token, read straight from the extension's storage. If the install click fails—or you passed `--skip-chrome-bootstrap`—install the [Playwright Extension](https://chromewebstore.google.com/detail/mmlmfjhmonkocbjadbfplnigmagldckm) in that profile yourself. Pairing then happens automatically when the lane starts, or right away with the profile's ID from `[profiles.<id>]` in config.toml:
 
    ```sh
-   "$HOME/.local/share/mac-control-lanes/bin/pair-chrome" main
+   "$HOME/.local/share/mac-control-lanes/bin/pair-chrome" <id>
    ```
 
 4. Review the `doctor.sh` summary at the end of `./install.sh`, restart affected MCP clients, and list MCP tools in a fresh session.

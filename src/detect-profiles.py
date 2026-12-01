@@ -163,20 +163,27 @@ def apply_overrides(detected, use_map=None, id_map=None, skip_keys=None):
         raise ValueError(f"Unknown profile for --skip: {', '.join(sorted(unknown_skips))}")
 
     explicit_ids = set()
+    original = [dict(p) for p in filtered]  # resolve every selector against the original IDs
+    renames = []
     for key, new_id in id_map.items():
         if not ID.fullmatch(new_id):
             raise ValueError(f"Invalid lane ID for --id ({key}): {new_id!r}")
-        idx = _find_match(filtered, key)
+        idx = _find_match(original, key)
         if idx is None:
             raise ValueError(f"Unknown profile for --id: {key}")
         if new_id in explicit_ids:
             raise ValueError(f"Duplicate lane ID in --id: {new_id}")
         explicit_ids.add(new_id)
+        renames.append((idx, new_id))
+    for idx, new_id in renames:
         filtered[idx]["id"] = new_id
         filtered[idx]["_explicit_id"] = True
 
     for key, use_text in use_map.items():
+        # --use may name a profile by its new --id, its directory, or its original ID.
         idx = _find_match(filtered, key)
+        if idx is None:
+            idx = _find_match(original, key)
         if idx is None:
             raise ValueError(f"Unknown profile for --use: {key}")
         filtered[idx]["use"] = use_text
@@ -237,6 +244,39 @@ def render_config_update(detected, existing_text=None):
     return added, rendered
 
 
+def merge_skip_profiles(existing_text, directories, remove=()):
+    """Return config text whose `skip_profiles` adds `directories` and drops `remove` (order kept, no duplicates)."""
+    text = existing_text or ""
+    current = []
+    if text.strip():
+        value = tomllib.loads(text).get("skip_profiles", [])
+        current = [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+    merged = [d for d in dict.fromkeys([*current, *directories]) if d not in set(remove)]
+    if merged == current and text.strip():
+        return text
+    line = "skip_profiles = " + json.dumps(merged, ensure_ascii=False) + "\n"
+    lines = text.splitlines(keepends=True)
+    for i, row in enumerate(lines):
+        if re.match(r"^skip_profiles\s*=", row):
+            lines[i] = line
+            break
+    else:
+        first_table = next((i for i, row in enumerate(lines) if row.lstrip().startswith("[")), len(lines))
+        if not text.strip():
+            lines = [
+                'engine = "patchright" # or "playwright"\n',
+                "# Repository used for auto-updates and bug-to-PR hints.\n",
+                f"repo = {json.dumps(DEFAULT_REPO, ensure_ascii=False)}\n",
+            ]
+            first_table = len(lines)
+        if first_table and not lines[first_table - 1].endswith("\n"):
+            lines[first_table - 1] += "\n"
+        lines[first_table:first_table] = [line, "\n"] if first_table < len(lines) else [line]
+    rendered = "".join(lines)
+    tomllib.loads(rendered)
+    return rendered
+
+
 def write_detected_profiles(config_path=CONFIG, local_state_path=None, dry_run=False, confirm=None):
     """Detect profiles and optionally write them into config_path.
 
@@ -290,22 +330,38 @@ def main(argv=None):
         print("No Google Chrome profiles found in Local State.")
         return 0
 
+    skipped_dirs = []
     if args.use or args.id or args.skip:
-        detected = apply_overrides(
+        kept = apply_overrides(
             detected,
             use_map=_parse_mapping(args.use, "--use"),
             id_map=_parse_mapping(args.id, "--id"),
             skip_keys=args.skip,
         )
-        if not detected:
-            print("All detected Chrome profiles were skipped.")
-            return 0
+        kept_dirs = {p["directory"] for p in kept}
+        skipped_dirs = [p["directory"] for p in detected if p["directory"] not in kept_dirs]
+        detected = kept
 
     existing_text = args.config.read_text(encoding="utf-8") if args.config.is_file() else None
+    unskipped = []
+    if existing_text and existing_text.strip():
+        prior_skip = tomllib.loads(existing_text).get("skip_profiles", [])
+        prior_skip = set(prior_skip) if isinstance(prior_skip, list) else set()
+        # Previously skipped profiles stay out unless this run names them explicitly with --id.
+        unskipped = [p["directory"] for p in detected if p.get("_explicit_id") and p["directory"] in prior_skip]
+        detected = [
+            p for p in detected
+            if p.get("_explicit_id") or (p["directory"] not in prior_skip and p["id"] not in prior_skip)
+        ]
     added, rendered = render_config_update(detected, existing_text)
-    if not added:
+    if skipped_dirs or unskipped:
+        # Remember exclusions so ./install.sh and bootstrap-chrome never re-add them.
+        rendered = merge_skip_profiles(rendered if added else existing_text, skipped_dirs, remove=unskipped)
+    if not added and not skipped_dirs and not unskipped:
         print(f"All {len(detected)} detected Chrome profile(s) are already in {args.config}.")
         return 0
+    if not added:
+        print(f"No new profiles to add; skipping {', '.join(skipped_dirs)}.")
 
     print(f"Detected {len(added)} new Chrome profile(s):")
     for p in added:
@@ -315,6 +371,8 @@ def main(argv=None):
     if args.dry_run:
         print("\n--- Preview (dry run; no changes written) ---")
         print("\n".join(_format_profile_table(p) for p in added).rstrip())
+        if skipped_dirs:
+            print(f"skip_profiles += {skipped_dirs}")
         return 0
 
     if not args.yes:
@@ -327,7 +385,8 @@ def main(argv=None):
             return 0
 
     atomic_write(args.config, rendered.encode("utf-8"), 0o600)
-    print(f"Wrote {len(added)} profile(s) to {args.config} (mode 0600).")
+    note = f"; skip_profiles: {', '.join(skipped_dirs)}" if skipped_dirs else ""
+    print(f"Wrote {len(added)} profile(s) to {args.config} (mode 0600){note}.")
     return 0
 
 

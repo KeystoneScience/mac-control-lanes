@@ -219,9 +219,9 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
         self.assertEqual(token_file.read_text(), fake_key)
         self.assertNotIn(fake_key, buf.getvalue())
-        # Opened 2 tabs (Web Store + manage.html) and closed 2 tabs with cmd+w.
-        close_calls = [c for c in commands if "cmd+w" in c]
-        self.assertEqual(len(close_calls), 2)
+        # Opened 2 tabs (Web Store + manage.html); never sends a blind cmd+w, reports them instead.
+        self.assertFalse(any("cmd+w" in c for c in commands))
+        self.assertIn("Left open", buf.getvalue())
 
         # Second run skips because extension and token already exist.
         commands.clear()
@@ -260,7 +260,7 @@ class OnboardingTest(unittest.TestCase):
         )
         self.assertEqual(status3, "fallback")
         self.assertEqual(fallback_calls, [("other", "click-add-to-chrome", "click failed")])
-        self.assertTrue(any("cmd+w" in c for c in commands))
+        self.assertFalse(any("cmd+w" in c for c in commands))
 
     def test_ensure_peekaboo_permissions_deeplinks_and_polls(self):
         calls = []
@@ -510,6 +510,74 @@ class OnboardingTest(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertIn(["/usr/bin/open", install_mod.ACCESSIBILITY_PANE], calls)
         self.assertIn("WARN", buf.getvalue())
+
+    def test_detect_profiles_skip_is_persisted_and_ids_resolve_against_originals(self):
+        local_state = self._write_fake_local_state()
+        config_path = self.home / "config.toml"
+        with redirect_stdout(io.StringIO()):
+            rc = detect_profiles.main(
+                ["--yes", "--config", str(config_path), "--local-state", str(local_state),
+                 "--skip", "Profile 10"]
+            )
+        self.assertEqual(rc, 0)
+        cfg = settings.load(config_path)
+        self.assertEqual(cfg["skip_profiles"], ["Profile 10"])
+        dirs = {row["directory"] for row in cfg["profiles"].values()}
+        self.assertNotIn("Profile 10", dirs)
+        # The installer's non-interactive merge honours the saved exclusions.
+        with (
+            patch.object(install_mod, "CONFIG", config_path),
+            patch.object(detect_profiles, "CHROME", local_state.parent),
+            patch.object(sys, "stdin", io.StringIO("")),
+            redirect_stdout(io.StringIO()),
+        ):
+            install_mod._prompt_detect_profiles(detect_profiles, auto_profiles=True)
+        dirs = {row["directory"] for row in settings.load(config_path)["profiles"].values()}
+        self.assertNotIn("Profile 10", dirs)
+
+        detected = [
+            {"id": "alpha", "directory": "Default", "label": "A"},
+            {"id": "beta", "directory": "Profile 1", "label": "B"},
+        ]
+        out = detect_profiles.apply_overrides(detected, id_map={"alpha": "beta", "beta": "gamma"})
+        self.assertEqual({p["directory"]: p["id"] for p in out}, {"Default": "beta", "Profile 1": "gamma"})
+
+    def test_bootstrap_skips_skip_profiles_and_refreshes_rotated_token(self):
+        chrome_dir = self.home / "Chrome"
+        manifest = chrome_dir / "Profile 1" / "Extensions" / bootstrap_chrome.EXT_ID / "0.6.0_0" / "manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("{}", encoding="utf-8")
+        tokens_dir = self.home / "tokens"
+        tokens_dir.mkdir(mode=0o700)
+        token_path = tokens_dir / "Profile 1"
+        token_path.write_text("A" * 43)
+        token_path.chmod(0o600)
+        self.assertTrue(bootstrap_chrome.saved_token_current(token_path, chrome_dir / "Profile 1", lambda _: "A" * 43))
+        self.assertFalse(bootstrap_chrome.saved_token_current(token_path, chrome_dir / "Profile 1", lambda _: "B" * 43))
+        self.assertTrue(bootstrap_chrome.saved_token_current(token_path, chrome_dir / "Profile 1", lambda _: None))
+        # Rotated token: bootstrap rewrites the saved file without clicks.
+        with redirect_stdout(io.StringIO()):
+            status = bootstrap_chrome.bootstrap_profile(
+                "work", {"directory": "Profile 1"}, {"peekaboo_cli": Path("/fake"), "tokens_dir": tokens_dir},
+                chrome_dir=chrome_dir, runner=lambda *a, **k: self.fail("no commands expected"),
+                sleep_fn=lambda _: None, read_token_fn=lambda _: "B" * 43,
+            )
+        self.assertEqual(status, "ok")
+        self.assertEqual(token_path.read_text(), "B" * 43)
+        cfg = {"profiles": {"work": {"directory": "Profile 1"}}, "skip_profiles": ["Profile 1"]}
+        with patch.object(bootstrap_chrome, "resolved_paths", return_value={"tokens_dir": tokens_dir}), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(bootstrap_chrome.bootstrap_all(cfg, chrome_dir=chrome_dir), 0)
+        self.assertIn("All configured", out.getvalue())
+
+    def test_chrome_app_target_prefers_default_user_data_dir(self):
+        chrome_dir = Path("/Users/x/Library/Application Support/Google/Chrome")
+        ps_out = (
+            "  11 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/other --profile-directory=Profile 1\n"
+            "  12 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper --type=renderer\n"
+            "  13 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n"
+        )
+        runner = lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=ps_out, stderr="")
+        self.assertEqual(bootstrap_chrome._chrome_app_target(chrome_dir, runner=runner), "PID:13")
 
 
 if __name__ == "__main__":
