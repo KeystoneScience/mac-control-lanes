@@ -94,6 +94,9 @@ def load(path=CONFIG):
         if pkey not in PATH_KEYS:
             raise ValueError(f"Unknown paths key: {pkey}")
         _check_abs_path(pval, pkey)
+    skip = cfg.get("skip_profiles", [])
+    if not isinstance(skip, list) or not all(isinstance(s, str) for s in skip):
+        raise ValueError("skip_profiles must be a list of lane IDs or Chrome directories")
     seen = set()
     for key, profile in cfg.get("profiles", {}).items():
         folder = profile["directory"]

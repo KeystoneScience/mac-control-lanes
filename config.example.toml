@@ -2,6 +2,9 @@ engine = "patchright" # or "playwright"
 # Repository used for auto-updates and bug-to-PR hints.
 repo = "TheMakerOfWorlds/mac-control-lanes"
 
+# Chrome profiles to never auto-add or bootstrap (lane IDs or Chrome directories).
+# skip_profiles = ["Profile 7"]
+
 # Profiles are auto-detected from Chrome's Local State by `./install.sh` (or `./python.sh src/detect-profiles.py`).
 # Give each machine its own directory mapping. Accounts and hints are optional.
 [profiles.main]

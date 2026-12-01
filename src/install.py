@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import time
 from pathlib import Path
 
@@ -397,6 +398,41 @@ def install_helper(
     return {"installed": True, "rebuilt": rebuilt, "trusted": trusted}
 
 
+def ensure_helper_accessibility(
+    app=HELPER_APP,
+    *,
+    helper_socket=HELPER_SOCKET,
+    runner=subprocess.run,
+    status_fn=None,
+    sleep_fn=time.sleep,
+    poll_interval=2.0,
+    timeout=60.0,
+):
+    """Open Accessibility Settings for Lanes Helper and poll up to `timeout` seconds (non-fatal)."""
+    get_status = status_fn or (lambda: helper_client.status(helper_socket))
+    st = get_status()
+    if st and st.get("ok") and st.get("trusted") in (True, 1):
+        return True
+    runner(["/usr/bin/open", ACCESSIBILITY_PANE], check=False)
+    print(
+        f"Grant Lanes Helper ({app}) Accessibility in System Settings "
+        f"(waiting up to {int(timeout)}s; continuing if not granted)...",
+        flush=True,
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sleep_fn(poll_interval)
+        st = get_status()
+        if st and st.get("ok") and st.get("trusted") in (True, 1):
+            print("OK   Lanes Helper running (Accessibility granted)")
+            return True
+    print(
+        f"WARN Lanes Helper Accessibility not granted within {int(timeout)}s; continuing "
+        "(enable Lanes Helper.app in System Settings -> Privacy & Security -> Accessibility later)."
+    )
+    return False
+
+
 def install_launchd_agent():
     plist = {
         "Label": LAUNCHD_LABEL,
@@ -421,30 +457,45 @@ def install_launchd_agent():
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def _prompt_detect_profiles(detect_mod):
-    """Detect Chrome profiles and ask before writing config.toml."""
-    detected = detect_mod.detect_profiles()
-    existing_text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else None
-    added, rendered = detect_mod.render_config_update(detected, existing_text)
-    if added:
-        print(f"Detected {len(added)} new Chrome profile(s):")
-        for p in added:
-            acct = f" <{p['account']}>" if p.get("account") else ""
-            print(f"  - [profiles.{p['id']}] {p['directory']}: {p['label']}{acct}")
-        if sys.stdin.isatty():
-            answer = input(f"Write {len(added)} profile(s) to {CONFIG}? [Y/n] ").strip().lower()
-            if answer in ("", "y", "yes"):
+def _skipped_profiles():
+    """Lane IDs / Chrome directories listed in config `skip_profiles` (never auto-added)."""
+    if not CONFIG.is_file():
+        return set()
+    try:
+        skip = tomllib.loads(CONFIG.read_text(encoding="utf-8")).get("skip_profiles", [])
+    except (OSError, tomllib.TOMLDecodeError):
+        return set()
+    return {s for s in skip if isinstance(s, str)} if isinstance(skip, list) else set()
+
+
+def _prompt_detect_profiles(detect_mod, *, auto_profiles=True):
+    """Detect Chrome profiles and write them to config.toml (prompting on TTY, auto-merging non-interactively)."""
+    if auto_profiles:
+        detected = detect_mod.detect_profiles()
+        skip = _skipped_profiles()
+        detected = [p for p in detected if p["directory"] not in skip and p["id"] not in skip]
+        existing_text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else None
+        added, rendered = detect_mod.render_config_update(detected, existing_text)
+        if added:
+            print(f"Detected {len(added)} new Chrome profile(s):")
+            for p in added:
+                acct = f" <{p['account']}>" if p.get("account") else ""
+                print(f"  - [profiles.{p['id']}] {p['directory']}: {p['label']}{acct}")
+            if sys.stdin.isatty():
+                answer = input(f"Write {len(added)} profile(s) to {CONFIG}? [Y/n] ").strip().lower()
+                if answer in ("", "y", "yes"):
+                    atomic_write(CONFIG, rendered.encode("utf-8"), 0o600)
+                    print(f"Wrote {len(added)} profile(s) to {CONFIG} (mode 0600).")
+                else:
+                    print("Skipped writing detected profiles to config.toml.")
+            else:
                 atomic_write(CONFIG, rendered.encode("utf-8"), 0o600)
                 print(f"Wrote {len(added)} profile(s) to {CONFIG} (mode 0600).")
-            else:
-                print("Skipped writing detected profiles to config.toml.")
-        else:
-            print(f"Non-interactive shell: run src/detect-profiles.py --yes to add them to {CONFIG}.")
     if not CONFIG.exists():
         atomic_write(CONFIG, EXAMPLE.read_bytes())
 
 
-def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False, no_wait=False):
+def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False, no_wait=False, auto_profiles=True):
     cfg = load(CONFIG if CONFIG.exists() else EXAMPLE)
     paths = resolved_paths(cfg)
     repo = cfg.get("repo", DEFAULT_REPO)
@@ -469,7 +520,9 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
         new_profiles, _ = detect_mod.render_config_update(detect_mod.detect_profiles(), existing_text)
     except ValueError:
         new_profiles = []
-    if new_profiles:
+    if not auto_profiles:
+        print("3. Chrome profiles -> skipped (--no-auto-profiles)")
+    elif new_profiles:
         print(f"3. Chrome profiles -> {len(new_profiles)} new profile(s) detected for {CONFIG}")
     else:
         print(f"3. Chrome profiles -> {CONFIG}")
@@ -503,10 +556,12 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     with tempfile.TemporaryDirectory(dir=DATA) as temp:
         install_peekaboo(Path(temp), paths)
     ensure_peekaboo_permissions(paths)
-    install_helper()
+    helper_res = install_helper()
+    if helper_res.get("installed") and not helper_res.get("trusted"):
+        ensure_helper_accessibility()
 
-    # Step 3: Auto-detect Chrome profiles (asking before writing config.toml).
-    _prompt_detect_profiles(detect_mod)
+    # Step 3: Auto-detect Chrome profiles (prompt on TTY, auto-merge non-interactively).
+    _prompt_detect_profiles(detect_mod, auto_profiles=auto_profiles)
 
     # Reload config in case newly detected profiles were written.
     cfg = load(CONFIG)
@@ -555,6 +610,11 @@ if __name__ == "__main__":
         action="store_true",
         help="With --peekaboo-only, exit 2 instead of polling if permissions are still missing",
     )
+    parser.add_argument(
+        "--no-auto-profiles",
+        action="store_true",
+        help="Do not automatically add detected Chrome profiles to config.toml",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -565,6 +625,7 @@ if __name__ == "__main__":
                 skip_chrome_bootstrap=args.skip_chrome_bootstrap,
                 peekaboo_only=args.peekaboo_only,
                 no_wait=args.no_wait,
+                auto_profiles=not args.no_auto_profiles,
             )
         else:
             DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -576,6 +637,7 @@ if __name__ == "__main__":
                     skip_chrome_bootstrap=args.skip_chrome_bootstrap,
                     peekaboo_only=args.peekaboo_only,
                     no_wait=args.no_wait,
+                    auto_profiles=not args.no_auto_profiles,
                 )
         raise SystemExit(rc or 0)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:

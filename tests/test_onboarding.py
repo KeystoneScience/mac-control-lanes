@@ -179,24 +179,26 @@ class OnboardingTest(unittest.TestCase):
         tokens_dir.mkdir(mode=0o700)
         paths = {"peekaboo_cli": Path("/fake/peekaboo"), "tokens_dir": tokens_dir}
         fake_key = "Z" * 43
-        clip_state = {"clip": b"keep-my-clipboard"}
         commands = []
-
-        def read_clip():
-            return clip_state["clip"]
-
-        def write_clip(data):
-            clip_state["clip"] = data
+        state = {"stage": "store", "token_ready": False}
 
         def fake_runner(cmd, **kwargs):
             commands.append(cmd)
-            if "Add extension" in cmd:
-                manifest = chrome_dir / "Profile 1" / "Extensions" / bootstrap_chrome.EXT_ID / "0.6.0_0" / "manifest.json"
-                manifest.parent.mkdir(parents=True, exist_ok=True)
-                manifest.write_text("{}", encoding="utf-8")
-            if "Copy" in cmd:
-                clip_state["clip"] = f"PLAYWRIGHT_MCP_EXTENSION_TOKEN={fake_key}\n".encode()
+            if "click" in cmd:
+                if state["stage"] == "store":
+                    state["stage"] = "confirm"
+                else:
+                    manifest = (
+                        chrome_dir / "Profile 1" / "Extensions" / bootstrap_chrome.EXT_ID / "0.6.0_0" / "manifest.json"
+                    )
+                    manifest.parent.mkdir(parents=True, exist_ok=True)
+                    manifest.write_text("{}", encoding="utf-8")
+            if bootstrap_chrome.MANAGE_URL in cmd:
+                state["token_ready"] = True
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_read_token(_profile_dir):
+            return fake_key if state["token_ready"] else None
 
         profile = {"directory": "Profile 1", "label": "Work"}
         buf = io.StringIO()
@@ -208,17 +210,15 @@ class OnboardingTest(unittest.TestCase):
                 chrome_dir=chrome_dir,
                 runner=fake_runner,
                 sleep_fn=lambda _: None,
-                read_clipboard=read_clip,
-                write_clipboard=write_clip,
+                read_token_fn=fake_read_token,
             )
         self.assertEqual(status, "ok")
-        # Key is saved mode 0600, never printed, and clipboard is restored.
+        # Key is saved mode 0600 and never printed.
         token_file = tokens_dir / "Profile 1"
         self.assertTrue(token_file.is_file())
         self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
         self.assertEqual(token_file.read_text(), fake_key)
         self.assertNotIn(fake_key, buf.getvalue())
-        self.assertEqual(clip_state["clip"], b"keep-my-clipboard")
         # Opened 2 tabs (Web Store + manage.html) and closed 2 tabs with cmd+w.
         close_calls = [c for c in commands if "cmd+w" in c]
         self.assertEqual(len(close_calls), 2)
@@ -234,19 +234,18 @@ class OnboardingTest(unittest.TestCase):
                 chrome_dir=chrome_dir,
                 runner=fake_runner,
                 sleep_fn=lambda _: None,
-                read_clipboard=read_clip,
-                write_clipboard=write_clip,
+                read_token_fn=fake_read_token,
             )
         self.assertEqual(status2, "skipped")
         self.assertEqual(commands, [])
 
-        # Failure on a step triggers fallback naming the failed step and still restores clipboard & closes tabs.
+        # Failure on the Add to Chrome click triggers fallback naming the failed step and still closes tabs.
         fallback_calls = []
 
         def failing_runner(cmd, **kwargs):
             commands.append(cmd)
             if "click" in cmd:
-                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="element not found")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="click failed")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         status3 = bootstrap_chrome.bootstrap_profile(
@@ -256,13 +255,11 @@ class OnboardingTest(unittest.TestCase):
             chrome_dir=chrome_dir,
             runner=failing_runner,
             sleep_fn=lambda _: None,
-            read_clipboard=read_clip,
-            write_clipboard=write_clip,
             fallback_fn=lambda k, p, step, detail: fallback_calls.append((k, step, detail)),
+            read_token_fn=lambda _: None,
         )
         self.assertEqual(status3, "fallback")
-        self.assertEqual(fallback_calls, [("other", "click-add-to-chrome", "element not found")])
-        self.assertEqual(clip_state["clip"], b"keep-my-clipboard")
+        self.assertEqual(fallback_calls, [("other", "click-add-to-chrome", "click failed")])
         self.assertTrue(any("cmd+w" in c for c in commands))
 
     def test_ensure_peekaboo_permissions_deeplinks_and_polls(self):
@@ -403,6 +400,116 @@ class OnboardingTest(unittest.TestCase):
                     "Profile 10=personal",
                 ]
             )
+
+    def test_bootstrap_peekaboo_cmd_places_bridge_socket_after_leaf_command(self):
+        sock = self.home / "Library/Application Support/Peekaboo/bridge.sock"
+        sock.parent.mkdir(parents=True, exist_ok=True)
+        paths = {"peekaboo_cli": Path("/fake/peekaboo")}
+        with patch.object(bootstrap_chrome, "HOME", self.home), patch.object(Path, "is_socket", return_value=True):
+            click_cmd = bootstrap_chrome._peekaboo_cmd(
+                paths, "click", "Add to Chrome", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"
+            )
+            press_cmd = bootstrap_chrome._peekaboo_cmd(
+                paths, "press", "cmd+w", "--app", "Google Chrome", "--foreground"
+            )
+        self.assertEqual(click_cmd[:2], ["/fake/peekaboo", "click"])
+        self.assertEqual(click_cmd[-2:], ["--bridge-socket", str(sock)])
+        self.assertEqual(press_cmd[:2], ["/fake/peekaboo", "press"])
+        self.assertEqual(press_cmd[-2:], ["--bridge-socket", str(sock)])
+
+    def test_prompt_detect_profiles_noninteractive_auto_merges_and_respects_opt_out(self):
+        local_state = self._write_fake_local_state()
+        config_path = self.home / "config.toml"
+        config_path.write_text(
+            'engine = "patchright"\n'
+            'repo = "TheMakerOfWorlds/mac-control-lanes"\n\n'
+            '[profiles.primary]\n'
+            'directory = "Default"\n'
+            'label = "My Custom Main"\n'
+            'use = "Custom hint"\n',
+            encoding="utf-8",
+        )
+        fake_stdin = io.StringIO("")
+        with (
+            patch.object(install_mod, "CONFIG", config_path),
+            patch.object(detect_profiles, "CHROME", local_state.parent),
+            patch.object(sys, "stdin", fake_stdin),
+        ):
+            # Opt-out leaves config untouched.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                install_mod._prompt_detect_profiles(detect_profiles, auto_profiles=False)
+            cfg_before = settings.load(config_path)
+            self.assertEqual(set(cfg_before["profiles"].keys()), {"primary"})
+
+            # Default non-interactive path additively merges new profiles without overwriting existing ones.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                install_mod._prompt_detect_profiles(detect_profiles, auto_profiles=True)
+            cfg_after = settings.load(config_path)
+            self.assertEqual(set(cfg_after["profiles"].keys()), {"primary", "acme-work", "acme-work-2"})
+            self.assertEqual(cfg_after["profiles"]["primary"]["label"], "My Custom Main")
+            self.assertEqual(cfg_after["profiles"]["primary"]["use"], "Custom hint")
+            self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o600)
+
+    def test_prompt_detect_profiles_honors_skip_profiles(self):
+        local_state = self._write_fake_local_state()
+        config_path = self.home / "config.toml"
+        config_path.write_text(
+            'engine = "patchright"\n'
+            'skip_profiles = ["acme-work-2"]\n\n'
+            '[profiles.primary]\n'
+            'directory = "Default"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch.object(install_mod, "CONFIG", config_path),
+            patch.object(detect_profiles, "CHROME", local_state.parent),
+            patch.object(sys, "stdin", io.StringIO("")),
+            redirect_stdout(io.StringIO()),
+        ):
+            install_mod._prompt_detect_profiles(detect_profiles, auto_profiles=True)
+        cfg = settings.load(config_path)
+        self.assertEqual(set(cfg["profiles"].keys()), {"primary", "acme-work"})
+        self.assertEqual(cfg["skip_profiles"], ["acme-work-2"])
+
+    def test_ensure_helper_accessibility_opens_pane_polls_and_times_out_nonfatally(self):
+        calls = []
+        statuses = iter([{"ok": True, "trusted": False}, {"ok": True, "trusted": True}])
+
+        def fake_runner(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ok = install_mod.ensure_helper_accessibility(
+                Path("/fake/Lanes Helper.app"),
+                runner=fake_runner,
+                status_fn=lambda: next(statuses),
+                sleep_fn=lambda _: None,
+                poll_interval=0.01,
+                timeout=5.0,
+            )
+        self.assertTrue(ok)
+        self.assertIn(["/usr/bin/open", install_mod.ACCESSIBILITY_PANE], calls)
+        self.assertIn("Accessibility granted", buf.getvalue())
+
+        # Timeout continues non-fatally and returns False.
+        calls.clear()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ok2 = install_mod.ensure_helper_accessibility(
+                Path("/fake/Lanes Helper.app"),
+                runner=fake_runner,
+                status_fn=lambda: {"ok": True, "trusted": False},
+                sleep_fn=lambda _: None,
+                poll_interval=0.01,
+                timeout=0.0,
+            )
+        self.assertFalse(ok2)
+        self.assertIn(["/usr/bin/open", install_mod.ACCESSIBILITY_PANE], calls)
+        self.assertIn("WARN", buf.getvalue())
 
 
 if __name__ == "__main__":
