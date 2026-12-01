@@ -260,9 +260,16 @@ fi
 atomic_symlink "$STAGE_DIR" "$CURRENT_LINK"
 
 # Launchers, engines, client registrations and managed instructions (0600 backups), then Lanes Helper.
+run_doctor() {
+    # Keep doctor's FAIL lines (and errors) in the log so a rollback is explainable.
+    DOCTOR_OUT=$(MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}" 2>&1) && return 0
+    printf '%s\n' "$DOCTOR_OUT" | grep -vE '^(OK|INFO|WARN) ' | tail -n 10 >> "$LOG_FILE"
+    return 1
+}
+
 VERIFY_STEP="provisioning"
 if provision_release && { sync_helper || notify "Lanes Helper not rebuilt" "Kept the installed Lanes Helper; retrying on the next update check."; } \
-    && VERIFY_STEP="doctor.sh" && MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}" >/dev/null 2>>"$LOG_FILE"; then
+    && VERIFY_STEP="doctor.sh" && run_doctor; then
     :
 else
     if [ -n "$PREV_TARGET" ] && [ -d "$PREV_TARGET" ]; then
