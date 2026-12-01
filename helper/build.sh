@@ -68,6 +68,10 @@ if [ -z "$SIGN_ID" ]; then
     SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
         | awk -F'"' '/Developer ID Application|Apple Development/ { print $2; exit }' || true)
 fi
+# Local self-signed identity (see README): keeps the Accessibility grant across rebuilds.
+if [ -z "$SIGN_ID" ] && security find-identity -p codesigning 2>/dev/null | grep -q '"Mac Control Lanes Local Signing"'; then
+    SIGN_ID="Mac Control Lanes Local Signing"
+fi
 
 if [ -n "$SIGN_ID" ]; then
     codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$STAGE_BUNDLE" >/dev/null 2>&1 \
