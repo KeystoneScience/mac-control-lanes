@@ -40,6 +40,17 @@ def _socket_accepts(path):
         return False
 
 
+def _extension_present(ext_root):
+    """True/False when the extension folder can be read; None when macOS privacy blocks reading it."""
+    try:
+        entries = os.listdir(ext_root)
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        return None
+    return any((ext_root / name / "manifest.json").is_file() for name in entries)
+
+
 def is_helper_agent_loaded(runner=subprocess.run):
     if sys.platform != "darwin":
         return True
@@ -131,7 +142,12 @@ def main():
         for key, row in cfg.get("profiles", {}).items():
             check((CHROME / row["directory"]).is_dir(), f"{key} profile exists")
             extensions = CHROME / row["directory"] / "Extensions" / "mmlmfjhmonkocbjadbfplnigmagldckm"
-            check(any(extensions.glob("*/manifest.json")), f"{key} Playwright Extension files present")
+            present = _extension_present(extensions)
+            if present is None:
+                # Background jobs (e.g. the launchd updater) can be denied Chrome's data by macOS privacy.
+                print(f"INFO {key} Playwright Extension not checked (macOS blocks this process from Chrome data)")
+            else:
+                check(present, f"{key} Playwright Extension files present")
             path = paths["tokens_dir"] / row["directory"]
             if path.exists() or path.is_symlink():
                 info = path.lstat()

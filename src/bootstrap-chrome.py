@@ -103,9 +103,23 @@ def _peekaboo_cmd(paths, *args):
     """Build a Peekaboo argv; runtime flags such as --bridge-socket must follow the leaf command."""
     cmd = [str(paths["peekaboo_cli"]), *args]
     sock = HOME / "Library/Application Support/Peekaboo/bridge.sock"
-    if sock.is_socket():
+    if _socket_live(sock):  # a stale socket would fail every step; the CLI falls back on its own
         cmd.extend(["--bridge-socket", str(sock)])
     return cmd
+
+
+def _socket_live(path):
+    if not path.is_socket():
+        return False
+    import socket as _socket
+
+    try:
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(str(path))
+        return True
+    except OSError:
+        return False
 
 
 def _run_step(step, cmd, runner=subprocess.run, timeout=30):

@@ -405,7 +405,7 @@ class OnboardingTest(unittest.TestCase):
         sock = self.home / "Library/Application Support/Peekaboo/bridge.sock"
         sock.parent.mkdir(parents=True, exist_ok=True)
         paths = {"peekaboo_cli": Path("/fake/peekaboo")}
-        with patch.object(bootstrap_chrome, "HOME", self.home), patch.object(Path, "is_socket", return_value=True):
+        with patch.object(bootstrap_chrome, "HOME", self.home), patch.object(bootstrap_chrome, "_socket_live", return_value=True):
             click_cmd = bootstrap_chrome._peekaboo_cmd(
                 paths, "click", "Add to Chrome", "--app", "Google Chrome", "--foreground", "--wait-for", "10s"
             )

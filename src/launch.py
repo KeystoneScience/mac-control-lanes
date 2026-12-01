@@ -76,18 +76,14 @@ def run(kind, args):
     elif kind == "desktop" and not args:
         socket = Path.home() / "Library/Application Support/Peekaboo/bridge.sock"
         if not bridge_accepts(socket):
-            # Missing or stale (no listener, e.g. after a crash): start the bridge app in the background.
-            subprocess.run(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            deadline = time.monotonic() + 8
-            while not bridge_accepts(socket) and time.monotonic() < deadline:
-                time.sleep(0.2)
+            # Missing or stale (the bridge app quit): start it in the background without waiting.
+            subprocess.Popen(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         run_pruner("peekaboo")
-        # With a live bridge, pin it; otherwise let the CLI pick the bridge once it is up or fall back
-        # to Peekaboo's on-demand daemon, instead of failing the whole lane at login.
-        bridge = ["--bridge-socket", str(socket)] if bridge_accepts(socket) else []
+        # No --bridge-socket pin: if the bridge app quits mid-session the CLI keeps working through
+        # Peekaboo's on-demand daemon instead of failing every call.
         child = [
-            str(paths["peekaboo_cli"]), "mcp", *bridge,
+            str(paths["peekaboo_cli"]), "mcp",
             "--allow-foreground", "--allow-temporary-clipboard",
         ]
         command = python("serialized-mcp.py") + ["peekaboo", "--peekaboo", "--", *child]

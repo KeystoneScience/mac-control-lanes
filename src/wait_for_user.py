@@ -83,10 +83,7 @@ def check_peekaboo_trusted():
     cli = _peekaboo_cli_path()
     if not os.access(cli, os.X_OK):
         return False
-    sock = HOME / "Library/Application Support/Peekaboo/bridge.sock"
     cmd = [str(cli), "permissions", "status", "--json"]
-    if sock.is_socket():
-        cmd.extend(["--bridge-socket", str(sock)])
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
         if res.returncode != 0 or not res.stdout.strip():
@@ -107,12 +104,9 @@ def check_window_present(app, window_title=None):
     cli = _peekaboo_cli_path()
     if not os.access(cli, os.X_OK):
         return None
-    sock = HOME / "Library/Application Support/Peekaboo/bridge.sock"
     cmd = [str(cli), "window", "list"]
     if app:
         cmd.extend(["--app", str(app)])
-    if sock.is_socket():
-        cmd.extend(["--bridge-socket", str(sock)])
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
         if res.returncode != 0:
