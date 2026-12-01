@@ -2,6 +2,7 @@
 import json
 import os
 import stat
+import subprocess
 import sys
 
 import client_sync
@@ -14,6 +15,7 @@ from settings import (
     DATA,
     DEPS,
     HELPER_APP,
+    HELPER_LAUNCHD_LABEL,
     HELPER_LAUNCHD_PLIST,
     HELPER_SOCKET,
     HOME,
@@ -23,6 +25,54 @@ from settings import (
     load,
     resolved_paths,
 )
+
+
+def is_helper_agent_loaded(runner=subprocess.run):
+    if sys.platform != "darwin":
+        return True
+    try:
+        res = runner(
+            ["/bin/launchctl", "print", f"gui/{os.getuid()}/{HELPER_LAUNCHD_LABEL}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return getattr(res, "returncode", 1) == 0
+    except Exception:
+        return False
+
+
+def check_helper(
+    *,
+    helper_app=None,
+    helper_socket=None,
+    helper_plist=None,
+    status_fn=None,
+    agent_loaded_fn=None,
+):
+    app = helper_app if helper_app is not None else HELPER_APP
+    sock = helper_socket if helper_socket is not None else HELPER_SOCKET
+    plist = helper_plist if helper_plist is not None else HELPER_LAUNCHD_PLIST
+    if not (app.is_dir() and (app / "Contents/MacOS/LanesHelper").is_file()):
+        print("WARN Lanes Helper not installed (run ./install.sh to build for Electron background control)")
+        return
+    loaded = (agent_loaded_fn or is_helper_agent_loaded)()
+    if not loaded:
+        print(f"WARN Lanes Helper LaunchAgent not loaded (run: launchctl bootstrap gui/{os.getuid()} {plist})")
+    st = (status_fn or (lambda: helper_client.status(sock)))()
+    if not (st and st.get("ok")):
+        print(f"WARN Lanes Helper installed ({app}) but socket refused connections or is not active ({sock})")
+        return
+    trusted = st.get("trusted") in (True, 1)
+    if trusted:
+        print(f"OK   Lanes Helper running (Accessibility granted, {sock})")
+    else:
+        print(
+            f"WARN Lanes Helper running (Accessibility not granted, trusted={st.get('trusted')!r} — "
+            f"enable {app.name} in System Settings -> Privacy & Security -> Accessibility)"
+        )
 
 
 def main():
@@ -84,20 +134,7 @@ def main():
             print("INFO no clients detected")
         for key in cfg.get("remotes", {}):
             print(f"INFO SSH lane {key} configured (no connection attempted)")
-    if HELPER_APP.is_dir() and (HELPER_APP / "Contents/MacOS/LanesHelper").is_file():
-        st = helper_client.status(HELPER_SOCKET)
-        if st and st.get("ok"):
-            if st.get("trusted"):
-                print(f"OK   Lanes Helper running (Accessibility granted, {HELPER_SOCKET})")
-            else:
-                print(
-                    f"INFO Lanes Helper running (Accessibility not granted — if {HELPER_APP.name} was just "
-                    "installed or updated with ad-hoc signing, re-enable it in System Settings -> Privacy & Security -> Accessibility)"
-                )
-        else:
-            print(f"INFO Lanes Helper installed ({HELPER_APP}) but socket not active ({HELPER_LAUNCHD_PLIST})")
-    else:
-        print("WARN Lanes Helper not installed (run ./install.sh to build for Electron background control)")
+    check_helper()
     if LAUNCHD_PLIST.is_file():
         print(f"OK   Auto-update launchd agent installed ({LAUNCHD_PLIST})")
     else:

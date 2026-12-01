@@ -267,6 +267,44 @@ def helper_source_hash(helper_dir=None):
     return h.hexdigest()
 
 
+def _ensure_helper_launchd(plist_path, *, plist_changed, runner=subprocess.run, sleep_fn=time.sleep):
+    """Ensure com.mac-control-lanes.helper is loaded and running after install/rebuild."""
+    uid = str(os.getuid())
+    domain = f"gui/{uid}"
+    service = f"{domain}/{HELPER_LAUNCHD_LABEL}"
+
+    def _run(cmd):
+        return runner(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    def _is_loaded():
+        res = _run(["/bin/launchctl", "print", service])
+        return getattr(res, "returncode", 1) == 0
+
+    if not plist_changed and _is_loaded():
+        kres = _run(["/bin/launchctl", "kickstart", "-k", service])
+        if getattr(kres, "returncode", 1) == 0:
+            return True
+
+    _run(["/bin/launchctl", "bootout", service])
+    bootstrapped = False
+    for attempt in range(5):
+        bres = _run(["/bin/launchctl", "bootstrap", domain, str(plist_path)])
+        if getattr(bres, "returncode", 1) == 0 or _is_loaded():
+            bootstrapped = True
+            break
+        if attempt < 4:
+            sleep_fn(0.3)
+    if bootstrapped:
+        _run(["/bin/launchctl", "kickstart", "-k", service])
+    return bootstrapped
+
+
 def install_helper(
     *,
     helper_dir=None,
@@ -277,6 +315,7 @@ def install_helper(
     helper_socket=None,
     runner=subprocess.run,
     status_fn=None,
+    sleep_fn=time.sleep,
 ):
     """Build Lanes Helper.app only when helper/ source hash changes, and ensure its LaunchAgent runs.
 
@@ -332,28 +371,25 @@ def install_helper(
 
     st = get_status()
     if rebuilt or plist_changed or st is None:
-        if rebuilt and not (st and st.get("ok") and st.get("trusted")):
+        if rebuilt and not (st and st.get("ok") and st.get("trusted") in (True, 1)):
             runner(
                 ["/usr/bin/tccutil", "reset", "Accessibility", HELPER_LAUNCHD_LABEL],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             )
-        uid = str(os.getuid())
-        runner(
-            ["/bin/launchctl", "bootout", f"gui/{uid}/{HELPER_LAUNCHD_LABEL}"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
-        runner(
-            ["/bin/launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        _ensure_helper_launchd(
+            plist_path,
+            plist_changed=plist_changed,
+            runner=runner,
+            sleep_fn=sleep_fn,
         )
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             st = get_status()
             if st is not None:
                 break
-            time.sleep(0.2)
+            sleep_fn(0.2)
 
-    trusted = bool(st and st.get("ok") and st.get("trusted"))
+    trusted = bool(st and st.get("ok") and st.get("trusted") in (True, 1))
     if trusted:
         print("OK   Lanes Helper running (Accessibility granted)")
     else:

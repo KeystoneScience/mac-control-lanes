@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -26,6 +28,7 @@ def _load(name, filename):
 
 
 install_mod = _load("install_mod_helper", "install.py")
+doctor_mod = _load("doctor_mod_helper", "doctor.py")
 
 
 class LanesHelperTest(unittest.TestCase):
@@ -235,6 +238,89 @@ class LanesHelperTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+    def test_install_helper_retries_bootstrap_and_kickstarts_on_rebuild(self):
+        hdir = self._make_fake_helper_src()
+        ddir = self.root / "data-retry"
+        cdir = self.root / "conf-retry"
+        ddir.mkdir()
+        cdir.mkdir()
+        app = ddir / "Lanes Helper.app"
+        exe = app / "Contents/MacOS/LanesHelper"
+        plist = self.root / "LaunchAgents-retry" / "com.mac-control-lanes.helper.plist"
+        sock = cdir / "helper.sock"
+
+        calls = []
+        bootstrap_attempts = {"n": 0}
+
+        def fake_runner(cmd, **kwargs):
+            calls.append(cmd)
+            if len(cmd) >= 2 and str(cmd[1]).endswith("build.sh"):
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_bytes(b"fake-binary")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if len(cmd) >= 2 and cmd[0] == "/bin/launchctl":
+                if cmd[1] == "print":
+                    return subprocess.CompletedProcess(cmd, 113, stdout="", stderr="")
+                if cmd[1] == "bootstrap":
+                    bootstrap_attempts["n"] += 1
+                    # Simulate transient launchd race on first 2 bootstrap calls after bootout.
+                    rc = 5 if bootstrap_attempts["n"] < 3 else 0
+                    return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        res = install_mod.install_helper(
+            helper_dir=hdir,
+            data_dir=ddir,
+            config_dir=cdir,
+            helper_app=app,
+            helper_plist=plist,
+            helper_socket=sock,
+            runner=fake_runner,
+            status_fn=lambda: {"ok": True, "trusted": 1},
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res["installed"])
+        self.assertTrue(res["rebuilt"])
+        self.assertTrue(res["trusted"])
+        self.assertEqual(bootstrap_attempts["n"], 3)
+        self.assertTrue(any(c[:3] == ["/bin/launchctl", "kickstart", "-k"] for c in calls))
+
+    def test_doctor_helper_uses_live_status_and_warns_when_unloaded_or_untrusted(self):
+        app = self.root / "Lanes Helper.app"
+        exe = app / "Contents/MacOS/LanesHelper"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"fake-binary")
+        sock = self.root / "helper.sock"
+        plist = self.root / "com.mac-control-lanes.helper.plist"
+
+        def run_check(status_val, loaded):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                doctor_mod.check_helper(
+                    helper_app=app,
+                    helper_socket=sock,
+                    helper_plist=plist,
+                    status_fn=lambda: status_val,
+                    agent_loaded_fn=lambda: loaded,
+                )
+            return buf.getvalue()
+
+        # 1. Agent unloaded and socket refuses connections -> WARN for both.
+        out1 = run_check(None, False)
+        self.assertIn("WARN Lanes Helper LaunchAgent not loaded", out1)
+        self.assertIn("WARN Lanes Helper installed", out1)
+        self.assertNotIn("OK   Lanes Helper", out1)
+
+        # 2. Agent loaded, socket returns trusted=0 (int false from ObjC) -> WARN, NOT OK!
+        out2 = run_check({"ok": True, "trusted": 0}, True)
+        self.assertIn("WARN Lanes Helper running (Accessibility not granted", out2)
+        self.assertNotIn("OK   Lanes Helper", out2)
+
+        # 3. Agent loaded, socket returns trusted=1 -> OK!
+        out3 = run_check({"ok": True, "trusted": 1}, True)
+        self.assertIn("OK   Lanes Helper running (Accessibility granted", out3)
+        self.assertNotIn("WARN", out3)
 
 
 if __name__ == "__main__":

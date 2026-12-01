@@ -207,7 +207,7 @@ printf '%s\n' "$REMOTE_SHA" > "$STAGE_DIR/.release-sha"
 chmod +x "$STAGE_DIR/install.sh" "$STAGE_DIR/doctor.sh" "$STAGE_DIR/update.sh" "$STAGE_DIR/python.sh" 2>/dev/null || true
 
 # Run GUI-free unit tests and dry-run install against the staged release.
-if ! MCL_PYTHON="$PY" "$STAGE_DIR/python.sh" -m unittest discover -s "$STAGE_DIR/tests" -q 2>>"$LOG_FILE"; then
+if ! MCL_PYTHON="$PY" "$STAGE_DIR/python.sh" -m unittest discover -s "$STAGE_DIR/tests" -q >/dev/null 2>>"$LOG_FILE"; then
     log_msg "staged unit tests failed for $SHORT_SHA; keeping current release"
     exit 1
 fi
