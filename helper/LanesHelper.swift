@@ -13,6 +13,9 @@ private enum SkyLightBridge {
     private typealias PostEventRecordFn = @convention(c) (UnsafeRawPointer, UnsafeRawPointer) -> Int32
     private typealias PostToPidFn = @convention(c) (pid_t, CGEvent) -> Void
     private typealias SetWindowLocFn = @convention(c) (CGEvent, CGPoint) -> Void
+    private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+
+    static let dryRun: Bool = ProcessInfo.processInfo.environment["MCL_HELPER_TEST_DRY_RUN"] == "1"
 
     private static let skyLight = dlopen(
         "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
@@ -49,7 +52,18 @@ private enum SkyLightBridge {
         return unsafeBitCast(sym, to: ResolvePIDFn.self)
     }()
 
+    private static let axGetWindowFn: AXUIElementGetWindowFn? = {
+        if let appServices, let sym = dlsym(appServices, "_AXUIElementGetWindow") {
+            return unsafeBitCast(sym, to: AXUIElementGetWindowFn.self)
+        }
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") {
+            return unsafeBitCast(sym, to: AXUIElementGetWindowFn.self)
+        }
+        return nil
+    }()
+
     static func post(_ event: CGEvent, to pid: pid_t) {
+        if dryRun { return }
         if let fn = postToPidFn {
             fn(pid, event)
         } else {
@@ -67,6 +81,7 @@ private enum SkyLightBridge {
     /// changing the frontmost application or window z-order.
     @discardableResult
     static func activateWindowTargetOnly(pid: pid_t, windowID: CGWindowID) -> Bool {
+        if dryRun { return false }
         guard let resolvePSN = resolvePSNFn,
               let resolvePID = resolvePIDFn,
               let postRecord = postRecordFn
@@ -93,14 +108,41 @@ private enum SkyLightBridge {
         }
         return status == 0
     }
+
+    static func windowID(for element: AXUIElement) -> CGWindowID? {
+        guard let fn = axGetWindowFn else { return nil }
+        var wid: CGWindowID = 0
+        if fn(element, &wid) == .success, wid > 0 {
+            return wid
+        }
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &winRef) == .success,
+           let rawWin = winRef,
+           CFGetTypeID(rawWin) == AXUIElementGetTypeID()
+        {
+            let winElem = rawWin as! AXUIElement
+            wid = 0
+            if fn(winElem, &wid) == .success, wid > 0 {
+                return wid
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - Core Operations
 
+private struct AXCacheEntry {
+    let startSec: Int64
+    let startUsec: Int64
+    let manual: Bool
+    let enhanced: Bool
+}
+
 private final class HelperEngine {
     private let lock = NSLock()
-    private var axEnabledPids: Set<pid_t> = []
-    private let dryRun: Bool = ProcessInfo.processInfo.environment["MCL_HELPER_TEST_DRY_RUN"] == "1"
+    private var axEnabledPids: [pid_t: AXCacheEntry] = [:]
+    private let dryRun: Bool = SkyLightBridge.dryRun
 
     private func hasEventPermission() -> Bool {
         dryRun || AXIsProcessTrusted() || CGPreflightPostEventAccess()
@@ -108,6 +150,60 @@ private final class HelperEngine {
 
     func isProcessAlive(_ pid: pid_t) -> Bool {
         pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
+    }
+
+    private func processStartTime(_ pid: pid_t) -> (Int64, Int64)? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        let rc = sysctl(&mib, UInt32(mib.count), &kp, &size, nil, 0)
+        guard rc == 0, size > 0, kp.kp_proc.p_pid == pid else { return nil }
+        let tv = kp.kp_proc.p_starttime
+        return (Int64(tv.tv_sec), Int64(tv.tv_usec))
+    }
+
+    private func parseStrictInteger(_ raw: Any) -> (signed: Int64?, unsigned: UInt64?)? {
+        guard let num = raw as? NSNumber else { return nil }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+        if CFNumberIsFloatType(num) { return nil }
+        if num.objCType.pointee == CChar(UInt8(ascii: "Q")) {
+            return (nil, num.uint64Value)
+        }
+        return (num.int64Value, nil)
+    }
+
+    private func parsePid(_ raw: Any) -> pid_t? {
+        guard let parsed = parseStrictInteger(raw) else { return nil }
+        if let u = parsed.unsigned {
+            guard u >= 1 && u <= UInt64(Int32.max) else { return nil }
+            return pid_t(u)
+        }
+        if let s = parsed.signed {
+            guard s >= 1 && s <= Int64(Int32.max) else { return nil }
+            return pid_t(s)
+        }
+        return nil
+    }
+
+    private func parseWindowID(_ raw: Any) -> CGWindowID? {
+        guard let parsed = parseStrictInteger(raw) else { return nil }
+        if let u = parsed.unsigned {
+            guard u >= 1 && u <= UInt64(UInt32.max) else { return nil }
+            return CGWindowID(u)
+        }
+        if let s = parsed.signed {
+            guard s >= 1 && s <= Int64(UInt32.max) else { return nil }
+            return CGWindowID(s)
+        }
+        return nil
+    }
+
+    private func parseFiniteDouble(_ raw: Any) -> Double? {
+        guard let num = raw as? NSNumber else { return nil }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+        let d = num.doubleValue
+        return d.isFinite ? d : nil
     }
 
     func frontmostPid() -> pid_t {
@@ -177,34 +273,49 @@ private final class HelperEngine {
             return nil
         }
 
-        // No explicit windowId: check if the process has normal windows and all are off-stage/shelved.
+        // No explicit windowId: require at least one eligible on-stage layer-0 window.
         guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
+            return [
+                "ok": false,
+                "error": "window_unknown",
+                "pid": Int(pid),
+                "reason": "Unable to query window inventory for target process.",
+            ]
         }
-        var normalCount = 0
-        var onScreenCount = 0
+        var layer0Count = 0
+        var eligibleCount = 0
         for info in list {
             guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid,
                   let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
                   let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-                  let b = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  b.width >= 50, b.height >= 50
+                  let b = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
             else { continue }
-            normalCount += 1
+            layer0Count += 1
             let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
-            if onScreen && intersectsAnyDisplay(b) {
-                onScreenCount += 1
+            if b.width >= 50 && b.height >= 50 && onScreen && intersectsAnyDisplay(b) {
+                eligibleCount += 1
             }
         }
-        if normalCount > 0 && onScreenCount == 0 {
-            return [
-                "ok": false,
-                "error": "window_shelved",
-                "pid": Int(pid),
-                "onScreen": false,
-                "stageManager": isStageManagerEnabled(),
-                "reason": "All windows for target process are off-stage or shelved (Stage Manager, minimized, or on another Space); background input would be dropped.",
-            ]
+        if eligibleCount == 0 {
+            if layer0Count > 0 {
+                return [
+                    "ok": false,
+                    "error": "window_shelved",
+                    "pid": Int(pid),
+                    "onScreen": false,
+                    "stageManager": isStageManagerEnabled(),
+                    "reason": "All windows for target process are thumbnail-sized, off-stage, or shelved (Stage Manager, minimized, or on another Space); background input would be dropped.",
+                ]
+            }
+            if !dryRun {
+                return [
+                    "ok": false,
+                    "error": "window_not_found",
+                    "pid": Int(pid),
+                    "onScreen": false,
+                    "reason": "Target process has no eligible on-stage window.",
+                ]
+            }
         }
         return nil
     }
@@ -216,7 +327,7 @@ private final class HelperEngine {
         switch op {
         case "status":
             lock.lock()
-            let cached = Array(axEnabledPids).sorted()
+            let cached = Array(axEnabledPids.keys).sorted()
             lock.unlock()
             return [
                 "ok": true,
@@ -227,46 +338,81 @@ private final class HelperEngine {
             ]
 
         case "enable-ax":
-            guard let rawPid = req["pid"] as? Int, rawPid > 0 else {
-                return ["ok": false, "error": "invalid pid"]
+            guard let rawPid = req["pid"], let pid = parsePid(rawPid) else {
+                return ["ok": false, "error": "invalid_argument"]
             }
-            return enableAX(pid: pid_t(rawPid))
+            return enableAX(pid: pid)
 
         case "click":
-            guard let rawPid = req["pid"] as? Int, rawPid > 0,
-                  let rawWid = req["windowId"] as? Int, rawWid > 0,
-                  let x = (req["x"] as? Double) ?? (req["x"] as? Int).map(Double.init),
-                  let y = (req["y"] as? Double) ?? (req["y"] as? Int).map(Double.init)
+            guard let rawPid = req["pid"],
+                  let rawWid = req["windowId"],
+                  let rawX = req["x"],
+                  let rawY = req["y"]
             else {
                 return ["ok": false, "error": "click requires pid, windowId, x, y"]
             }
+            guard let pid = parsePid(rawPid),
+                  let wid = parseWindowID(rawWid),
+                  let x = parseFiniteDouble(rawX),
+                  let y = parseFiniteDouble(rawY)
+            else {
+                return ["ok": false, "error": "invalid_argument"]
+            }
             let button = (req["button"] as? String) ?? "left"
-            let count = max(1, min(3, (req["count"] as? Int) ?? 1))
+            var count = 1
+            if let rawCount = req["count"], !(rawCount is NSNull) {
+                guard let parsed = parseStrictInteger(rawCount) else {
+                    return ["ok": false, "error": "invalid_argument"]
+                }
+                if let s = parsed.signed {
+                    count = max(1, min(3, Int(clamping: s)))
+                } else if let u = parsed.unsigned {
+                    count = u >= 3 ? 3 : max(1, Int(u))
+                }
+            }
             return backgroundClick(
-                pid: pid_t(rawPid),
-                windowID: CGWindowID(rawWid),
+                pid: pid,
+                windowID: wid,
                 point: CGPoint(x: x, y: y),
                 button: button,
                 count: count)
 
         case "type":
-            guard let rawPid = req["pid"] as? Int, rawPid > 0,
+            guard let rawPid = req["pid"],
                   let text = req["text"] as? String
             else {
                 return ["ok": false, "error": "type requires pid and text"]
             }
-            let wid = (req["windowId"] as? Int).flatMap { $0 > 0 ? CGWindowID($0) : nil }
+            guard let pid = parsePid(rawPid) else {
+                return ["ok": false, "error": "invalid_argument"]
+            }
+            var wid: CGWindowID? = nil
+            if let rawWid = req["windowId"], !(rawWid is NSNull) {
+                guard let parsedWid = parseWindowID(rawWid) else {
+                    return ["ok": false, "error": "invalid_argument"]
+                }
+                wid = parsedWid
+            }
             let method = (req["method"] as? String)?.lowercased()
-            return backgroundType(pid: pid_t(rawPid), windowID: wid, text: text, preferredMethod: method)
+            return backgroundType(pid: pid, windowID: wid, text: text, preferredMethod: method)
 
         case "key":
-            guard let rawPid = req["pid"] as? Int, rawPid > 0,
+            guard let rawPid = req["pid"],
                   let chord = req["chord"] as? String, !chord.isEmpty
             else {
                 return ["ok": false, "error": "key requires pid and chord"]
             }
-            let wid = (req["windowId"] as? Int).flatMap { $0 > 0 ? CGWindowID($0) : nil }
-            return backgroundKey(pid: pid_t(rawPid), windowID: wid, chord: chord)
+            guard let pid = parsePid(rawPid) else {
+                return ["ok": false, "error": "invalid_argument"]
+            }
+            var wid: CGWindowID? = nil
+            if let rawWid = req["windowId"], !(rawWid is NSNull) {
+                guard let parsedWid = parseWindowID(rawWid) else {
+                    return ["ok": false, "error": "invalid_argument"]
+                }
+                wid = parsedWid
+            }
+            return backgroundKey(pid: pid, windowID: wid, chord: chord)
 
         default:
             return ["ok": false, "error": "unknown op: \(op)"]
@@ -274,21 +420,39 @@ private final class HelperEngine {
     }
 
     private func enableAX(pid: pid_t) -> [String: Any] {
-        guard AXIsProcessTrusted() else {
+        guard dryRun || AXIsProcessTrusted() else {
             return ["ok": false, "error": "accessibility_not_granted"]
         }
-        guard isProcessAlive(pid) else {
+        guard isProcessAlive(pid), let start = processStartTime(pid) else {
             lock.lock()
-            axEnabledPids.remove(pid)
+            axEnabledPids.removeValue(forKey: pid)
             lock.unlock()
             return ["ok": false, "error": "process_not_running"]
         }
+        if dryRun {
+            return [
+                "ok": true,
+                "cached": false,
+                "dryRun": true,
+                "pid": Int(pid),
+                "manual": false,
+                "enhanced": false,
+                "manualError": 0,
+                "enhancedError": 0,
+            ]
+        }
 
         lock.lock()
-        let already = axEnabledPids.contains(pid)
+        let cachedEntry = axEnabledPids[pid]
         lock.unlock()
-        if already {
-            return ["ok": true, "cached": true, "pid": Int(pid)]
+        if let entry = cachedEntry, entry.startSec == start.0, entry.startUsec == start.1 {
+            return [
+                "ok": true,
+                "cached": true,
+                "pid": Int(pid),
+                "manual": entry.manual,
+                "enhanced": entry.enhanced,
+            ]
         }
 
         let app = AXUIElementCreateApplication(pid)
@@ -298,17 +462,44 @@ private final class HelperEngine {
         let enhancedErr = AXUIElementSetAttributeValue(
             app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
-        lock.lock()
-        axEnabledPids.insert(pid)
-        if axEnabledPids.count > 256 {
-            axEnabledPids = axEnabledPids.filter { isProcessAlive($0) }
-        }
-        lock.unlock()
+        let manualOk = (manualErr == .success)
+        let enhancedOk = (enhancedErr == .success)
 
+        if manualOk || enhancedOk {
+            lock.lock()
+            axEnabledPids[pid] = AXCacheEntry(
+                startSec: start.0,
+                startUsec: start.1,
+                manual: manualOk,
+                enhanced: enhancedOk)
+            if axEnabledPids.count > 256 {
+                axEnabledPids = axEnabledPids.filter { p, e in
+                    guard let cur = processStartTime(p) else { return false }
+                    return cur.0 == e.startSec && cur.1 == e.startUsec
+                }
+            }
+            lock.unlock()
+
+            return [
+                "ok": true,
+                "cached": false,
+                "pid": Int(pid),
+                "manual": manualOk,
+                "enhanced": enhancedOk,
+                "manualError": Int(manualErr.rawValue),
+                "enhancedError": Int(enhancedErr.rawValue),
+            ]
+        }
+
+        lock.lock()
+        axEnabledPids.removeValue(forKey: pid)
+        lock.unlock()
         return [
-            "ok": true,
-            "cached": false,
+            "ok": false,
+            "error": "ax_enable_failed",
             "pid": Int(pid),
+            "manual": false,
+            "enhanced": false,
             "manualError": Int(manualErr.rawValue),
             "enhancedError": Int(enhancedErr.rawValue),
         ]
@@ -334,6 +525,19 @@ private final class HelperEngine {
             return ["ok": false, "error": "window_not_found"]
         }
         let bounds = info.bounds
+
+        if dryRun {
+            return [
+                "ok": true,
+                "dryRun": true,
+                "pid": Int(pid),
+                "windowId": Int(windowID),
+                "activated": false,
+                "frontmostUnchanged": true,
+                "targetFocused": false,
+                "count": count,
+            ]
+        }
 
         let (downType, upType, cgButton, buttonNum): (CGEventType, CGEventType, CGMouseButton, Int64)
         switch button.lowercased() {
@@ -391,8 +595,8 @@ private final class HelperEngine {
 
     /// Fastest typing path: insert text directly into the focused AX text element
     /// via AXSelectedText or AXValue + AXSelectedTextRange splice.
-    private func tryAXType(pid: pid_t, text: String) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
+    private func tryAXType(pid: pid_t, windowID: CGWindowID?, text: String) -> String? {
+        guard !dryRun, AXIsProcessTrusted() else { return nil }
         _ = enableAX(pid: pid)
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
@@ -404,6 +608,13 @@ private final class HelperEngine {
         else { return nil }
         let focused = rawFocused as! AXUIElement
         AXUIElementSetMessagingTimeout(focused, 0.25)
+
+        // For window-scoped typing, only write if the focused AX element belongs to the requested window.
+        if let requestedWid = windowID {
+            guard let focusedWid = SkyLightBridge.windowID(for: focused), focusedWid == requestedWid else {
+                return nil
+            }
+        }
 
         var roleRef: CFTypeRef?
         let role: String = (AXUIElementCopyAttributeValue(focused, kAXRoleAttribute as CFString, &roleRef) == .success)
@@ -429,10 +640,15 @@ private final class HelperEngine {
            AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &valSettable) == .success,
            valSettable.boolValue
         {
+            // Require a confirmed string-valued AXValue read before splicing or using the empty-field shortcut.
             var curRef: CFTypeRef?
-            let curStr: NSString = (AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &curRef) == .success)
-                ? ((curRef as? NSString) ?? "")
-                : ""
+            guard AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &curRef) == .success,
+                  let rawCur = curRef,
+                  CFGetTypeID(rawCur) == CFStringGetTypeID(),
+                  let curStr = rawCur as? NSString
+            else {
+                return nil
+            }
             var rangeRef: CFTypeRef?
             var selRange = CFRange(location: 0, length: 0)
             var hasRange = false
@@ -492,12 +708,14 @@ private final class HelperEngine {
         }
 
         let totalChars = text.count
-        if preferredMethod != "cgevent", let axMethod = tryAXType(pid: pid, text: text) {
+        if !dryRun && preferredMethod != "cgevent", let axMethod = tryAXType(pid: pid, windowID: windowID, text: text) {
             return ["ok": true, "pid": Int(pid), "typed": totalChars, "method": axMethod]
         }
 
-        if let windowID {
-            _ = SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
+        if let windowID, !dryRun {
+            if !SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID) {
+                return ["ok": false, "error": "window_not_targeted", "pid": Int(pid), "windowId": Int(windowID)]
+            }
             usleep(10_000)
         }
 
@@ -545,7 +763,9 @@ private final class HelperEngine {
             }
         }
         flush()
-        return ["ok": true, "pid": Int(pid), "typed": totalChars, "method": "cgevent_chunked"]
+        var resp: [String: Any] = ["ok": true, "pid": Int(pid), "typed": totalChars, "method": "cgevent_chunked"]
+        if dryRun { resp["dryRun"] = true }
+        return resp
     }
 
     private func backgroundKey(pid: pid_t, windowID: CGWindowID?, chord: String) -> [String: Any] {
@@ -554,9 +774,6 @@ private final class HelperEngine {
         }
         guard isProcessAlive(pid) else {
             return ["ok": false, "error": "process_not_running"]
-        }
-        if let visErr = checkWindowVisibility(pid: pid, windowID: windowID) {
-            return visErr
         }
         let parts = chord.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         guard let keyName = parts.last, let keyCode = Self.keyCodeMap[keyName] else {
@@ -582,8 +799,16 @@ private final class HelperEngine {
                 return ["ok": false, "error": "unknown modifier: \(mod)"]
             }
         }
+        if let visErr = checkWindowVisibility(pid: pid, windowID: windowID) {
+            return visErr
+        }
+        if dryRun {
+            return ["ok": true, "dryRun": true, "pid": Int(pid), "chord": chord]
+        }
         if let windowID {
-            _ = SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
+            if !SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID) {
+                return ["ok": false, "error": "window_not_targeted", "pid": Int(pid), "windowId": Int(windowID)]
+            }
             usleep(12_000)
         }
         var activeFlags: CGEventFlags = []
@@ -646,35 +871,30 @@ private final class HelperEngine {
 
 // MARK: - Unix Domain Socket Server
 
+private enum SocketStartOutcome {
+    case started
+    case alreadyRunning
+}
+
 private final class SocketServer {
     private let socketPath: String
     private let engine = HelperEngine()
-    private let queue = DispatchQueue(label: "com.mac-control-lanes.helper.socket", qos: .userInteractive)
+    private let acceptQueue = DispatchQueue(label: "com.mac-control-lanes.helper.accept", qos: .userInteractive)
+    private let ioQueue = DispatchQueue(label: "com.mac-control-lanes.helper.io", qos: .userInteractive, attributes: .concurrent)
+    private let engineQueue = DispatchQueue(label: "com.mac-control-lanes.helper.engine", qos: .userInteractive)
+    private let activeClients = DispatchSemaphore(value: 32)
     private var listenFD: Int32 = -1
 
     init(socketPath: String) {
         self.socketPath = socketPath
     }
 
-    func start() throws {
-        let dir = (socketPath as NSString).deletingLastPathComponent
-        try FileManager.default.createDirectory(
-            atPath: dir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        chmod(dir, 0o700)
-        unlink(socketPath)
-
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+    private func makeUnixAddr() throws -> sockaddr_un {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(socketPath.utf8)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
         guard bytes.count <= maxLen else {
-            close(fd)
             throw NSError(domain: "LanesHelper", code: 1, userInfo: [NSLocalizedDescriptionKey: "socket path too long"])
         }
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
@@ -683,26 +903,91 @@ private final class SocketServer {
                 dst[bytes.count] = 0
             }
         }
+        return addr
+    }
+
+    func start() throws -> SocketStartOutcome {
+        var addr = try makeUnixAddr()
         let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+
+        // Create parent dir with mode 0700 ONLY if it doesn't exist; never chmod an existing parent.
+        let dir = (socketPath as NSString).deletingLastPathComponent
+        var dirStat = stat()
+        if stat(dir, &dirStat) != 0 {
+            if errno == ENOENT {
+                try FileManager.default.createDirectory(
+                    atPath: dir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+                chmod(dir, 0o700)
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } else if (dirStat.st_mode & S_IFMT) != S_IFDIR {
+            throw NSError(domain: "LanesHelper", code: 2, userInfo: [NSLocalizedDescriptionKey: "parent path is not a directory"])
+        }
+
+        // Inspect existing path at socketPath before unlinking.
+        var pathStat = stat()
+        if lstat(socketPath, &pathStat) == 0 {
+            if (pathStat.st_mode & S_IFMT) != S_IFSOCK {
+                throw NSError(
+                    domain: "LanesHelper",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "refusing to overwrite non-socket at \(socketPath)"])
+            }
+            // Probe whether another helper is actively listening on this socket.
+            let probeFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard probeFD >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            let connRes = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.connect(probeFD, sockPtr, addrLen)
+                }
+            }
+            let connErr = errno
+            close(probeFD)
+            if connRes == 0 || connErr == EAGAIN || connErr == EWOULDBLOCK || connErr == EINPROGRESS {
+                return .alreadyRunning
+            }
+            if connErr == ECONNREFUSED {
+                if unlink(socketPath) != 0 && errno != ENOENT {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(connErr))
+            }
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
         let bound = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.bind(fd, sockPtr, addrLen)
             }
         }
         guard bound == 0 else {
+            let bindErr = errno
             close(fd)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(bindErr))
         }
         chmod(socketPath, 0o600)
         guard Darwin.listen(fd, 16) == 0 else {
+            let listenErr = errno
             close(fd)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(listenErr))
         }
         listenFD = fd
 
-        queue.async { [weak self] in
+        acceptQueue.async { [weak self] in
             self?.acceptLoop()
         }
+        return .started
     }
 
     private func acceptLoop() {
@@ -719,24 +1004,61 @@ private final class SocketServer {
                 close(clientFD)
                 continue
             }
-            handleClient(clientFD)
-            close(clientFD)
+            activeClients.wait()
+            ioQueue.async { [weak self] in
+                defer {
+                    close(clientFD)
+                    self?.activeClients.signal()
+                }
+                self?.handleClient(clientFD)
+            }
         }
     }
 
     private func handleClient(_ fd: Int32) {
+        var sndTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let deadlineNs: UInt64 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &+ 2_000_000_000
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
+        var timedOut = false
+
         while buffer.count < 131_072 {
+            let nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+            if nowNs >= deadlineNs {
+                timedOut = true
+                break
+            }
+            let remMs = min(UInt64(2000), (deadlineNs - nowNs + 999_999) / 1_000_000)
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, Int32(remMs))
+            if pr == 0 {
+                timedOut = true
+                break
+            }
+            if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
             let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             buffer.append(contentsOf: chunk[0..<n])
             if buffer.contains(0x0A) { break }
         }
+
+        if timedOut || buffer.isEmpty {
+            return
+        }
+
         let lineData = buffer.split(separator: 0x0A, maxSplits: 1).first ?? buffer
         let response: [String: Any]
         if let obj = try? JSONSerialization.jsonObject(with: Data(lineData)) as? [String: Any] {
-            response = engine.handle(obj)
+            response = engineQueue.sync { engine.handle(obj) }
         } else {
             response = ["ok": false, "error": "invalid json"]
         }
@@ -765,7 +1087,7 @@ struct LanesHelperMain {
         app.setActivationPolicy(.prohibited)
 
         let env = ProcessInfo.processInfo.environment
-        if env["MCL_HELPER_NO_PROMPT"] != "1" && !AXIsProcessTrusted() {
+        if env["MCL_HELPER_NO_PROMPT"] != "1" && !SkyLightBridge.dryRun && !AXIsProcessTrusted() {
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
         }
@@ -776,7 +1098,11 @@ struct LanesHelperMain {
 
         let srv = SocketServer(socketPath: socketPath)
         do {
-            try srv.start()
+            let outcome = try srv.start()
+            if outcome == .alreadyRunning {
+                fputs("LanesHelper already running at \(socketPath)\n", stderr)
+                exit(0)
+            }
             server = srv
         } catch {
             fputs("LanesHelper failed to bind \(socketPath): \(error)\n", stderr)

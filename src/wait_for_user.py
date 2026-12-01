@@ -99,11 +99,14 @@ def check_peekaboo_trusted():
         return False
 
 
+NO_WINDOWS_RE = re.compile(r"\bno windows\b|\b0 windows\b|windows\s*\(0\)", re.I)
+
+
 def check_window_present(app, window_title=None):
-    """Return True if a matching window is present via Peekaboo CLI `window list` (read-only)."""
+    """Return True if a matching window is present, False if positively absent, or None if unknown."""
     cli = _peekaboo_cli_path()
     if not os.access(cli, os.X_OK):
-        return False
+        return None
     sock = HOME / "Library/Application Support/Peekaboo/bridge.sock"
     cmd = [str(cli), "window", "list"]
     if app:
@@ -113,14 +116,21 @@ def check_window_present(app, window_title=None):
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False)
         if res.returncode != 0:
+            return None
+        out = res.stdout or ""
+        lines = out.splitlines()
+        has_window_entries = any("[ID:" in line for line in lines)
+        if has_window_entries:
+            if window_title:
+                needle = window_title.lower()
+                return any(needle in line.lower() and "[ID:" in line for line in lines)
+            return True
+        if NO_WINDOWS_RE.search(out):
             return False
-        lines = res.stdout.splitlines()
-        if window_title:
-            needle = window_title.lower()
-            return any(needle in line.lower() and "[ID:" in line for line in lines)
-        return any("[ID:" in line for line in lines)
+        # Unparseable or empty output without a clear empty-inventory marker is unknown.
+        return None
     except Exception:
-        return False
+        return None
 
 
 def check_condition(until, *, app=None, window_title=None, frontmost="", helper_trusted_fn=None,
@@ -142,7 +152,9 @@ def check_condition(until, *, app=None, window_title=None, frontmost="", helper_
     if u == "window_closed":
         present = (window_present_fn or check_window_present)(app, window_title)
         label = window_title or app or "target window"
-        return (not present), f"{label} closed"
+        if present is None:
+            return False, f"window state unknown for {label}"
+        return (present is False), f"{label} closed"
     if u.startswith("file_exists:"):
         target = u[len("file_exists:"):].strip()
         if not target:

@@ -58,18 +58,42 @@ function parse(data) {
   }
 }
 
+function isBlankOrConnectUrl(url) {
+  const s = String(url || '');
+  return s === '' || s === 'about:blank' || s.startsWith(CONNECT_PAGE);
+}
+
 class ExtensionSession {
-  constructor(socket) {
+  constructor(socket, options = {}) {
     this.socket = socket;
     this.owned = new Set();
+    this.knownTabs = new Set();
+    this.tabUrls = new Map();        // tabId -> last observed URL string
+    this.navigatedTabs = new Set();  // tabs that have observed navigation or non-blank content
     this.initialBlankTabId = null;
     this.initialized = false;
+    if (typeof options.ownNewWindowLaunch === 'boolean') {
+      this.ownNewWindowLaunch = options.ownNewWindowLaunch;
+    } else if (
+      process.env.AGENT_CHROME_JANITOR_TEST === '1' &&
+      process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN === undefined
+    ) {
+      this.ownNewWindowLaunch = true;
+    } else {
+      this.ownNewWindowLaunch = Boolean(
+        process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN &&
+        process.env.PWTEST_EXTENSION_BACKGROUND === 'true'
+      );
+    }
     this.createRequests = new Set();
     this.attachRequests = new Map(); // reqId -> tabId
+    this.inflightCommands = new Set(); // outgoing extension/CDP request IDs awaiting reply
     this.requests = new Map();
-    this.attachedTabs = new Set();
-    this.idleDetached = new Map();   // tabId -> tab object (minimal { id })
-    this.attachWaiters = new Map();  // tabId -> Set<resolve>
+    this.pendingAttachTabs = new Set(); // tabs with in-flight chrome.debugger.attach
+    this.attachedTabs = new Set();      // tabs with confirmed chrome.debugger.attach ack
+    this.failedAttachTabs = new Set();  // tabs whose chrome.debugger.attach failed/timed out
+    this.idleDetached = new Map();      // tabId -> tab object (minimal { id })
+    this.attachWaiters = new Map();     // tabId -> Set<resolve>
     this.idleDetachMs = getIdleDetachMs();
     this.idleTimer = null;
     this.closed = new Promise(resolve => socket.once('close', resolve));
@@ -86,12 +110,24 @@ class ExtensionSession {
     return this.socket.readyState === 1;
   }
 
+  _canIdleDetach() {
+    if (!this.isOpen())
+      return false;
+    // #6: Skip idle detach while the session has more than one tab.
+    if (this.attachedTabs.size !== 1 || this.knownTabs.size > 1)
+      return false;
+    // #17: Never idle-detach while CDP commands or attach requests are outstanding.
+    if (this.inflightCommands.size > 0 || this.pendingAttachTabs.size > 0)
+      return false;
+    return true;
+  }
+
   resetIdleTimer() {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
-    if (!this.idleDetachMs || !this.isOpen() || this.attachedTabs.size === 0)
+    if (!this.idleDetachMs || !this.isOpen() || this.attachedTabs.size !== 1 || this.knownTabs.size > 1)
       return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
@@ -102,13 +138,18 @@ class ExtensionSession {
   }
 
   async detachAllIdle() {
-    if (!this.isOpen() || this.attachedTabs.size === 0)
+    if (!this._canIdleDetach()) {
+      if (this.idleDetachMs && this.isOpen() && this.attachedTabs.size === 1 && this.knownTabs.size <= 1)
+        this.resetIdleTimer();
       return 0;
+    }
     const tabIds = [...this.attachedTabs];
     let detached = 0;
     for (const tabId of tabIds) {
       if (!this.attachedTabs.has(tabId))
         continue;
+      if (this.inflightCommands.size > 0 || this.pendingAttachTabs.size > 0 || this.knownTabs.size > 1)
+        break;
       this.attachedTabs.delete(tabId);
       this.idleDetached.set(tabId, { id: tabId });
       await this.request('chrome.debugger.detach', [{ tabId }]);
@@ -149,21 +190,20 @@ class ExtensionSession {
     });
   }
 
-  _notifyAttached(tabId) {
+  _notifyAttachResult(tabId, ok) {
     const set = this.attachWaiters.get(tabId);
     if (!set)
       return;
     this.attachWaiters.delete(tabId);
     for (const resolve of set)
-      resolve(true);
+      resolve(Boolean(ok));
   }
 
   async reattachAllIdle() {
     if (!this.isOpen() || this.idleDetached.size === 0)
       return 0;
     const tabs = [...this.idleDetached.values()];
-    this.idleDetached.clear();
-    const waiters = tabs.map(tab => this._waitForAttach(tab.id));
+    const waiters = tabs.map(tab => this._waitForAttach(tab.id).then(ok => ({ tab, ok })));
     for (const tab of tabs) {
       try {
         this.socket.emit('message', Buffer.from(JSON.stringify({
@@ -173,10 +213,36 @@ class ExtensionSession {
       } catch {}
     }
     const results = await Promise.all(waiters);
-    // Give Playwright CRPage a brief tick to finish Target.attachedToTarget setup.
-    await new Promise(resolve => setTimeout(resolve, 150));
+    let reattached = 0;
+    for (const { tab, ok } of results) {
+      if (ok && this.attachedTabs.has(tab.id)) {
+        this.idleDetached.delete(tab.id);
+        this.failedAttachTabs.delete(tab.id);
+        reattached += 1;
+      } else {
+        // Keep failed/timed-out IDs in idleDetached and failedAttachTabs for retry.
+        this.idleDetached.set(tab.id, tab);
+        this.failedAttachTabs.add(tab.id);
+      }
+    }
+    if (reattached > 0) {
+      // Give Playwright CRPage a brief tick to finish Target.attachedToTarget setup.
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
     this.resetIdleTimer();
-    return results.filter(Boolean).length;
+    return reattached;
+  }
+
+  _markTabNavigated(tabId, url) {
+    if (tabId === undefined || tabId === null)
+      return;
+    if (typeof url === 'string' && url)
+      this.tabUrls.set(tabId, url);
+    if (url === undefined || !isBlankOrConnectUrl(url)) {
+      this.navigatedTabs.add(tabId);
+      if (this.initialBlankTabId === tabId)
+        this.initialBlankTabId = null;
+    }
   }
 
   onOutgoing(data, rest) {
@@ -185,6 +251,9 @@ class ExtensionSession {
       return this.rawSend(data, ...rest);
 
     const params = Array.isArray(message.params) ? message.params : [];
+    if (message.id !== undefined)
+      this.inflightCommands.add(message.id);
+
     if (message.method === 'chrome.tabs.create' && message.id !== undefined) {
       this.createRequests.add(message.id);
       this.resetIdleTimer();
@@ -194,10 +263,11 @@ class ExtensionSession {
     if (message.method === 'chrome.debugger.attach') {
       const [target] = params;
       if (target && target.tabId !== undefined) {
+        this.knownTabs.add(target.tabId);
         if (message.id !== undefined)
           this.attachRequests.set(message.id, target.tabId);
-        this.idleDetached.delete(target.tabId);
-        this.attachedTabs.add(target.tabId);
+        // Track as pending until acknowledged; do not mark attached before ack.
+        this.pendingAttachTabs.add(target.tabId);
         this.resetIdleTimer();
       }
       return this.rawSend(data, ...rest);
@@ -206,8 +276,10 @@ class ExtensionSession {
     if (message.method === 'chrome.debugger.detach') {
       const [target] = params;
       if (target && target.tabId !== undefined) {
+        this.pendingAttachTabs.delete(target.tabId);
         this.attachedTabs.delete(target.tabId);
         this.idleDetached.delete(target.tabId);
+        this.failedAttachTabs.delete(target.tabId);
       }
       return this.rawSend(data, ...rest);
     }
@@ -222,9 +294,15 @@ class ExtensionSession {
         cdpParams &&
         typeof cdpParams.url === 'string' &&
         cdpParams.url &&
-        cdpParams.url !== 'about:blank'
+        !isBlankOrConnectUrl(cdpParams.url)
       ) {
-        this.initialBlankTabId = null;
+        this._markTabNavigated(tabId, cdpParams.url);
+      } else if (
+        tabId !== undefined &&
+        tabId === this.initialBlankTabId &&
+        cdpMethod === 'Page.setDocumentContent'
+      ) {
+        this._markTabNavigated(tabId);
       }
       this.resetIdleTimer();
       return this.rawSend(data, ...rest);
@@ -235,16 +313,23 @@ class ExtensionSession {
   }
 
   _maybeCloseUnusedInitialBlank(newTabId) {
+    if (!this.ownNewWindowLaunch)
+      return;
+    const blankId = this.initialBlankTabId;
     if (
-      this.initialBlankTabId !== null &&
-      this.initialBlankTabId !== newTabId &&
-      this.owned.has(this.initialBlankTabId)
+      blankId !== null &&
+      blankId !== newTabId &&
+      this.owned.has(blankId) &&
+      !this.navigatedTabs.has(blankId) &&
+      isBlankOrConnectUrl(this.tabUrls.get(blankId))
     ) {
-      const blankId = this.initialBlankTabId;
       this.initialBlankTabId = null;
       this.owned.delete(blankId);
+      this.knownTabs.delete(blankId);
       this.attachedTabs.delete(blankId);
+      this.pendingAttachTabs.delete(blankId);
       this.idleDetached.delete(blankId);
+      this.failedAttachTabs.delete(blankId);
       void this.request('chrome.tabs.remove', [blankId]);
     }
   }
@@ -254,6 +339,7 @@ class ExtensionSession {
     if (!message)
       return;
     if (message.id !== undefined) {
+      this.inflightCommands.delete(message.id);
       const resolve = this.requests.get(message.id);
       if (resolve) {
         this.requests.delete(message.id);
@@ -261,15 +347,27 @@ class ExtensionSession {
       } else if (this.attachRequests.has(message.id)) {
         const tabId = this.attachRequests.get(message.id);
         this.attachRequests.delete(message.id);
+        this.pendingAttachTabs.delete(tabId);
         if (!message.error) {
           this.attachedTabs.add(tabId);
-          this._notifyAttached(tabId);
+          this.idleDetached.delete(tabId);
+          this.failedAttachTabs.delete(tabId);
+          this._notifyAttachResult(tabId, true);
           this.resetIdleTimer();
+        } else {
+          this.attachedTabs.delete(tabId);
+          this.failedAttachTabs.add(tabId);
+          this.idleDetached.set(tabId, { id: tabId });
+          this._notifyAttachResult(tabId, false);
         }
       } else if (this.createRequests.delete(message.id) && message.result && message.result.id !== undefined) {
         const newTabId = message.result.id;
         this.owned.add(newTabId);
+        this.knownTabs.add(newTabId);
         this._maybeCloseUnusedInitialBlank(newTabId);
+        this.resetIdleTimer();
+      } else if (this.inflightCommands.size === 0) {
+        this.resetIdleTimer();
       }
       return;
     }
@@ -279,8 +377,17 @@ class ExtensionSession {
         const tab = params[0];
         if (!tab || tab.id === undefined)
           break;
+        this.knownTabs.add(tab.id);
         const url = String(tab.url || tab.pendingUrl || '');
-        if (!this.initialized && (url.startsWith(CONNECT_PAGE) || url === 'about:blank' || url === '')) {
+        this.tabUrls.set(tab.id, url);
+        const isConnectPage = url.startsWith(CONNECT_PAGE);
+        const looksLikeNewWindowFirstTab = tab.index === undefined || tab.index === 0;
+        const hasForeignOpener = tab.openerTabId !== undefined && !this.owned.has(tab.openerTabId);
+        if (
+          !this.initialized &&
+          !hasForeignOpener &&
+          (isConnectPage || (this.ownNewWindowLaunch && looksLikeNewWindowFirstTab && (url === 'about:blank' || url === '')))
+        ) {
           this.owned.add(tab.id);
           if (this.initialBlankTabId === null)
             this.initialBlankTabId = tab.id;
@@ -288,15 +395,69 @@ class ExtensionSession {
           this.owned.add(tab.id);
           this._maybeCloseUnusedInitialBlank(tab.id);
         }
+        this.resetIdleTimer();
+        break;
+      }
+      case 'chrome.tabs.onUpdated': {
+        const tabId = params[0];
+        const changeInfo = params[1] || {};
+        const tab = params[2] || {};
+        const nextUrl = changeInfo.url || tab.url || tab.pendingUrl;
+        if (nextUrl !== undefined) {
+          this.tabUrls.set(tabId, String(nextUrl));
+          if (!isBlankOrConnectUrl(nextUrl))
+            this._markTabNavigated(tabId, String(nextUrl));
+        } else if (changeInfo.title && changeInfo.title !== 'about:blank') {
+          this._markTabNavigated(tabId);
+        }
+        break;
+      }
+      case 'chrome.webNavigation.onBeforeNavigate':
+      case 'chrome.webNavigation.onCommitted':
+      case 'chrome.webNavigation.onCompleted':
+      case 'chrome.webNavigation.onHistoryStateUpdated': {
+        const details = params[0];
+        if (details && details.tabId !== undefined && details.url && !isBlankOrConnectUrl(details.url))
+          this._markTabNavigated(details.tabId, String(details.url));
+        break;
+      }
+      case 'chrome.debugger.onEvent': {
+        const source = params[0];
+        const cdpMethod = params[1];
+        const cdpParams = params[2] || {};
+        const tabId = source && source.tabId;
+        if (tabId !== undefined) {
+          if (cdpMethod === 'Page.frameNavigated') {
+            const frameUrl = cdpParams.frame && cdpParams.frame.url;
+            if (frameUrl && !isBlankOrConnectUrl(frameUrl))
+              this._markTabNavigated(tabId, String(frameUrl));
+          } else if (cdpMethod === 'Page.navigatedWithinDocument') {
+            this._markTabNavigated(tabId, cdpParams.url ? String(cdpParams.url) : undefined);
+          } else if (cdpMethod === 'Target.targetInfoChanged') {
+            const targetUrl = cdpParams.targetInfo && cdpParams.targetInfo.url;
+            if (targetUrl && !isBlankOrConnectUrl(targetUrl))
+              this._markTabNavigated(tabId, String(targetUrl));
+          } else if (cdpMethod === 'DOM.documentUpdated') {
+            const knownUrl = this.tabUrls.get(tabId);
+            if (knownUrl && !isBlankOrConnectUrl(knownUrl))
+              this._markTabNavigated(tabId, knownUrl);
+          }
+        }
         break;
       }
       case 'chrome.tabs.onRemoved': {
         const removedId = params[0];
         this.owned.delete(removedId);
+        this.knownTabs.delete(removedId);
+        this.tabUrls.delete(removedId);
+        this.navigatedTabs.delete(removedId);
         this.attachedTabs.delete(removedId);
+        this.pendingAttachTabs.delete(removedId);
         this.idleDetached.delete(removedId);
+        this.failedAttachTabs.delete(removedId);
         if (this.initialBlankTabId === removedId)
           this.initialBlankTabId = null;
+        this.resetIdleTimer();
         break;
       }
       case 'chrome.debugger.onDetach': {
@@ -304,7 +465,9 @@ class ExtensionSession {
         const reason = params[1];
         if (source && source.tabId !== undefined && reason !== 'idle') {
           this.attachedTabs.delete(source.tabId);
+          this.pendingAttachTabs.delete(source.tabId);
           this.idleDetached.delete(source.tabId);
+          this.failedAttachTabs.delete(source.tabId);
         }
         break;
       }
@@ -320,8 +483,12 @@ class ExtensionSession {
       this.idleTimer = null;
     }
     sessions.delete(this);
+    this.knownTabs.clear();
     this.attachedTabs.clear();
+    this.pendingAttachTabs.clear();
     this.idleDetached.clear();
+    this.failedAttachTabs.clear();
+    this.inflightCommands.clear();
     for (const set of this.attachWaiters.values()) {
       for (const resolve of set)
         resolve(false);
@@ -330,6 +497,8 @@ class ExtensionSession {
     for (const resolve of this.requests.values())
       resolve(undefined);
     this.requests.clear();
+    if (sessions.size === 0)
+      notifyStatus({ disconnected: true });
   }
 
   request(method, params) {
@@ -363,33 +532,69 @@ class ExtensionSession {
       this.idleTimer = null;
     }
     this.attachedTabs.clear();
+    this.pendingAttachTabs.clear();
     this.idleDetached.clear();
-    const tabIds = [...this.owned];
-    const replies = await Promise.all(tabIds.map(tabId => this.request('chrome.tabs.remove', [tabId])));
-    const closed = replies.filter(r => r && !r.error).length;
+    this.failedAttachTabs.clear();
+    const attempted = [...this.owned];
+    const closedIds = [];
+    const failedIds = [];
+    const replies = await Promise.all(
+      attempted.map(async tabId => ({ tabId, reply: await this.request('chrome.tabs.remove', [tabId]) }))
+    );
+    for (const { tabId, reply } of replies) {
+      if (reply && !reply.error) {
+        closedIds.push(tabId);
+        this.owned.delete(tabId);
+        this.knownTabs.delete(tabId);
+      } else {
+        failedIds.push(tabId);
+      }
+    }
     if (this.isOpen())
       this.socket.close(1000, 'browser_close');
     await Promise.race([this.closed, new Promise(resolve => setTimeout(resolve, REQUEST_TIMEOUT_MS))]);
     // Let the relay finish resetting so the next tool call reconnects cleanly.
     await new Promise(resolve => setTimeout(resolve, 150));
-    return closed;
+    return {
+      closed: closedIds.length,
+      attempted,
+      closedIds,
+      failedIds,
+    };
   }
 }
 
 async function closeAgentTabs() {
   const live = [...sessions];
-  let closed = 0;
-  for (const session of live)
-    closed += await session.closeTabs();
-  return { closed, connected: live.length > 0 };
+  const attempted = [];
+  const closedIds = [];
+  const failedIds = [];
+  for (const session of live) {
+    const res = await session.closeTabs();
+    attempted.push(...res.attempted);
+    closedIds.push(...res.closedIds);
+    failedIds.push(...res.failedIds);
+  }
+  return {
+    closed: closedIds.length,
+    attempted,
+    closedIds,
+    failedIds,
+    connected: live.length > 0,
+  };
 }
 
 async function reattachAgentTabs() {
   const live = [...sessions];
   let reattached = 0;
-  for (const session of live)
+  const failed = [];
+  const pending = [];
+  for (const session of live) {
     reattached += await session.reattachAllIdle();
-  return { reattached, connected: live.length > 0 };
+    failed.push(...session.failedAttachTabs);
+    pending.push(...session.idleDetached.keys());
+  }
+  return { reattached, failed, pending, connected: live.length > 0 };
 }
 
 function installSocketHook() {

@@ -62,7 +62,7 @@ Warn the user briefly if any profile still needs the Playwright Extension or pai
 This installs Patchright 1.64.3 and Playwright MCP 0.0.85, stages `~/.local/share/mac-control-lanes/current`, writes launchers in `~/.local/share/mac-control-lanes/bin/`, merges MCP registrations for detected clients (with mode-`0600` backups in `~/.config/mac-control-lanes/backups/`), installs the launchd auto-updater (`com.mac-control-lanes.autoupdate`), bootstraps Chrome profiles, and runs `./doctor.sh`. Pass `--no-auto-update` only if the user opted out.
 
 Fix failures yourself where possible:
-- **Peekaboo bridge socket missing:** run `open -g -a "$HOME/.local/share/mac-control-lanes/peekaboo-4.9.10/Peekaboo.app"` and re-run `./doctor.sh`.
+- **Peekaboo bridge not running:** lanes start it automatically; otherwise run `open -g -a Peekaboo` and re-run `./doctor.sh`.
 - **Automated Chrome pairing failed for `<id>`:** retry once with `"$HOME/.local/share/mac-control-lanes/bin/bootstrap-chrome" <id>`. If the extension itself is missing, ask the user to install the Playwright Extension in that profile from the Chrome Web Store (`https://chromewebstore.google.com/detail/mmlmfjhmonkocbjadbfplnigmagldckm`); pairing then happens automatically (the lane reads the token from Chrome when it starts, or run `"$HOME/.local/share/mac-control-lanes/bin/pair-chrome" <id>`).
 - **Nonstandard MCP client path:** add it under `[client_paths]` in `~/.config/mac-control-lanes/config.toml` and re-run `./install.sh --skip-chrome-bootstrap`.
 

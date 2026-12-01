@@ -89,6 +89,20 @@ def press_key(pid, chord, window_id=None, sock_path=None):
     return _request(req, timeout=5.0, sock_path=sock_path)
 
 
+def process_start_time(pid):
+    """Best-effort process start timestamp string for PID reuse detection, or None."""
+    try:
+        out = subprocess.check_output(
+            ["/bin/ps", "-p", str(int(pid)), "-o", "lstart="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
 def is_electron_or_chromium_pid(pid):
     """Best-effort check whether a PID belongs to an Electron or Chromium-based app."""
     try:

@@ -20,6 +20,20 @@ def current_extension_token(profile_dir):
         return None
 
 
+def bridge_accepts(path):
+    if not path.is_socket():
+        return False
+    import socket as _socket
+
+    try:
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect(str(path))
+        return True
+    except OSError:
+        return False
+
+
 def python(script):
     return [sys.executable, "-E", "-s", "-B", str(SRC / script)]
 
@@ -42,7 +56,7 @@ def run_pruner(*args):
 
 def run(kind, args):
     os.umask(0o077)
-    cfg = load()
+    cfg = load(strict=False)  # an invalid entry for another lane must not stop this one
     paths = resolved_paths(cfg)
     os.environ["MCL_REPO"] = cfg.get("repo", DEFAULT_REPO)
     os.environ["MCL_DATA_DIR"] = str(DATA)
@@ -61,17 +75,19 @@ def run(kind, args):
         command = python("ssh-mcp-client.py") + [remote["ssh_host"], remote_bin, *args[2:]]
     elif kind == "desktop" and not args:
         socket = Path.home() / "Library/Application Support/Peekaboo/bridge.sock"
-        if not socket.is_socket():
-            subprocess.run(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=True)
+        if not bridge_accepts(socket):
+            # Missing or stale (no listener, e.g. after a crash): start the bridge app in the background.
+            subprocess.run(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             deadline = time.monotonic() + 8
-            while not socket.is_socket() and time.monotonic() < deadline:
+            while not bridge_accepts(socket) and time.monotonic() < deadline:
                 time.sleep(0.2)
-            if not socket.is_socket():
-                raise ValueError("Peekaboo bridge did not start. Open the installed app and check its permissions")
         run_pruner("peekaboo")
+        # With a live bridge, pin it; otherwise let the CLI pick the bridge once it is up or fall back
+        # to Peekaboo's on-demand daemon, instead of failing the whole lane at login.
+        bridge = ["--bridge-socket", str(socket)] if bridge_accepts(socket) else []
         child = [
-            str(paths["peekaboo_cli"]), "mcp",
-            "--bridge-socket", str(socket),
+            str(paths["peekaboo_cli"]), "mcp", *bridge,
             "--allow-foreground", "--allow-temporary-clipboard",
         ]
         command = python("serialized-mcp.py") + ["peekaboo", "--peekaboo", "--", *child]

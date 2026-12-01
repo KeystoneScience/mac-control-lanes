@@ -40,6 +40,10 @@ import threading
 import time
 import urllib.parse
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 try:
     import helper_client
 except Exception:
@@ -170,11 +174,53 @@ WINDOW_CLOSED_ERROR_MARKERS = (
     "exact window changed before completion validation",
     "Click did not return a confirmed outcome",
 )
+NO_WINDOWS_RE = re.compile(r"\bno windows\b|\b0 windows\b|windows\s*\(0\)", re.I)
+HELPER_FALLBACK_NOT_DELIVERED_RE = re.compile(
+    r"element not found|could not find element|target element not found|no matching element"
+    r"|window not found|no matching window|no ax tree|no accessibility tree|app has no ax"
+    r"|accessibility tree is empty|ax tree unavailable|accessibility unavailable|no ui elements found"
+    r"|background delivery refused|refused before dispatch|background input (?:is )?refused"
+    r"|background (?:click|type|typing|key|press) (?:is )?refused|requires foreground"
+    r"|not supported in background|cannot deliver in background|background mode refused"
+    # Peekaboo 4.9.x pre-dispatch refusals (the Electron/hidden-AX-tree cases the helper exists for):
+    r"|no pressable accessibility element was found"
+    r"|execution policy refused '?[a-z_]+'? before dispatch"
+    r"|require[sd]? explicit foreground consent",
+    re.I,
+)
+HELPER_FALLBACK_UNCERTAIN_RE = re.compile(
+    r"did not return a confirmed outcome|trustworthy exact target receipt"
+    r"|final target identity validation failed|exact window changed before completion validation"
+    r"|timed?\s*out|timeout|uncertain outcome",
+    re.I,
+)
+ALLOWED_GLOBAL_COORD_SPACES = frozenset((
+    "screen",
+    "global",
+    "screen_points",
+    "global_points",
+    "points",
+    "display",
+    "display_points",
+))
+TYPE_FALLBACK_ALLOWED_KEYS = frozenset((
+    "text",
+    "pid",
+    "window_id",
+    "app",
+    "app_target",
+    "snapshot",
+    "snapshot_id",
+    "foreground",
+    "background",
+))
+HELPER_AX_CACHE_TTL = 600.0
+MAX_TRACKED_SNAPSHOTS = 256
 session_snapshots = {}    # snapshot_id -> pid (int), background per-app lock tracking
 snapshot_windows = {}     # snapshot_id -> (pid, window_id) for post-click re-observation
-current_snapshots = set() # snapshot_ids issued by the current Peekaboo backend generation
-expired_snapshots = set() # snapshot_ids from before a Peekaboo idle stop / restart
-helper_ax_pids = set()    # PIDs for which Lanes Helper already enabled AXManualAccessibility
+current_snapshots = {}    # ordered dict of snapshot_ids issued by current Peekaboo generation (capped at 256)
+expired_snapshots = {}    # ordered dict of snapshot_ids from before a Peekaboo idle stop / restart (capped at 256)
+helper_ax_pids = {}       # pid -> (process_start_time, cached_at_monotonic)
 had_idle_stop = False
 ELEMENTS_FOUND_RE = re.compile(r"Elements found:\s*(\d+)")
 
@@ -268,16 +314,17 @@ def maybe_annotate_challenge(tool_name, response_line):
         if not found:
             return response_line
         kind, site = found
-        notify_human_challenge(kind, site)
+        notified = notify_human_challenge(kind, site)
+        notify_suffix = " (user notified in background)" if notified else ""
         if kind == "2FA / verification code":
             notice = (
-                f"[agent-control] {kind} detected on {site} (user notified in background). "
+                f"[agent-control] {kind} detected on {site}{notify_suffix}. "
                 "Fetch the code via ~/plugins/imessage-agent (if present), Messages via peekaboo, or email tools, "
                 "enter it, and close what you opened. If no code arrives, note it and continue the rest of the task."
             )
         else:
             notice = (
-                f"[agent-control] {kind} detected on {site} (user notified in background). "
+                f"[agent-control] {kind} detected on {site}{notify_suffix}. "
                 "If your provider allows it, solve CAPTCHAs. Otherwise note it and continue the rest of the task."
             )
         content.append({"type": "text", "text": notice})
@@ -357,9 +404,10 @@ def maybe_annotate_tcc(tool_name, response_line):
         detail = detect_tcc_prompt(combined)
         if not detail:
             return response_line
-        notify_tcc_prompt(detail)
+        notified = notify_tcc_prompt(detail)
+        notify_suffix = " (user notified in background)" if notified else ""
         notice = (
-            "[agent-control] macOS privacy (TCC) prompt detected (user notified in background). "
+            f"[agent-control] macOS privacy (TCC) prompt detected{notify_suffix}. "
             "Click Allow for trusted apps (lean toward allowing). "
             "If the app looks unknown or suspicious, leave the prompt, note it for the user, and continue the rest of the task."
         )
@@ -369,7 +417,25 @@ def maybe_annotate_tcc(tool_name, response_line):
         return response_line
 
 
-def maybe_annotate_window_closed(proc, message, response_line):
+def _classify_window_reobs(reobs_msg, wid):
+    """Return 'present', 'absent', or 'unknown' from a window(action=list) MCP response."""
+    if not isinstance(reobs_msg, dict) or "error" in reobs_msg:
+        return "unknown"
+    reobs_res = reobs_msg.get("result")
+    if not isinstance(reobs_res, dict) or reobs_res.get("isError"):
+        return "unknown"
+    reobs_txt = "\n".join(
+        item.get("text", "") for item in (reobs_res.get("content") or [])
+        if isinstance(item, dict) and item.get("type") == "text"
+    )
+    if f"[ID: {wid}," in reobs_txt or re.search(rf"\[ID:\s*{wid}\b", reobs_txt):
+        return "present"
+    if "[ID:" in reobs_txt or NO_WINDOWS_RE.search(reobs_txt):
+        return "absent"
+    return "unknown"
+
+
+def maybe_annotate_window_closed(proc, gen, message, response_line):
     if not peekaboo_mode:
         return response_line
     params = message.get("params") or {}
@@ -414,18 +480,19 @@ def maybe_annotate_window_closed(proc, message, response_line):
                 "arguments": {"action": "list", "app": f"PID:{pid}"},
             },
         })
-        reobs_raw = send_and_wait(proc, reobs_id, reobs_req, timeout=5.0)
+        reobs_raw = send_and_wait(proc, gen, reobs_id, reobs_req, timeout=5.0)
         reobs_msg = json.loads(reobs_raw)
-        reobs_res = reobs_msg.get("result") or {}
-        reobs_txt = "\n".join(
-            item.get("text", "") for item in (reobs_res.get("content") or [])
-            if isinstance(item, dict) and item.get("type") == "text"
-        )
-        window_still_present = (not reobs_res.get("isError")) and (f"[ID: {wid}," in reobs_txt)
-        if not window_still_present:
+        state = _classify_window_reobs(reobs_msg, wid)
+        if state == "absent":
             content.append({
                 "type": "text",
                 "text": "[agent-control] The window closed after the click — likely succeeded; verify before retrying.",
+            })
+            return encode(reply)
+        if state == "unknown":
+            content.append({
+                "type": "text",
+                "text": "[agent-control] Window state after click is unknown (re-observation failed or unparseable); verify with see/inspect_ui before retrying.",
             })
             return encode(reply)
     except Exception:
@@ -473,6 +540,41 @@ def _parse_coords_arg(raw):
     return None
 
 
+def _is_helper_ax_cached(pid):
+    now = time.monotonic()
+    with backend_lock:
+        entry = helper_ax_pids.get(pid)
+    if entry is None:
+        return False
+    cached_start, cached_at = entry
+    if (now - cached_at) >= HELPER_AX_CACHE_TTL:
+        with backend_lock:
+            helper_ax_pids.pop(pid, None)
+        return False
+    if cached_start is not None and helper_client is not None and hasattr(helper_client, "process_start_time"):
+        current_start = helper_client.process_start_time(pid)
+        if current_start is not None and current_start != cached_start:
+            with backend_lock:
+                helper_ax_pids.pop(pid, None)
+            return False
+    return True
+
+
+def _cache_helper_ax(pid):
+    start_time = None
+    if helper_client is not None and hasattr(helper_client, "process_start_time"):
+        start_time = helper_client.process_start_time(pid)
+    now = time.monotonic()
+    with backend_lock:
+        helper_ax_pids[pid] = (start_time, now)
+        if len(helper_ax_pids) > 128:
+            expired = [p for p, (_, ts) in helper_ax_pids.items() if (now - ts) >= HELPER_AX_CACHE_TTL]
+            for p in expired:
+                helper_ax_pids.pop(p, None)
+            while len(helper_ax_pids) > 128:
+                helper_ax_pids.pop(next(iter(helper_ax_pids)))
+
+
 def maybe_enable_electron_ax(message, app_pid):
     """Enable AXManualAccessibility + AXEnhancedUserInterface via Lanes Helper for Electron/Chromium apps."""
     if not peekaboo_mode or helper_client is None:
@@ -487,15 +589,13 @@ def maybe_enable_electron_ax(message, app_pid):
     pid, _ = _resolve_helper_pid_and_window(message, app_pid)
     if pid is None:
         return
-    with backend_lock:
-        if pid in helper_ax_pids:
-            return
+    if _is_helper_ax_cached(pid):
+        return
     if not helper_client.is_electron_or_chromium_pid(pid):
         return
     res = helper_client.enable_ax(pid)
-    if res and res.get("ok"):
-        with backend_lock:
-            helper_ax_pids.add(pid)
+    if isinstance(res, dict) and res.get("ok") is True:
+        _cache_helper_ax(pid)
 
 
 def maybe_enable_sparse_ax_after_inspect(message, response_line, app_pid):
@@ -511,9 +611,8 @@ def maybe_enable_sparse_ax_after_inspect(message, response_line, app_pid):
     pid, _ = _resolve_helper_pid_and_window(message, app_pid)
     if pid is None:
         return
-    with backend_lock:
-        if pid in helper_ax_pids:
-            return
+    if _is_helper_ax_cached(pid):
+        return
     try:
         reply = json.loads(response_line)
         result = reply.get("result")
@@ -526,16 +625,50 @@ def maybe_enable_sparse_ax_after_inspect(message, response_line, app_pid):
         m = ELEMENTS_FOUND_RE.search(combined)
         if m and int(m.group(1)) <= 15:
             res = helper_client.enable_ax(pid)
-            if res and res.get("ok"):
-                with backend_lock:
-                    helper_ax_pids.add(pid)
+            if isinstance(res, dict) and res.get("ok") is True:
+                _cache_helper_ax(pid)
     except Exception:
         pass
 
 
+def _is_global_screen_point_coords(args):
+    """Return True only if coordinates (when present) are in global screen points."""
+    for flag in ("normalized", "relative", "window_relative", "image_coords"):
+        if args.get(flag) is True:
+            return False
+    for key in ("coordinate_space", "coord_space", "coords_space", "space", "units"):
+        val = args.get(key)
+        if val is not None:
+            if not isinstance(val, str) or val.strip().lower() not in ALLOWED_GLOBAL_COORD_SPACES:
+                return False
+    raw_coords = args.get("coords")
+    if isinstance(raw_coords, dict):
+        if raw_coords.get("normalized") is True or raw_coords.get("relative") is True:
+            return False
+        for key in ("coordinate_space", "coord_space", "space", "units"):
+            val = raw_coords.get(key)
+            if val is not None:
+                if not isinstance(val, str) or val.strip().lower() not in ALLOWED_GLOBAL_COORD_SPACES:
+                    return False
+    return True
+
+
+def _proves_input_not_delivered(result, combined_text):
+    """Return True only when backend evidence proves input was NOT delivered before dispatch."""
+    meta = result.get("_meta")
+    if isinstance(meta, dict):
+        if meta.get("input_delivered") is True or meta.get("dispatched") is True:
+            return False
+        if meta.get("input_delivered") is False or meta.get("dispatched") is False:
+            return True
+    if HELPER_FALLBACK_UNCERTAIN_RE.search(combined_text):
+        return False
+    return bool(HELPER_FALLBACK_NOT_DELIVERED_RE.search(combined_text))
+
+
 def maybe_helper_background_fallback(message, response_line, app_pid):
-    """Fall back to Lanes Helper for refused background type/key/click when available and trusted."""
-    if not peekaboo_mode or helper_client is None:
+    """Fall back to Lanes Helper only when backend proves input was NOT delivered and args match exactly."""
+    if not peekaboo_mode:
         return response_line
     params = message.get("params") or {}
     tool_name = params.get("name")
@@ -549,6 +682,24 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
         result = reply.get("result")
         if not isinstance(result, dict) or not result.get("isError"):
             return response_line
+        content = result.get("content")
+        combined = "\n".join(
+            item.get("text", "") for item in (content or [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        if not _proves_input_not_delivered(result, combined):
+            # #1: Never retry unknown outcomes; return original result + short re-observe note.
+            if isinstance(content, list):
+                content.append({
+                    "type": "text",
+                    "text": "[agent-control] Input outcome is uncertain; did not retry via helper. Re-observe with see/inspect_ui before acting again.",
+                })
+                return encode(reply)
+            return response_line
+
+        if helper_client is None:
+            return response_line
+
         pid, wid = _resolve_helper_pid_and_window(message, app_pid)
         if pid is None:
             return response_line
@@ -557,12 +708,18 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
             text = args.get("text")
             if not isinstance(text, str) or not text:
                 return response_line
-            coords = _parse_coords_arg(args.get("coords"))
-            if coords and wid is not None:
-                c_res = helper_client.click(pid, wid, coords[0], coords[1])
-                if not (c_res and c_res.get("ok")):
+            # #2: Never turn a focus-only/targeted/editing type into a click or partial helper type.
+            for k, v in args.items():
+                if k not in TYPE_FALLBACK_ALLOWED_KEYS and k != "clear" and not k.startswith("_") and v not in (None, False, "", []):
                     return response_line
-                time.sleep(0.05)
+            if args.get("clear") is True:
+                # Replace the field: select all in the targeted window, then type over the selection.
+                if wid is None:
+                    return response_line
+                k_res = helper_client.press_key(pid, "cmd+a", window_id=wid)
+                if not (k_res and k_res.get("ok")):
+                    return response_line
+                time.sleep(0.03)
             t_res = helper_client.type_text(pid, text, window_id=wid)
             if t_res and t_res.get("ok"):
                 typed = t_res.get("typed", len(text))
@@ -586,6 +743,11 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
             key = args.get("key")
             if not isinstance(key, str) or not key.strip():
                 return response_line
+            if (args.get("count") not in (None, 1)) or (args.get("repeat") not in (None, 1)):
+                return response_line
+            for unsupported in ("coords", "on", "query", "element", "element_id", "hold", "duration"):
+                if args.get(unsupported) not in (None, False, ""):
+                    return response_line
             mods = args.get("modifiers")
             chord_parts = []
             if isinstance(mods, list):
@@ -613,6 +775,11 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
             return response_line
 
         if tool_name == "click":
+            if not _is_global_screen_point_coords(args):
+                return response_line
+            for unsupported in ("on", "query", "element", "element_id", "label", "role", "selector", "modifiers", "hold", "duration"):
+                if args.get(unsupported) not in (None, False, "", []):
+                    return response_line
             coords = _parse_coords_arg(args.get("coords"))
             if not coords or wid is None:
                 return response_line
@@ -726,10 +893,20 @@ class LockTimeoutError(RuntimeError):
 
 
 def lock_wait_timeout():
-    try:
-        return max(0.1, float(os.environ.get("AGENT_LOCK_WAIT_TIMEOUT", str(DEFAULT_LOCK_WAIT_TIMEOUT))))
-    except ValueError:
-        return DEFAULT_LOCK_WAIT_TIMEOUT
+    env_keys = []
+    if chrome:
+        env_keys.append("AGENT_CHROME_LOCK_TIMEOUT")
+    elif peekaboo_mode:
+        env_keys.append("AGENT_PEEKABOO_LOCK_TIMEOUT")
+    env_keys.extend(("AGENT_MCP_LOCK_TIMEOUT", "AGENT_LOCK_WAIT_TIMEOUT"))
+    for key in env_keys:
+        raw = os.environ.get(key)
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(0.1, float(raw))
+            except ValueError:
+                pass
+    return DEFAULT_LOCK_WAIT_TIMEOUT
 
 
 def lock_label(app_pid=None):
@@ -741,10 +918,33 @@ def lock_label(app_pid=None):
     return f"lane {lock_name}"
 
 
-def acquire_flock(fd, mode, label):
-    timeout = lock_wait_timeout()
+def _effective_deadline(deadline):
+    with backend_lock:
+        ed = eof_deadline
+    if ed is not None:
+        return min(deadline, ed)
+    return deadline
+
+
+def acquire_session_lock(deadline, timeout_total, label):
+    while True:
+        eff_deadline = _effective_deadline(deadline)
+        now = time.monotonic()
+        if shutting_down:
+            raise RuntimeError("serializer is shutting down")
+        rem = eff_deadline - now
+        if rem <= 0:
+            raise LockTimeoutError(
+                f"{label} busy with another call in this session, retrying timed out after {timeout_total:.1f}s"
+            )
+        if session_call_lock.acquire(timeout=min(0.1, rem)):
+            return
+
+
+def acquire_flock(fd, mode, label, deadline=None, timeout_total=None):
+    timeout = timeout_total if timeout_total is not None else lock_wait_timeout()
     start = time.monotonic()
-    deadline = start + timeout
+    base_deadline = deadline if deadline is not None else (start + timeout)
     warned_at = 0.0
     delay = 0.02
     while True:
@@ -754,9 +954,10 @@ def acquire_flock(fd, mode, label):
         except BlockingIOError:
             pass
         now = time.monotonic()
+        eff_deadline = _effective_deadline(base_deadline)
         if shutting_down:
             raise RuntimeError("serializer is shutting down")
-        if now >= deadline:
+        if now >= eff_deadline:
             raise LockTimeoutError(
                 f"{label} busy with exclusive op, retrying timed out after {timeout:.1f}s"
             )
@@ -767,7 +968,7 @@ def acquire_flock(fd, mode, label):
                 sys.stderr.flush()
             except Exception:
                 pass
-        time.sleep(min(delay, max(0.005, deadline - now)))
+        time.sleep(min(delay, max(0.005, eff_deadline - now)))
         delay = min(0.1, delay * 1.5)
 
 
@@ -829,6 +1030,10 @@ def classify_peekaboo_call(message):
         if args.get("web_focus") is True:
             return (fcntl.LOCK_EX, None, None)
         pid = parse_pid_target(args.get("app_target"))
+        if pid is None and name == "verify_state":
+            raw_pid = args.get("pid")
+            if type(raw_pid) is int and raw_pid > 0:
+                pid = raw_pid
         wid = args.get("window_id")
         if pid is not None and type(wid) is int and wid > 0:
             return (fcntl.LOCK_SH, pid, fcntl.LOCK_SH)
@@ -883,8 +1088,11 @@ def record_snapshot_pid(message, response_line, fallback_pid):
         )
         with backend_lock:
             for sid in sids:
-                current_snapshots.add(sid)
-                expired_snapshots.discard(sid)
+                current_snapshots.pop(sid, None)
+                current_snapshots[sid] = True
+                while len(current_snapshots) > MAX_TRACKED_SNAPSHOTS:
+                    current_snapshots.pop(next(iter(current_snapshots)))
+                expired_snapshots.pop(sid, None)
                 if pid is not None and wid is not None:
                     snapshot_windows[sid] = (pid, wid)
                     while len(snapshot_windows) > 64:
@@ -953,8 +1161,72 @@ def encode(message):
 
 
 def tools_signature(tools_result):
-    names = sorted(tool.get("name", "") for tool in (tools_result or {}).get("tools", []))
-    return json.dumps(names)
+    tools = (tools_result or {}).get("tools") or []
+    canonical = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        canonical.append({
+            "name": tool.get("name", ""),
+            "description": tool.get("description", ""),
+            "inputSchema": tool.get("inputSchema"),
+        })
+    canonical.sort(key=lambda t: (str(t.get("name", "")), json.dumps(t, sort_keys=True, separators=(",", ":"))))
+    return json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+
+
+def is_valid_jsonrpc_id(value):
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def jsonrpc_error(message_id, code, message):
+    return encode({"jsonrpc": "2.0", "id": message_id, "error": {"code": code, "message": message}})
+
+
+def validate_incoming_message(raw_line):
+    """Validate incoming client JSON-RPC line. Returns (message_dict, error_bytes)."""
+    if not raw_line or not raw_line.strip():
+        return None, None
+    try:
+        message = json.loads(raw_line)
+    except Exception:
+        return None, jsonrpc_error(None, -32700, "Parse error")
+    if not isinstance(message, dict):
+        return None, jsonrpc_error(None, -32600, "Invalid Request: message must be a JSON object")
+    if message.get("jsonrpc") != "2.0":
+        raw_id = message.get("id")
+        return None, jsonrpc_error(raw_id if is_valid_jsonrpc_id(raw_id) else None, -32600, "Invalid Request: jsonrpc must be '2.0'")
+    has_id = "id" in message
+    req_id = message.get("id")
+    if has_id and not is_valid_jsonrpc_id(req_id):
+        return None, jsonrpc_error(None, -32600, "Invalid Request: id must be a string, integer, or null")
+    if "method" in message:
+        method = message.get("method")
+        if not isinstance(method, str) or not method:
+            return None, jsonrpc_error(req_id if has_id else None, -32600, "Invalid Request: method must be a non-empty string")
+        params = message.get("params")
+        if "params" in message and params is not None and not isinstance(params, (dict, list)):
+            return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: expected object or array")
+        if method == "initialize":
+            if params is not None and not isinstance(params, dict):
+                return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: initialize params must be an object")
+        elif method == "tools/list":
+            if params is not None and not isinstance(params, dict):
+                return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: tools/list params must be an object")
+            if isinstance(params, dict) and "cursor" in params and params["cursor"] is not None and not isinstance(params["cursor"], str):
+                return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: cursor must be a string")
+        elif method == "tools/call":
+            if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not params.get("name"):
+                return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: tools/call requires a string name")
+            if "arguments" in params and params["arguments"] is not None and not isinstance(params["arguments"], dict):
+                return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: tools/call arguments must be an object")
+        elif method == "ping":
+            if params is not None and not isinstance(params, dict):
+                return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: ping params must be an object")
+    else:
+        if not has_id or ("result" not in message and "error" not in message):
+            return None, jsonrpc_error(req_id if has_id else None, -32600, "Invalid Request: missing method or response fields")
+    return message, None
 
 
 def compute_fingerprint():
@@ -995,6 +1267,30 @@ def compute_fingerprint():
     return hashlib.sha256(raw).hexdigest()
 
 
+def cached_entry_for_protocol(cache_data, req_proto):
+    """Return (init_dict, tools_dict) matching req_proto, or (None, None)."""
+    if not isinstance(cache_data, dict):
+        return None, None
+    top_init = cache_data.get("initialize")
+    top_tools = cache_data.get("tools")
+    if not req_proto:
+        if isinstance(top_init, dict) and isinstance(top_tools, dict):
+            return top_init, top_tools
+        return None, None
+    cached_req = cache_data.get("requested_protocol_version")
+    if cached_req == req_proto and isinstance(top_init, dict) and isinstance(top_tools, dict):
+        return top_init, top_tools
+    by_proto = cache_data.get("by_protocol_version")
+    if isinstance(by_proto, dict) and req_proto in by_proto:
+        entry = by_proto[req_proto]
+        if isinstance(entry, dict) and isinstance(entry.get("initialize"), dict) and isinstance(entry.get("tools"), dict):
+            return entry["initialize"], entry["tools"]
+    if cached_req is None and isinstance(top_init, dict) and isinstance(top_tools, dict):
+        if top_init.get("protocolVersion") == req_proto:
+            return top_init, top_tools
+    return None, None
+
+
 def load_cache():
     try:
         with open(cache_path, "r") as handle:
@@ -1012,15 +1308,47 @@ def load_cache():
     return None
 
 
-def save_cache(init_result, tools_result):
+def prune_legacy_cache_files():
+    """Remove obsolete same-lane digest cache files older than 7 days."""
+    prefix = f"{safe_lock}-{mode_tag}-"
+    cutoff = time.time() - (7 * 86400)
+    try:
+        for entry in os.scandir(cache_root):
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if entry.path == cache_path:
+                continue
+            if entry.name.startswith(prefix) and entry.name.endswith(".json"):
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def save_cache(init_result, tools_result, req_proto=None):
     global cache
     if not isinstance(init_result, dict) or not isinstance(tools_result, dict):
         return
+    if not isinstance(req_proto, str) or not req_proto:
+        req_proto = (client_init_params or {}).get("protocolVersion") if isinstance(client_init_params, dict) else None
+    if not isinstance(req_proto, str) or not req_proto:
+        req_proto = init_result.get("protocolVersion")
+    by_proto = copy.deepcopy((cache or {}).get("by_protocol_version") or {})
+    if isinstance(req_proto, str) and req_proto:
+        by_proto[req_proto] = {
+            "initialize": copy.deepcopy(init_result),
+            "tools": copy.deepcopy(tools_result),
+        }
     data = {
         "version": CACHE_VERSION,
         "fingerprint": current_fingerprint,
         "initialize": copy.deepcopy(init_result),
         "tools": copy.deepcopy(tools_result),
+        "requested_protocol_version": req_proto,
+        "by_protocol_version": by_proto,
         "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     cache = data
@@ -1031,6 +1359,7 @@ def save_cache(init_result, tools_result):
             json.dump(data, handle, separators=(",", ":"))
         os.chmod(temp, 0o600)
         os.replace(temp, cache_path)
+        prune_legacy_cache_files()
     except OSError:
         try:
             os.unlink(temp)
@@ -1046,13 +1375,17 @@ def add_instructions(line):
         result = message["result"]
     except Exception:
         return line
+    if isinstance(result, dict):
+        tools_cap = result.setdefault("capabilities", {}).setdefault("tools", {})
+        if isinstance(tools_cap, dict):
+            tools_cap["listChanged"] = True
     existing = result.get("instructions")
     if chrome:
         instructions = chrome_instructions()
     elif peekaboo_mode:
         instructions = peekaboo_instructions()
     else:
-        return line
+        return encode(message)
     result["instructions"] = f"{existing}\n\n{instructions}" if existing else instructions
     return encode(message)
 
@@ -1268,61 +1601,95 @@ def profile_auth_response(request_id, arguments):
     )
 
 
-def register_response(request_id):
+def register_response(gen, request_id):
     event = threading.Event()
     with pending_lock:
-        pending[request_id] = [event, None]
+        pending[(gen, request_id)] = [event, None]
     return event
 
 
-def wait_for_response(request_id, event, proc, timeout=None):
+def wait_for_response(gen, request_id, event, proc, timeout=None):
     deadline = (time.monotonic() + timeout) if timeout is not None else None
+    key = (gen, request_id)
     while not event.wait(0.2):
-        if proc.poll() is not None:
+        with backend_lock:
+            is_retired = gen in retired_gens
+        if proc.poll() is not None or is_retired:
             with pending_lock:
-                entry = pending.pop(request_id, None)
+                entry = pending.pop(key, None)
             if entry is not None and entry[1] is not None:
                 return entry[1]
             raise RuntimeError("MCP child exited before completing the request")
         if deadline is not None and time.monotonic() >= deadline:
             with pending_lock:
-                pending.pop(request_id, None)
+                pending.pop(key, None)
             raise RuntimeError("Timed out waiting for MCP child response")
     with pending_lock:
-        entry = pending.pop(request_id, None)
+        entry = pending.pop(key, None)
     if entry is None or entry[1] is None:
         raise RuntimeError("MCP child exited before completing the request")
     return entry[1]
 
 
+def reap_proc_once(proc):
+    """Ensure a Popen has its stdin closed and is reaped with bounded terminate->kill at most once."""
+    if proc is None:
+        return
+    proc_key = id(proc)
+    with backend_lock:
+        if proc_key in reaped_procs:
+            return
+        reaped_procs.add(proc_key)
+        if len(reaped_procs) > 64:
+            reaped_procs.clear()
+            reaped_procs.add(proc_key)
+    terminate_proc_cleanly(proc)
+
+
 def read_child(gen, proc):
     try:
         for line in proc.stdout:
+            with backend_lock:
+                is_retired = (gen in retired_gens) or (child is not proc)
+            if is_retired:
+                continue
             try:
                 message = json.loads(line)
             except Exception:
                 write_line(line)
                 continue
-            request_id = message.get("id") if isinstance(message, dict) else None
-            with pending_lock:
-                waiter = pending.get(request_id)
-                if waiter is not None:
-                    waiter[1] = line
-                    waiter[0].set()
-                    continue
-            # Unsolicited notification from the backend (e.g. notifications/tools/list_changed)
+            if not isinstance(message, dict):
+                continue
+            has_id = "id" in message
+            is_response = has_id and ("method" not in message)
+            if is_response:
+                request_id = message.get("id")
+                if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
+                    with pending_lock:
+                        waiter = pending.get((gen, request_id))
+                        if waiter is not None:
+                            waiter[1] = line
+                            waiter[0].set()
+                            continue
+                    # Never forward internal proxy handshake/reobs replies to the client.
+                    if isinstance(request_id, str) and request_id.startswith(("__ser_init_", "__ser_tools_", "__ser_reobs_")):
+                        continue
+            # Unsolicited notification or backend->client request (has "method").
             write_line(line)
     except Exception:
         pass
     finally:
-        # Wake any requests still waiting on this child.
+        # Wake ONLY requests waiting on this generation.
         with pending_lock:
-            for waiter in pending.values():
-                if waiter[1] is None:
+            for (w_gen, _), waiter in list(pending.items()):
+                if w_gen == gen and waiter[1] is None:
                     waiter[0].set()
         with backend_lock:
+            retired_gens.add(gen)
             if child is proc:
                 mark_child_stopped_locked(for_idle=False)
+        # Always close stdin and reap half-closed or exiting child.
+        reap_proc_once(proc)
 
 
 def mark_child_stopped_locked(for_idle=False):
@@ -1333,10 +1700,14 @@ def mark_child_stopped_locked(for_idle=False):
     chrome_connected = False
     chrome_idle_detached = False
     if peekaboo_mode and (for_idle or current_snapshots or session_snapshots):
-        expired_snapshots.update(current_snapshots)
-        expired_snapshots.update(session_snapshots.keys())
-        while len(expired_snapshots) > 256:
-            expired_snapshots.pop()
+        for sid in current_snapshots:
+            expired_snapshots.pop(sid, None)
+            expired_snapshots[sid] = True
+        for sid in session_snapshots:
+            expired_snapshots.pop(sid, None)
+            expired_snapshots[sid] = True
+        while len(expired_snapshots) > MAX_TRACKED_SNAPSHOTS:
+            expired_snapshots.pop(next(iter(expired_snapshots)))
         current_snapshots.clear()
         session_snapshots.clear()
         snapshot_windows.clear()
@@ -1346,7 +1717,7 @@ def mark_child_stopped_locked(for_idle=False):
 
 
 def read_janitor(j_read, j_ready, j_results):
-    global chrome_idle_detached
+    global chrome_idle_detached, chrome_connected
     buffer = b""
     try:
         while True:
@@ -1365,6 +1736,10 @@ def read_janitor(j_read, j_ready, j_results):
                 elif status.get("idleDetached"):
                     with backend_lock:
                         chrome_idle_detached = True
+                elif status.get("disconnected"):
+                    with backend_lock:
+                        chrome_connected = False
+                        chrome_idle_detached = False
                 else:
                     j_results.put(status)
     except OSError:
@@ -1436,11 +1811,16 @@ def request_janitor_reattach(proc=None, timeout=10):
             os.kill(target.pid, signal.SIGHUP)
             res = j_results.get(timeout=timeout)
             with backend_lock:
-                chrome_idle_detached = False
+                if (
+                    isinstance(res, dict)
+                    and not res.get("error")
+                    and not res.get("failed")
+                    and not res.get("pending")
+                ):
+                    chrome_idle_detached = False
             return res
         except (OSError, queue.Empty):
-            with backend_lock:
-                chrome_idle_detached = False
+            # Do NOT clear chrome_idle_detached on timeout or signal failure.
             return None
 
 
@@ -1476,38 +1856,63 @@ def close_agent_tabs(request_id):
         return None
     if status.get("error"):
         return None
-    closed = int(status.get("closed", 0))
-    if not status.get("connected"):
+    attempted = status.get("attempted") or []
+    closed_ids = status.get("closedIds") or []
+    failed_ids = status.get("failedIds") or []
+    closed = int(status.get("closed", len(closed_ids)))
+    is_error = False
+    if failed_ids:
+        is_error = True
+        text = (
+            f"Partial browser_close: closed {len(closed_ids)} of {len(attempted)} tab(s) "
+            f"(closed: {closed_ids}; failed/still open: {failed_ids}). Disconnected."
+        )
+    elif not status.get("connected"):
         text = "No browser connection was open in this session, so there was nothing to close."
     elif closed:
+        ids_note = f" ({closed_ids})" if closed_ids else ""
         text = (
-            f"Closed {closed} tab{'s' if closed != 1 else ''} you opened and disconnected. "
+            f"Closed {closed} tab{'s' if closed != 1 else ''} you opened{ids_note} and disconnected. "
             "Your next browser call reconnects automatically."
         )
     else:
         text = "None of the tabs you opened were still open. Disconnected."
+    result = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        result["isError"] = True
     return encode({
         "jsonrpc": "2.0",
         "id": request_id,
-        "result": {"content": [{"type": "text", "text": text}]},
+        "result": result,
     })
 
 
-def send_and_wait(proc, request_id, line, timeout=None):
-    with child_io_lock:
-        event = register_response(request_id)
-        try:
+def send_and_wait(proc, gen, request_id, line, timeout=None):
+    event = register_response(gen, request_id)
+    try:
+        with child_io_lock:
             proc.stdin.write(line)
             proc.stdin.flush()
-        except Exception:
-            with pending_lock:
-                pending.pop(request_id, None)
-            raise
-        return wait_for_response(request_id, event, proc, timeout=timeout)
+    except Exception:
+        with pending_lock:
+            pending.pop((gen, request_id), None)
+        raise
+    return wait_for_response(gen, request_id, event, proc, timeout=timeout)
+
+
+def _is_successful_tool_response(response_line):
+    try:
+        parsed = json.loads(response_line)
+        if not isinstance(parsed, dict) or "error" in parsed:
+            return False
+        result = parsed.get("result")
+        return isinstance(result, dict) and not result.get("isError")
+    except Exception:
+        return False
 
 
 def ensure_backend(fetch_tools=True):
-    """Start the real backend if stopped; concurrent callers share a single spawn."""
+    """Start the real backend if stopped; concurrent callers share a single spawn. Returns (proc, gen)."""
     global child, backend_state, backend_gen, last_activity
     global live_init_result, live_tools_result, backend_got_initialized_notif
     global janitor_ready, janitor_results, served_tools_sig
@@ -1516,7 +1921,7 @@ def ensure_backend(fetch_tools=True):
         while backend_state == "starting":
             backend_cond.wait()
         if backend_state == "running" and child is not None and child.poll() is None:
-            return child
+            return child, backend_gen
         if shutting_down:
             raise RuntimeError("serializer is shutting down")
         backend_state = "starting"
@@ -1578,7 +1983,7 @@ def ensure_backend(fetch_tools=True):
             "method": "initialize",
             "params": init_params,
         })
-        init_raw = send_and_wait(proc, init_id, init_line, timeout=30.0)
+        init_raw = send_and_wait(proc, gen, init_id, init_line, timeout=30.0)
         init_msg = json.loads(init_raw)
         if not isinstance(init_msg.get("result"), dict):
             raise RuntimeError(f"backend initialize failed: {init_msg.get('error')}")
@@ -1600,7 +2005,7 @@ def ensure_backend(fetch_tools=True):
                 "params": {},
             })
             try:
-                tools_raw = send_and_wait(proc, tools_id, tools_line, timeout=15.0)
+                tools_raw = send_and_wait(proc, gen, tools_id, tools_line, timeout=15.0)
                 tools_msg = json.loads(tools_raw)
                 if isinstance(tools_msg.get("result"), dict):
                     tools_res = tools_msg["result"]
@@ -1611,7 +2016,7 @@ def ensure_backend(fetch_tools=True):
             live_init_result = init_res
             if tools_res is not None:
                 live_tools_result = tools_res
-                save_cache(init_res, tools_res)
+                save_cache(init_res, tools_res, req_proto=init_params.get("protocolVersion"))
                 if prev_served_sig is not None and prev_served_sig != tools_signature(tools_res):
                     served_tools_sig = None
                     notify_tools_changed = was_client_initialized
@@ -1623,7 +2028,7 @@ def ensure_backend(fetch_tools=True):
         if notify_tools_changed:
             write_line(encode({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
 
-        return proc
+        return proc, gen
     except Exception:
         if j_write is not None:
             try:
@@ -1635,14 +2040,15 @@ def ensure_backend(fetch_tools=True):
                 os.close(j_read)
             except OSError:
                 pass
-        if proc is not None:
-            terminate_proc_cleanly(proc)
         with backend_lock:
+            retired_gens.add(gen)
             if child is proc or backend_state == "starting":
                 child = None
                 backend_state = "stopped"
                 backend_got_initialized_notif = False
                 backend_cond.notify_all()
+        if proc is not None:
+            reap_proc_once(proc)
         raise
 
 
@@ -1655,13 +2061,14 @@ def stop_backend(for_idle=False):
             if (time.monotonic() - last_activity) < peekaboo_idle_timeout:
                 return False
         proc = child
+        gen = backend_gen
         if proc is None:
             return False
+        retired_gens.add(gen)
         mark_child_stopped_locked(for_idle=for_idle)
 
-    if chrome and not for_idle:
-        request_janitor_cleanup(proc=proc, timeout=10, wait_for_ready=True)
-    terminate_proc_cleanly(proc)
+    # #7: On transport shutdown (EOF/SIGTERM/SIGINT), detach and release only; never close owned tabs.
+    reap_proc_once(proc)
     return True
 
 
@@ -1692,6 +2099,9 @@ def handle_tool_call(message, line):
     app_fd = None
     locked_outer = False
     locked_session = False
+    active_gen = None
+    timeout = lock_wait_timeout()
+    lock_deadline = time.monotonic() + timeout
     try:
         if chrome and tool_name == "browser_close":
             with backend_lock:
@@ -1708,10 +2118,10 @@ def handle_tool_call(message, line):
                     },
                 }))
                 return
-            session_call_lock.acquire()
+            acquire_session_lock(lock_deadline, timeout, lock_label())
             locked_session = True
             close_mode = fcntl.LOCK_EX if chrome_serialize_all_enabled() else fcntl.LOCK_SH
-            acquire_flock(lock_file.fileno(), close_mode, lock_label())
+            acquire_flock(lock_file.fileno(), close_mode, lock_label(), deadline=lock_deadline, timeout_total=timeout)
             locked_outer = True
             reply = close_agent_tabs(req_id)
             if reply is not None:
@@ -1720,39 +2130,39 @@ def handle_tool_call(message, line):
                 write_line(reply)
                 return
             # Fall back to stock browser_close while already holding locks.
-            proc = ensure_backend(fetch_tools=True)
-            response = send_and_wait(proc, req_id, line)
+            proc, active_gen = ensure_backend(fetch_tools=True)
+            response = send_and_wait(proc, active_gen, req_id, line)
             with backend_lock:
                 chrome_connected = False
             write_line(response)
             return
 
-        proc = ensure_backend(fetch_tools=True)
-        session_call_lock.acquire()
+        proc, active_gen = ensure_backend(fetch_tools=True)
+        acquire_session_lock(lock_deadline, timeout, lock_label())
         locked_session = True
         outer_mode, app_pid, app_mode = classify_call(message)
-        acquire_flock(lock_file.fileno(), outer_mode, lock_label())
+        acquire_flock(lock_file.fileno(), outer_mode, lock_label(), deadline=lock_deadline, timeout_total=timeout)
         locked_outer = True
         if app_pid is not None and app_mode is not None:
             app_fd = open_app_lock(app_pid)
-            acquire_flock(app_fd, app_mode, lock_label(app_pid))
+            acquire_flock(app_fd, app_mode, lock_label(app_pid), deadline=lock_deadline, timeout_total=timeout)
         if proc.poll() is not None:
-            proc = ensure_backend(fetch_tools=True)
+            proc, active_gen = ensure_backend(fetch_tools=True)
         if chrome:
             with backend_lock:
                 needs_reattach = chrome_idle_detached
             if needs_reattach:
                 request_janitor_reattach(proc=proc)
         maybe_enable_electron_ax(message, app_pid)
-        response = send_and_wait(proc, req_id, line)
-        if chrome:
+        response = send_and_wait(proc, active_gen, req_id, line)
+        if chrome and _is_successful_tool_response(response):
             with backend_lock:
                 chrome_connected = True
         record_snapshot_pid(message, response, app_pid)
         maybe_enable_sparse_ax_after_inspect(message, response, app_pid)
         response = maybe_helper_background_fallback(message, response, app_pid)
         response = maybe_background_app_launch(message, response)
-        response = maybe_annotate_window_closed(proc, message, response)
+        response = maybe_annotate_window_closed(proc, active_gen, message, response)
         response = maybe_annotate_tcc(tool_name, response)
         response = maybe_annotate_challenge(tool_name, response)
         write_line(response)
@@ -1766,8 +2176,9 @@ def handle_tool_call(message, line):
             },
         }))
     finally:
-        with pending_lock:
-            pending.pop(req_id, None)
+        if active_gen is not None:
+            with pending_lock:
+                pending.pop((active_gen, req_id), None)
         if app_fd is not None:
             try:
                 fcntl.flock(app_fd, fcntl.LOCK_UN)
@@ -1788,9 +2199,10 @@ def handle_other_request(message, line):
     with backend_lock:
         active_calls += 1
         last_activity = time.monotonic()
+    active_gen = None
     try:
-        proc = ensure_backend(fetch_tools=True)
-        response = send_and_wait(proc, req_id, line)
+        proc, active_gen = ensure_backend(fetch_tools=True)
+        response = send_and_wait(proc, active_gen, req_id, line)
         write_line(response)
     except Exception as exc:
         write_line(encode({
@@ -1799,8 +2211,9 @@ def handle_other_request(message, line):
             "error": {"code": -32000, "message": f"MCP backend error: {exc}"},
         }))
     finally:
-        with pending_lock:
-            pending.pop(req_id, None)
+        if active_gen is not None:
+            with pending_lock:
+                pending.pop((active_gen, req_id), None)
         with backend_lock:
             active_calls -= 1
             last_activity = time.monotonic()
@@ -1853,8 +2266,7 @@ cache_root = (
     or os.path.expanduser("~/.config/mac-control-lanes/mcp-cache")
 )
 safe_lock = re.sub(r"[^A-Za-z0-9._-]+", "-", lock_name).strip("-") or "lane"
-cmd_digest = hashlib.sha256("\0".join(command).encode()).hexdigest()[:12]
-cache_path = os.path.join(cache_root, f"{safe_lock}-{mode_tag}-{cmd_digest}.json")
+cache_path = os.path.join(cache_root, f"{safe_lock}-{mode_tag}.json")
 current_fingerprint = compute_fingerprint()
 cache = load_cache()
 
@@ -1866,6 +2278,8 @@ except ValueError:
 child = None
 backend_state = "stopped"
 backend_gen = 0
+retired_gens = set()
+reaped_procs = set()
 backend_got_initialized_notif = False
 active_calls = 0
 last_activity = time.monotonic()
@@ -1875,6 +2289,7 @@ live_init_result = None
 live_tools_result = None
 served_tools_sig = None
 shutting_down = False
+eof_deadline = None
 chrome_connected = False
 chrome_idle_detached = False
 
@@ -1900,21 +2315,11 @@ signal.signal(signal.SIGTERM, stop_on_signal)
 interrupted = False
 try:
     for line in sys.stdin.buffer:
-        try:
-            message = json.loads(line)
-        except Exception:
-            with backend_lock:
-                proc = child if backend_state == "running" else None
-            if proc is not None:
-                try:
-                    with child_io_lock:
-                        proc.stdin.write(line)
-                        proc.stdin.flush()
-                except Exception:
-                    pass
+        message, validation_error = validate_incoming_message(line)
+        if validation_error is not None:
+            write_line(validation_error)
             continue
-
-        if not isinstance(message, dict):
+        if message is None:
             continue
 
         method = message.get("method")
@@ -1924,21 +2329,22 @@ try:
         if method == "initialize" and has_id:
             with backend_lock:
                 client_init_params = message.get("params") or {}
-                cached = cache
-            if cached is not None:
+                req_proto = client_init_params.get("protocolVersion") if isinstance(client_init_params.get("protocolVersion"), str) else None
+                cached_init, _ = cached_entry_for_protocol(cache, req_proto)
+            if cached_init is not None:
                 raw_reply = encode({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": copy.deepcopy(cached["initialize"]),
+                    "result": copy.deepcopy(cached_init),
                 })
-                write_line(add_instructions(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
+                write_line(add_instructions(raw_reply))
             else:
                 try:
                     ensure_backend(fetch_tools=False)
                     with backend_lock:
                         init_res = copy.deepcopy(live_init_result)
                     raw_reply = encode({"jsonrpc": "2.0", "id": req_id, "result": init_res})
-                    write_line(add_instructions(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
+                    write_line(add_instructions(raw_reply))
                 except Exception as exc:
                     write_line(encode({
                         "jsonrpc": "2.0",
@@ -1966,10 +2372,11 @@ try:
             paged = bool((message.get("params") or {}).get("cursor"))
             with backend_lock:
                 is_running = backend_state == "running" and child is not None and child.poll() is None
-                cached = cache
-                if not paged and not is_running and cached is not None:
-                    served_tools_sig = tools_signature(cached["tools"])
-                    cached_tools_copy = copy.deepcopy(cached["tools"])
+                req_proto = (client_init_params or {}).get("protocolVersion") if isinstance(client_init_params, dict) else None
+                _, cached_tools_entry = cached_entry_for_protocol(cache, req_proto)
+                if not paged and not is_running and cached_tools_entry is not None:
+                    served_tools_sig = tools_signature(cached_tools_entry)
+                    cached_tools_copy = copy.deepcopy(cached_tools_entry)
                 else:
                     cached_tools_copy = None
             if cached_tools_copy is not None:
@@ -1977,16 +2384,17 @@ try:
                 write_line(describe_tools(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
                 continue
             try:
-                proc = ensure_backend(fetch_tools=False)
-                raw_reply = send_and_wait(proc, req_id, line, timeout=30.0)
+                proc, active_gen = ensure_backend(fetch_tools=False)
+                raw_reply = send_and_wait(proc, active_gen, req_id, line, timeout=30.0)
                 if not paged:
                     try:
                         parsed = json.loads(raw_reply)
                         if isinstance(parsed.get("result"), dict):
                             with backend_lock:
                                 live_tools_result = parsed["result"]
+                                served_tools_sig = None
                                 if live_init_result is not None:
-                                    save_cache(live_init_result, live_tools_result)
+                                    save_cache(live_init_result, live_tools_result, req_proto=req_proto)
                     except Exception:
                         pass
                 write_line(describe_tools(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
@@ -1999,12 +2407,8 @@ try:
             continue
 
         if method == "ping" and has_id:
-            with backend_lock:
-                is_running = backend_state == "running" and child is not None and child.poll() is None
-            if not is_running:
-                write_line(encode({"jsonrpc": "2.0", "id": req_id, "result": {}}))
-                continue
-            spawn_worker(handle_other_request, message, line)
+            # #28: Answer MCP ping locally without resetting backend idle time.
+            write_line(encode({"jsonrpc": "2.0", "id": req_id, "result": {}}))
             continue
 
         if method == "tools/call" and has_id:
@@ -2041,12 +2445,26 @@ try:
 except KeyboardInterrupt:
     interrupted = True
 finally:
-    if not interrupted:
+    if interrupted:
+        with backend_lock:
+            shutting_down = True
+            backend_cond.notify_all()
+    else:
+        # #13: On EOF, stop accepting work and finish within one overall shutdown deadline.
+        shutdown_budget = min(5.0, max(0.5, lock_wait_timeout()))
+        shutdown_deadline = time.monotonic() + shutdown_budget
+        with backend_lock:
+            eof_deadline = shutdown_deadline
+            backend_cond.notify_all()
         with workers_lock:
             pending_workers = list(worker_threads)
         for w in pending_workers:
-            w.join(timeout=30.0)
-    with backend_lock:
-        shutting_down = True
+            rem = shutdown_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            w.join(timeout=rem)
+        with backend_lock:
+            shutting_down = True
+            backend_cond.notify_all()
     stop_backend(for_idle=False)
     lock_file.close()

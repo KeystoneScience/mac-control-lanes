@@ -27,7 +27,8 @@ MAX_AGE_SECONDS = 24 * 3600
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 EMPTY_ARTIFACT_AGE_SECONDS = 3600
 DATA_ROOT = Path(os.environ.get("MCL_DATA_DIR") or (Path.home() / ".local/share/mac-control-lanes"))
-BROWSER_OUTPUT_ROOT = (DATA_ROOT / "browser-output").resolve()
+# Lexical path on purpose: a symlinked root must be refused, not followed (see prune_browser_output).
+BROWSER_OUTPUT_ROOT = DATA_ROOT / "browser-output"
 
 
 def temp_roots():
@@ -62,22 +63,26 @@ def is_within(child: Path, root: Path) -> bool:
         return False
 
 
-def prune_browser_output(lane_name=None):
-    if not BROWSER_OUTPUT_ROOT.is_dir() or BROWSER_OUTPUT_ROOT.is_symlink():
+def prune_browser_output(lane_name=None, root=None):
+    root = Path(root) if root is not None else BROWSER_OUTPUT_ROOT
+    # Refuse a symlinked root before resolving anything, so redirecting browser-output elsewhere
+    # can never make the pruner delete files in the link's target.
+    if root.is_symlink() or not root.is_dir():
         return
+    BROWSER_OUTPUT_ROOT_R = root.resolve()
     now = time.time()
     uid = os.getuid()
     cutoff = now - MAX_AGE_SECONDS
 
     remaining = []
-    lane_dir = (BROWSER_OUTPUT_ROOT / lane_name) if lane_name else None
-    for dirpath, dirnames, filenames in os.walk(BROWSER_OUTPUT_ROOT, topdown=False, followlinks=False):
+    lane_dir = (BROWSER_OUTPUT_ROOT_R / lane_name) if lane_name else None
+    for dirpath, dirnames, filenames in os.walk(BROWSER_OUTPUT_ROOT_R, topdown=False, followlinks=False):
         dp = Path(dirpath)
-        if not is_within(dp, BROWSER_OUTPUT_ROOT):
+        if not is_within(dp, BROWSER_OUTPUT_ROOT_R):
             continue
         in_lane_or_root = (
             lane_dir is None
-            or dp == BROWSER_OUTPUT_ROOT
+            or dp == BROWSER_OUTPUT_ROOT_R
             or dp == lane_dir
             or is_within(dp, lane_dir)
         )
@@ -93,7 +98,7 @@ def prune_browser_output(lane_name=None):
                 remaining.append((st.st_mtime, st.st_size, fp))
             except OSError:
                 pass
-        if dp != BROWSER_OUTPUT_ROOT:
+        if dp != BROWSER_OUTPUT_ROOT_R:
             try:
                 if not any(dp.iterdir()):
                     dp.rmdir()

@@ -1,4 +1,5 @@
 """Merge stdio registrations while preserving other configuration and approvals."""
+import hashlib
 import json
 import os
 import shutil
@@ -227,10 +228,35 @@ def apply(changes):
         if (path.read_bytes() if path.exists() else None) != original:
             raise ValueError(f"{path} changed during installation. Rerun to merge its current contents")
         if original is not None:
-            backup = CONF / "backups" / f"{time.time_ns()}-{path.name}"
-            atomic_write(backup, original)
+            backup = _backup(path, original)
             print(f"Backup of {path}: {backup}")
         atomic_write(path, new)
+
+
+BACKUPS_PER_FILE = 5
+
+
+def _backup(path, original):
+    """Save `original` once per distinct content and keep the newest few backups per file name."""
+    folder = CONF / "backups"
+    # Tag by source directory so two clients' files with the same name keep separate histories.
+    suffix = f"{hashlib.sha256(str(path.parent).encode()).hexdigest()[:8]}-{path.name}"
+    existing = sorted(folder.glob(f"*-{suffix}")) if folder.is_dir() else []
+    for old in reversed(existing):
+        try:
+            if old.read_bytes() == original:
+                return old  # a retry after a failed merge reuses the identical backup
+        except OSError:
+            pass
+        break
+    backup = folder / f"{time.time_ns()}-{suffix}"
+    atomic_write(backup, original)
+    for old in sorted(folder.glob(f"*-{suffix}"))[:-BACKUPS_PER_FILE]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return backup
 
 
 def sync_gemini_md(cfg):

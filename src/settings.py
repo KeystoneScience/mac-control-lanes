@@ -1,6 +1,7 @@
 """Paths and the per-Mac lane registry. No browser discovery or GUI access."""
 import os
 import re
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -76,9 +77,35 @@ def chrome_lane(cfg, key, profile):
     return f"chrome-{prefix}-{key}" if prefix else f"chrome-{key}"
 
 
-def load(path=CONFIG):
-    with path.open("rb") as stream:
-        cfg = tomllib.load(stream)
+def load(path=CONFIG, strict=True):
+    """Load and validate config.toml.
+
+    strict=False (lane launchers) drops invalid [profiles.*] / [remotes.*] entries with a warning
+    instead of failing, so one bad entry can't stop every other lane from starting.
+    """
+    try:
+        with path.open("rb") as stream:
+            cfg = tomllib.load(stream)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"{path}: {error}") from None
+    try:
+        return _validate(cfg, strict)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from None
+
+
+def _drop_invalid(cfg, table, check, strict):
+    for key in list(cfg.get(table, {})):
+        try:
+            check(key, cfg[table][key])
+        except (ValueError, KeyError, TypeError) as error:
+            if strict:
+                raise ValueError(f"[{table}.{key}] {error}") from None
+            print(f"mac-control-lanes: ignoring invalid [{table}.{key}]: {error}", file=sys.stderr)
+            del cfg[table][key]
+
+
+def _validate(cfg, strict):
     if cfg.get("engine", "patchright") not in {"patchright", "playwright"}:
         raise ValueError("engine must be patchright or playwright")
     repo = cfg.get("repo", DEFAULT_REPO)
@@ -98,9 +125,10 @@ def load(path=CONFIG):
     if not isinstance(skip, list) or not all(isinstance(s, str) for s in skip):
         raise ValueError("skip_profiles must be a list of lane IDs or Chrome directories")
     seen = set()
-    for key, profile in cfg.get("profiles", {}).items():
+
+    def check_profile(key, profile):
         folder = profile["directory"]
-        if not ID.fullmatch(key) or not re.fullmatch(r"Default|Profile [0-9]+", folder):
+        if not ID.fullmatch(key) or not isinstance(folder, str) or not re.fullmatch(r"Default|Profile [0-9]+", folder):
             raise ValueError("Use a lowercase lane ID and a Chrome Default or Profile N directory")
         if folder in seen:
             raise ValueError(f"Duplicate Chrome directory: {folder}")
@@ -111,7 +139,10 @@ def load(path=CONFIG):
         lane = profile.get("lane", "")
         if not isinstance(lane, str) or (lane and not ID.fullmatch(lane)):
             raise ValueError(f"{key}.lane must be a lowercase identifier")
-    for key, remote in cfg.get("remotes", {}).items():
+
+    _drop_invalid(cfg, "profiles", check_profile, strict)
+
+    def check_remote(key, remote):
         if not ID.fullmatch(key) or not HOST.fullmatch(remote["ssh_host"]):
             raise ValueError("Remote host must be a valid SSH config alias")
         if not isinstance(remote.get("desktop", True), bool):
@@ -134,6 +165,8 @@ def load(path=CONFIG):
         timeout = remote.get("timeout", 10)
         if type(timeout) is not int or not 1 <= timeout <= 60:
             raise ValueError("SSH timeout must be 1 through 60 seconds")
+
+    _drop_invalid(cfg, "remotes", check_remote, strict)
     return cfg
 
 

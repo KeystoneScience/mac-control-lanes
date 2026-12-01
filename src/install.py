@@ -9,6 +9,7 @@ import platform
 import plistlib
 import shlex
 import shutil
+import socket as socket_mod
 import subprocess
 import sys
 import tempfile
@@ -102,19 +103,32 @@ def install_peekaboo(stage, paths):
 def open_peekaboo_app(paths, runner=subprocess.run, sleep_fn=time.sleep):
     """Open Peekaboo in the background (`open -g`) and wait briefly for its bridge socket."""
     socket = HOME / "Library/Application Support/Peekaboo/bridge.sock"
-    if not socket.is_socket():
+    if not bridge_live(socket):  # missing, or stale with no listener
         runner(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])], check=True)
         deadline = time.monotonic() + 8.0
-        while not socket.is_socket() and time.monotonic() < deadline:
+        while not bridge_live(socket) and time.monotonic() < deadline:
             sleep_fn(0.25)
     return socket
+
+
+def bridge_live(path):
+    """True when the Peekaboo bridge socket exists and accepts a connection."""
+    if not path.is_socket():
+        return False
+    try:
+        with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect(str(path))
+        return True
+    except OSError:
+        return False
 
 
 def check_peekaboo_permissions(paths, runner=subprocess.run):
     """Return (accessibility_ok, screen_recording_ok) from `peekaboo permissions status --json`."""
     socket = HOME / "Library/Application Support/Peekaboo/bridge.sock"
     cmd = [str(paths["peekaboo_cli"]), "permissions", "status", "--json"]
-    if socket.is_socket():
+    if bridge_live(socket):
         cmd.extend(["--bridge-socket", str(socket)])
     res = runner(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0 or not res.stdout.strip():
@@ -175,9 +189,14 @@ def install_engines(stage):
         work.rename(dest)
     if DEPS.is_symlink() and DEPS.resolve() == dest:
         return
+    previous = DEPS.resolve() if DEPS.is_symlink() else None
     link = stage / "engine-link"
     link.symlink_to(dest)
     os.replace(link, DEPS)
+    # Keep the new engine and the one it replaced (rollback); drop older ones (~30 MB each).
+    for old in DATA.glob("engines-*"):
+        if old.is_dir() and old.resolve() not in (dest.resolve(), previous):
+            shutil.rmtree(old, ignore_errors=True)
 
 
 def stage_release(stage):

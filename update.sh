@@ -14,6 +14,7 @@ RELEASES_DIR="$DATA_DIR/releases"
 CURRENT_LINK="$DATA_DIR/current"
 LOG_FILE="$DATA_DIR/autoupdate.log"
 LOCK_FILE="$DATA_DIR/.update.lock"
+PENDING_FILE="$DATA_DIR/.update-pending"
 MAX_LOG_LINES=200
 
 mkdir -p -m 700 "$DATA_DIR" "$RELEASES_DIR"
@@ -66,12 +67,34 @@ end run' "$body" "$title" >/dev/null 2>&1 || true
 }
 
 git_cmd() {
+    # Abort stalled transfers (HTTPS: <1 KB/s for 60 s; SSH: dead link after ~75 s) so a hung fetch
+    # never blocks later scheduled runs.
+    set -- -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 "$@"
+    GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4}"
+    export GIT_SSH_COMMAND
     if [ -n "${MCL_GIT_PLAIN:-}" ] || ! command -v gh >/dev/null 2>&1; then
         GIT_TERMINAL_PROMPT=0 git "$@"
     else
         # Use gh auth for private HTTPS repos without storing any new credentials.
         GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
     fi
+}
+
+cap_logs() {
+    # launchd appends to these forever; keep each under 256 KB (last 64 KB kept).
+    "$PY" -I -B -c '
+import pathlib, sys
+for name in sys.argv[2:]:
+    p = pathlib.Path(sys.argv[1]) / name
+    try:
+        if p.is_file() and not p.is_symlink() and p.stat().st_size > 256 * 1024:
+            with p.open("rb") as f:
+                f.seek(-64 * 1024, 2)
+                tail = f.read()
+            p.write_bytes(tail[tail.find(b"\n") + 1:])
+    except OSError:
+        pass
+' "$DATA_DIR" autoupdate.stdout.log autoupdate.stderr.log helper.stdout.log helper.stderr.log 2>/dev/null || true
 }
 
 atomic_symlink() {
@@ -205,6 +228,58 @@ client_sync.apply(client_sync.plan(cfg, settings.lanes(cfg)))
 ' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE"
 }
 
+run_doctor() {
+    # Keep doctor's FAIL lines (and errors) in the log so a rollback is explainable.
+    DOCTOR_OUT=$(MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}" 2>&1) && return 0
+    printf '%s\n' "$DOCTOR_OUT" | grep -vE '^(OK|INFO|WARN) ' | tail -n 10 >> "$LOG_FILE"
+    return 1
+}
+
+prune_releases() {
+    # Keep current, the previous release, and any release younger than 7 days (long-running agent
+    # sessions still load files from the release they started with); rolled-back ones go after 1 day.
+    "$PY" -I -B -c '
+import pathlib, shutil, sys, time
+releases = pathlib.Path(sys.argv[1])
+keep = {pathlib.Path(p).resolve() for p in sys.argv[2:] if p and pathlib.Path(p).exists()}
+now = time.time()
+for old in releases.iterdir():
+    if not old.is_dir() or old.resolve() in keep:
+        continue
+    max_age = 86400 if (old / ".rolled-back").exists() else 7 * 86400
+    if old.stat().st_mtime < now - max_age:
+        shutil.rmtree(old, ignore_errors=True)
+' "$RELEASES_DIR" "$@"
+}
+
+roll_back_to() {
+    # roll_back_to PREV_TARGET PREV_DEPS FAILED_DIR
+    atomic_symlink "$1" "$CURRENT_LINK"
+    if [ -n "$2" ] && [ -d "$2" ]; then
+        atomic_symlink "$2" "$DATA_DIR/deps"
+    fi
+    # Put launchers, instructions and Lanes Helper back in line with the restored release.
+    provision_release || true
+    sync_helper || true
+    # Clients that started during verification may still load files from it; prune it later.
+    if [ -n "$3" ] && [ -d "$3" ]; then touch "$3/.rolled-back"; fi
+}
+
+cap_logs
+
+# An update interrupted between publishing and verifying (logout, power loss) is finished here.
+if [ -f "$PENDING_FILE" ]; then
+    P_PREV=$(sed -n 1p "$PENDING_FILE"); P_DEPS=$(sed -n 2p "$PENDING_FILE"); P_STAGE=$(sed -n 3p "$PENDING_FILE")
+    if [ -L "$CURRENT_LINK" ] && [ "$(readlink "$CURRENT_LINK")" = "$P_STAGE" ] && ! { provision_release && run_doctor; }; then
+        if [ -n "$P_PREV" ] && [ -d "$P_PREV" ]; then
+            roll_back_to "$P_PREV" "$P_DEPS" "$P_STAGE"
+            log_msg "interrupted update $(basename "$P_STAGE") failed verification; rolled back to $P_PREV"
+            CURRENT_SHA="$(cat "$CURRENT_LINK/.release-sha" 2>/dev/null || true)"
+        fi
+    fi
+    rm -f "$PENDING_FILE"
+fi
+
 if [ "$REMOTE_SHA" = "$CURRENT_SHA" ]; then
     # Retry a helper build that failed or is missing (cheap no-op when the source hash already matches).
     sync_helper || true
@@ -226,7 +301,7 @@ STAGE_DIR="$RELEASES_DIR/rel-${SHORT_SHA}-${STAMP}-$$"
 mkdir -p -m 700 "$STAGE_DIR"
 
 cleanup_stage() {
-    if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
+    if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && [ -z "${KEEP_STAGE:-}" ]; then
         if [ ! -L "$CURRENT_LINK" ] || [ "$(readlink "$CURRENT_LINK")" != "$STAGE_DIR" ]; then
             rm -rf "$STAGE_DIR"
         fi
@@ -256,16 +331,12 @@ if ! MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$ST
     exit 1
 fi
 
+# Record what to roll back to before publishing, so an interrupted run is finished next time.
+printf '%s\n%s\n%s\n' "$PREV_TARGET" "$PREV_DEPS" "$STAGE_DIR" > "$PENDING_FILE"
 # Atomically swap `current` to the new release, keeping the previous release intact.
 atomic_symlink "$STAGE_DIR" "$CURRENT_LINK"
 
 # Launchers, engines, client registrations and managed instructions (0600 backups), then Lanes Helper.
-run_doctor() {
-    # Keep doctor's FAIL lines (and errors) in the log so a rollback is explainable.
-    DOCTOR_OUT=$(MCL_PYTHON="$PY" MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "${MCL_DOCTOR_CMD:-$CURRENT_LINK/doctor.sh}" 2>&1) && return 0
-    printf '%s\n' "$DOCTOR_OUT" | grep -vE '^(OK|INFO|WARN) ' | tail -n 10 >> "$LOG_FILE"
-    return 1
-}
 
 VERIFY_STEP="provisioning"
 if provision_release && { sync_helper || notify "Lanes Helper not rebuilt" "Kept the installed Lanes Helper; retrying on the next update check."; } \
@@ -273,35 +344,22 @@ if provision_release && { sync_helper || notify "Lanes Helper not rebuilt" "Kept
     :
 else
     if [ -n "$PREV_TARGET" ] && [ -d "$PREV_TARGET" ]; then
-        atomic_symlink "$PREV_TARGET" "$CURRENT_LINK"
-        if [ -n "$PREV_DEPS" ] && [ -d "$PREV_DEPS" ]; then
-            atomic_symlink "$PREV_DEPS" "$DATA_DIR/deps"
-        fi
-        # Put launchers, instructions and Lanes Helper back in line with the restored release.
-        provision_release || true
-        sync_helper || true
-        rm -rf "$STAGE_DIR"
+        roll_back_to "$PREV_TARGET" "$PREV_DEPS" "$STAGE_DIR"
+        KEEP_STAGE=1
+        rm -f "$PENDING_FILE"
+        prune_releases "$PREV_TARGET"
         log_msg "$VERIFY_STEP failed for $SHORT_SHA; rolled back to $PREV_TARGET"
         notify "Mac Control Lanes rolled back" "Update $SHORT_SHA failed $VERIFY_STEP and was rolled back."
     else
-        rm -f "$STAGE_DIR/.release-sha"  # keep it active (nothing else to run) but retry on the next run
+        rm -f "$STAGE_DIR/.release-sha" "$PENDING_FILE"  # keep it active (nothing else to run) but retry next run
         log_msg "$VERIFY_STEP failed for $SHORT_SHA; no previous release to roll back to"
         notify "Mac Control Lanes update failed" "Update $SHORT_SHA failed $VERIFY_STEP."
     fi
     exit 1
 fi
 
-# Keep current, the previous release, and any release younger than 7 days (long-running agent
-# sessions still load files from the release they started with). Releases are small source trees.
-"$PY" -I -B -c '
-import pathlib, shutil, sys, time
-releases = pathlib.Path(sys.argv[1])
-keep = {pathlib.Path(p).resolve() for p in sys.argv[2:] if p and pathlib.Path(p).exists()}
-cutoff = time.time() - 7 * 86400
-for old in releases.iterdir():
-    if old.is_dir() and old.resolve() not in keep and old.stat().st_mtime < cutoff:
-        shutil.rmtree(old, ignore_errors=True)
-' "$RELEASES_DIR" "$STAGE_DIR" "$PREV_TARGET"
+rm -f "$PENDING_FILE"
+prune_releases "$STAGE_DIR" "$PREV_TARGET"
 
 log_msg "updated to $SHORT_SHA (previous: ${PREV_TARGET:-none})"
 notify "Mac Control Lanes updated" "Updated to $SHORT_SHA. New agent sessions will use it."

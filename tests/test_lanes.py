@@ -388,6 +388,21 @@ class LanesTest(unittest.TestCase):
         self.assertIn("rolled back", notify_log.read_text())
         self.assertEqual(self.config.read_bytes(), config_before)
 
+        # 4. An update interrupted after publishing (logout/power loss) is verified on the next run:
+        #    a failing doctor rolls it back even though its SHA already looks current.
+        sha2 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+        interrupted = data_dir / "releases" / "rel-interrupted"
+        shutil.copytree(rel1, interrupted, symlinks=True)
+        (interrupted / ".release-sha").write_text(sha2 + "\n")
+        tmp_link = data_dir / ".current.tmp"
+        tmp_link.symlink_to(interrupted)
+        os.replace(tmp_link, current)
+        (data_dir / ".update-pending").write_text(f"{rel1}\n\n{interrupted}\n")
+        res = subprocess.run([str(ROOT / "update.sh")], env=dict(base_env, MCL_DOCTOR_CMD=str(doctor_fail)))
+        self.assertEqual(current.resolve(), rel1)
+        self.assertIn("interrupted update", (data_dir / "autoupdate.log").read_text())
+        self.assertFalse((data_dir / ".update-pending").exists())
+
     def test_autonomous_annotations_and_instructions(self):
         notify_log = self.home / "challenge-notify.log"
         notify_cmd = self.home / "challenge-notify.sh"

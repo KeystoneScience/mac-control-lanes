@@ -121,9 +121,20 @@ def save_cache(**updates):
     live_results.update(updates)
     if "initialize" not in live_results or "tools" not in live_results:
         return
+    req_proto = (client_init_params or {}).get("protocolVersion")
+    if not isinstance(req_proto, str) or not req_proto:
+        req_proto = live_results["initialize"].get("protocolVersion")
+    by_proto = copy.deepcopy((cache or {}).get("by_protocol_version") or {})
+    if isinstance(req_proto, str) and req_proto:
+        by_proto[req_proto] = {
+            "initialize": copy.deepcopy(live_results["initialize"]),
+            "tools": copy.deepcopy(live_results["tools"]),
+        }
     data = {
-        "initialize": live_results["initialize"],
-        "tools": live_results["tools"],
+        "initialize": copy.deepcopy(live_results["initialize"]),
+        "tools": copy.deepcopy(live_results["tools"]),
+        "requested_protocol_version": req_proto,
+        "by_protocol_version": by_proto,
         "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     try:
@@ -141,6 +152,31 @@ def save_cache(**updates):
     cache = data
 
 
+def cached_entry_for_protocol(cache_data, req_proto):
+    """Return (init_dict, tools_dict) matching req_proto, or (None, None)."""
+    if not isinstance(cache_data, dict):
+        return None, None
+    top_init = cache_data.get("initialize")
+    top_tools = cache_data.get("tools")
+    if not req_proto:
+        if isinstance(top_init, dict) and isinstance(top_tools, dict):
+            return top_init, top_tools
+        return None, None
+    cached_req = cache_data.get("requested_protocol_version")
+    if cached_req == req_proto and isinstance(top_init, dict) and isinstance(top_tools, dict):
+        return top_init, top_tools
+    by_proto = cache_data.get("by_protocol_version")
+    if isinstance(by_proto, dict) and req_proto in by_proto:
+        entry = by_proto[req_proto]
+        if isinstance(entry, dict) and isinstance(entry.get("initialize"), dict) and isinstance(entry.get("tools"), dict):
+            return entry["initialize"], entry["tools"]
+    # Legacy cache files without requested_protocol_version match only if negotiated version equals req_proto.
+    if cached_req is None and isinstance(top_init, dict) and isinstance(top_tools, dict):
+        if top_init.get("protocolVersion") == req_proto:
+            return top_init, top_tools
+    return None, None
+
+
 def cache_age():
     try:
         return time.time() - os.path.getmtime(cache_path)
@@ -149,8 +185,72 @@ def cache_age():
 
 
 def tools_signature(tools_result):
-    names = sorted(tool.get("name", "") for tool in (tools_result or {}).get("tools", []))
-    return json.dumps(names)
+    tools = (tools_result or {}).get("tools") or []
+    canonical = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        canonical.append({
+            "name": tool.get("name", ""),
+            "description": tool.get("description", ""),
+            "inputSchema": tool.get("inputSchema"),
+        })
+    canonical.sort(key=lambda t: (str(t.get("name", "")), json.dumps(t, sort_keys=True, separators=(",", ":"))))
+    return json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+
+
+def is_valid_jsonrpc_id(value):
+    return value is None or isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def jsonrpc_error(message_id, code, message):
+    return {"jsonrpc": "2.0", "id": message_id, "error": {"code": code, "message": message}}
+
+
+def validate_incoming_message(raw_line):
+    """Validate incoming client JSON-RPC line. Returns (message_dict, error_dict)."""
+    if not raw_line or not raw_line.strip():
+        return None, None
+    try:
+        message = json.loads(raw_line)
+    except Exception:
+        return None, jsonrpc_error(None, -32700, "Parse error")
+    if not isinstance(message, dict):
+        return None, jsonrpc_error(None, -32600, "Invalid Request: message must be a JSON object")
+    if message.get("jsonrpc") != "2.0":
+        raw_id = message.get("id")
+        return None, jsonrpc_error(raw_id if is_valid_jsonrpc_id(raw_id) else None, -32600, "Invalid Request: jsonrpc must be '2.0'")
+    has_id = "id" in message
+    message_id = message.get("id")
+    if has_id and not is_valid_jsonrpc_id(message_id):
+        return None, jsonrpc_error(None, -32600, "Invalid Request: id must be a string, integer, or null")
+    if "method" in message:
+        method = message.get("method")
+        if not isinstance(method, str) or not method:
+            return None, jsonrpc_error(message_id if has_id else None, -32600, "Invalid Request: method must be a non-empty string")
+        params = message.get("params")
+        if "params" in message and params is not None and not isinstance(params, (dict, list)):
+            return None, jsonrpc_error(message_id if has_id else None, -32602, "Invalid params: expected object or array")
+        if method == "initialize":
+            if params is not None and not isinstance(params, dict):
+                return None, jsonrpc_error(message_id if has_id else None, -32602, "Invalid params: initialize params must be an object")
+        elif method == "tools/list":
+            if params is not None and not isinstance(params, dict):
+                return None, jsonrpc_error(message_id if has_id else None, -32602, "Invalid params: tools/list params must be an object")
+            if isinstance(params, dict) and "cursor" in params and params["cursor"] is not None and not isinstance(params["cursor"], str):
+                return None, jsonrpc_error(message_id if has_id else None, -32602, "Invalid params: cursor must be a string")
+        elif method == "tools/call":
+            if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not params.get("name"):
+                return None, jsonrpc_error(message_id if has_id else None, -32602, "Invalid params: tools/call requires a string name")
+            if "arguments" in params and params["arguments"] is not None and not isinstance(params["arguments"], dict):
+                return None, jsonrpc_error(message_id if has_id else None, -32602, "Invalid params: tools/call arguments must be an object")
+        elif method in ("ping", "resources/list", "resources/templates/list", "prompts/list"):
+            if params is not None and not isinstance(params, dict):
+                return None, jsonrpc_error(message_id if has_id else None, -32602, f"Invalid params: {method} params must be an object")
+    else:
+        if not has_id or ("result" not in message and "error" not in message):
+            return None, jsonrpc_error(message_id if has_id else None, -32600, "Invalid Request: missing method or response fields")
+    return message, None
 
 
 lock = threading.RLock()
@@ -247,39 +347,47 @@ class Connection:
                 log(line)
 
     def read_stdout(self):
-        for line in self.proc.stdout:
-            try:
-                message = json.loads(line)
-            except Exception:
-                if line.strip():
-                    log(f"ignored {len(line)} bytes of output that is not JSON")
-                continue
-            if not isinstance(message, dict):
-                continue
-            message_id = message.get("id")
-            if message_id == self.init_id:
-                on_remote_initialized(self, message)
-                continue
-            if message_id == self.tools_id:
-                on_remote_tools(self, message)
-                continue
-            with lock:
-                if conn is not self:
-                    continue
-                if message.get("method") == "notifications/tools/list_changed":
-                    self.tools_result = None   # the client's next tools/list is forwarded
-                elif "method" not in message and message_id is not None:
-                    method = (pending.pop(message_id, None) or (None, None))[0]
-                    if method == "tools/list" and isinstance(message.get("result"), dict):
-                        self.tools_result = message["result"]
-                        save_cache(tools=message["result"])
-            to_client(line)
         try:
-            self.proc.wait(timeout=5)
-        except Exception:
-            pass
-        self.stderr_thread.join(timeout=1)
-        on_remote_lost(self)
+            for line in self.proc.stdout:
+                try:
+                    message = json.loads(line)
+                except Exception:
+                    if line.strip():
+                        log(f"ignored {len(line)} bytes of output that is not JSON")
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                message_id = message.get("id")
+                valid_id = isinstance(message_id, (str, int)) and not isinstance(message_id, bool)
+                if valid_id and "method" not in message and message_id == self.init_id:
+                    on_remote_initialized(self, message)
+                    continue
+                if valid_id and "method" not in message and message_id == self.tools_id:
+                    on_remote_tools(self, message)
+                    continue
+                with lock:
+                    if conn is not self:
+                        continue
+                    if message.get("method") == "notifications/tools/list_changed":
+                        self.tools_result = None   # the client's next tools/list is forwarded
+                    elif "method" not in message and valid_id:
+                        method = (pending.pop(message_id, None) or (None, None))[0]
+                        if method == "tools/list" and isinstance(message.get("result"), dict):
+                            self.tools_result = message["result"]
+                            save_cache(tools=message["result"])
+                to_client(line)
+        except Exception as exc:
+            log(f"stdout reader error: {exc}")
+        finally:
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+            try:
+                self.stderr_thread.join(timeout=1)
+            except Exception:
+                pass
+            on_remote_lost(self)
 
     def failure_reason(self):
         lines = [line for line in self.stderr_tail if not line.startswith("[ssh-mcp-client")]
@@ -444,9 +552,11 @@ def handle_initialize(message):
     global client_init_params
     with lock:
         client_init_params = message.get("params") or {}
-        have_real_cache = cache is not None and not cache.get("seed")
+        req_proto = client_init_params.get("protocolVersion") if isinstance(client_init_params.get("protocolVersion"), str) else None
+        cached_init, _ = cached_entry_for_protocol(cache, req_proto)
+        have_real_cache = cached_init is not None and not (cache or {}).get("seed")
         if not have_real_cache:
-            start_connect()   # seed or no cache: refresh in the background
+            start_connect()   # seed, protocol mismatch, or no cache: connect/refresh
         elif cache_age() > CACHE_REFRESH_AFTER and state == "offline":
             # Serve the cache now; refresh it in the background so instructions and tools
             # changed on the other Mac reach the next session even if this one never calls the lane.
@@ -454,17 +564,17 @@ def handle_initialize(message):
             if conn is not None:
                 conn.refresh_only = True
     live = None
-    if cache is None:
+    if cached_init is None:
         wait_online(INIT_WAIT, retry=False)
         with lock:
             live = conn.init_result if conn else None
     if live is not None:
         result = live
-    elif cache is not None:
-        result = cache["initialize"]
+    elif cached_init is not None:
+        result = cached_init
     else:
         result = {
-            "protocolVersion": client_init_params.get("protocolVersion", "2025-06-18"),
+            "protocolVersion": req_proto or "2025-06-18",
             "capabilities": {"tools": {"listChanged": True}},
             "serverInfo": {"name": f"ssh-mcp-client ({label})", "version": "2"},
         }
@@ -474,13 +584,21 @@ def handle_initialize(message):
 def cached_tools():
     """The cached tool list, remembered so a different live list is announced. Lock held."""
     global served_signature
-    result = cache["tools"] if cache is not None else {"tools": []}
+    req_proto = (client_init_params or {}).get("protocolVersion")
+    _, entry_tools = cached_entry_for_protocol(cache, req_proto)
+    if entry_tools is not None:
+        result = copy.deepcopy(entry_tools)
+    elif cache is not None and isinstance(cache.get("tools"), dict):
+        result = copy.deepcopy(cache["tools"])
+    else:
+        result = {"tools": []}
     served_signature = tools_signature(result)
     return result
 
 
 def handle_tools_list(message, line):
-    paged = bool((message.get("params") or {}).get("cursor"))
+    cursor = (message.get("params") or {}).get("cursor")
+    paged = bool(cursor)
     with lock:
         online = state == "online" and conn is not None
         live = conn.tools_result if online else None
@@ -488,7 +606,42 @@ def handle_tools_list(message, line):
             # A later page, or the remote said its list changed: ask the remote.
             if forward(message, line, method="tools/list-page" if paged else None):
                 return
-        result = live if live is not None else cached_tools()
+        if live is not None:
+            result = live
+            to_client({"jsonrpc": "2.0", "id": message.get("id"), "result": result})
+            return
+        if not paged:
+            req_proto = (client_init_params or {}).get("protocolVersion")
+            _, entry_tools = cached_entry_for_protocol(cache, req_proto)
+            raw_cached = entry_tools if entry_tools is not None else ((cache or {}).get("tools") if isinstance(cache, dict) else None)
+            if isinstance(raw_cached, dict) and raw_cached.get("tools"):
+                result = cached_tools()
+                to_client({"jsonrpc": "2.0", "id": message.get("id"), "result": result})
+                return
+
+    # Cache has no tools or a cursor page was requested while offline: try connecting (respecting cooldown).
+    if wait_online(INIT_WAIT, retry=True):
+        with lock:
+            if state == "online" and conn is not None:
+                if paged:
+                    if forward(message, line, method="tools/list-page"):
+                        return
+                elif conn.tools_result is not None:
+                    result = conn.tools_result
+                    to_client({"jsonrpc": "2.0", "id": message.get("id"), "result": result})
+                    return
+                elif forward(message, line):
+                    return
+
+    if paged:
+        # Never return the first page or a nextCursor pointing back to the same page.
+        to_client(offline_reply(message.get("id"), "tools/list"))
+        return
+    with lock:
+        result = cached_tools()
+        # Strip nextCursor if offline and empty, so a client cannot loop.
+        if not result.get("tools"):
+            result.pop("nextCursor", None)
     to_client({"jsonrpc": "2.0", "id": message.get("id"), "result": result})
 
 
@@ -510,19 +663,19 @@ EMPTY_LISTS = {
 
 try:
     for line in sys.stdin.buffer:
-        try:
-            message = json.loads(line)
-        except Exception:
+        message, validation_error = validate_incoming_message(line)
+        if validation_error is not None:
+            to_client(validation_error)
             continue
-        if not isinstance(message, dict):
+        if message is None:
             continue
         method = message.get("method")
         message_id = message.get("id")
-        if method == "initialize":
+        if method == "initialize" and "id" in message:
             handle_initialize(message)
         elif method == "notifications/initialized":
             client_initialized = True   # the proxy initializes the remote itself
-        elif method == "tools/list":
+        elif method == "tools/list" and "id" in message:
             handle_tools_list(message, line)
         elif method == "tools/call" and message_id is not None:
             threading.Thread(target=handle_call, args=(message, line), daemon=True).start()
