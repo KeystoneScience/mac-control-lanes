@@ -74,19 +74,27 @@ def run(kind, args):
         remote_bin = ".local/share/mac-control-lanes/bin/agent-" + args[1] + "-mcp"
         command = python("ssh-mcp-client.py") + [remote["ssh_host"], remote_bin, *args[2:]]
     elif kind == "desktop" and not args:
+        run_pruner("peekaboo")
+        # The backend is started lazily (and again after each idle stop) through "desktop-backend",
+        # so the bridge check below runs at every start, not once per client session.
+        command = python("serialized-mcp.py") + [
+            "peekaboo", "--peekaboo", "--", *python("launch.py"), "desktop-backend",
+        ]
+    elif kind == "desktop-backend" and not args:
         socket = Path.home() / "Library/Application Support/Peekaboo/bridge.sock"
         if not bridge_accepts(socket):
-            # Missing or stale (the bridge app quit): start it in the background without waiting.
+            # Missing or stale (the bridge app quit): start it in the background and give it a few
+            # seconds. `peekaboo mcp` only uses the bridge (which holds Screen Recording) when pinned.
             subprocess.Popen(["/usr/bin/open", "-g", "-a", str(paths["peekaboo_app"])],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        run_pruner("peekaboo")
-        # No --bridge-socket pin: if the bridge app quits mid-session the CLI keeps working through
-        # Peekaboo's on-demand daemon instead of failing every call.
-        child = [
-            str(paths["peekaboo_cli"]), "mcp",
+            deadline = time.monotonic() + 5
+            while not bridge_accepts(socket) and time.monotonic() < deadline:
+                time.sleep(0.2)
+        pin = ["--bridge-socket", str(socket)] if bridge_accepts(socket) else []
+        command = [
+            str(paths["peekaboo_cli"]), "mcp", *pin,
             "--allow-foreground", "--allow-temporary-clipboard",
         ]
-        command = python("serialized-mcp.py") + ["peekaboo", "--peekaboo", "--", *child]
     elif kind == "chrome" and len(args) == 1:
         profile = cfg["profiles"][args[0]]
         directory = profile["directory"]
