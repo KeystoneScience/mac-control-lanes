@@ -40,7 +40,7 @@ enum BrokerMain {
         #else
         let dependencies = BrokerDependencies.standalone
         #endif
-        return try BrokerRuntime(directory: directory, role: role, dependencies: dependencies)
+        return try BrokerRuntime(directory: directory, role: role, dependencies: dependencies, bundleID: identity.bundleID)
     }
 
     @MainActor private static func runMenu(runtime: BrokerRuntime, identity: BrokerIdentity) throws {

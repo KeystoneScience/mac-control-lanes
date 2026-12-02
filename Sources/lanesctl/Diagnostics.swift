@@ -57,6 +57,8 @@ struct Diagnostics {
         if health.status == "error" { ok = false }; checks += [health.json, tabGroups().json, vm().json]
         let compatible = ["desktop", "chrome", "remote"].filter { (try? paths.compat([$0])) != nil }
         add("v1_compat", compatible.count == 3 ? "ok" : "info", compatible.isEmpty ? "v1 launchers not installed" : "Available launchers: " + compatible.joined(separator: ", "))
+        let lockedUse = LockedUseTool(paths: paths).doctorFinding(stateDir: state)  // informational only; never fails doctor
+        add("locked_use", lockedUse.status, lockedUse.detail)
         return .object(["ok": .bool(ok), "component": .string("lanesctl"), "state": .string(health.state), "next_step": .string(health.next), "checks": .array(checks)])
     }
 

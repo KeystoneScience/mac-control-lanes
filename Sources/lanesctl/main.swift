@@ -36,6 +36,8 @@ struct LanesCTL {
             }
             let ids = entries.keys.sorted()
             if json { try output(.object(["remotes": .array(ids.map(JSONValue.string))])) } else { for id in ids { print(id) } }
+        case .lockedUse(let operation):
+            return try LockedUseTool(paths: paths).run(operation)
         case .mcp(let lane, let surface, let engine, let fixture, let socket):
             if let fixture {
                 guard surface != .compat else { throw CLIError("Offline fixtures serve the compact surface only") }

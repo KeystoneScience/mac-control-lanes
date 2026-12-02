@@ -13,6 +13,13 @@ public enum MCLConstants {
     public static let maxInlineImageBytes = 512 * 1024
     public static let maxSocketPathBytes = 100
     public static let mcpProtocolVersion = "2025-11-25"
+    public static let authPluginIdentifierSuffix = "authplugin"
+    public static let guardianIdentifierSuffix = "guardian"
+    public static let authPluginInstallPath = "/Library/Security/SecurityAgentPlugins/MCLAuthorizationPlugin.bundle"
+    public static let authPluginMechanismName = "MCLAuthorizationPlugin:unlock,privileged"
+    public static let lockedUseSubruleName = "com.mac-control-lanes.locked-use-unlock"
+    public static let lockedUseSocketName = "locked-use.sock"
+    public static let lockedUseSystemSocketDir = "/Library/Application Support/MacControlLanes/run"
 }
 
 // MARK: - Sendable JSONValue
@@ -781,6 +788,34 @@ public struct VMStatusSnapshot: Sendable, Codable, Equatable {
     }
 }
 
+public struct LockedUseStatus: Codable, Equatable, Sendable {
+    public let installed: Bool
+    public let enabled: Bool
+    public let pluginRegistered: Bool
+    public let pausedUntilManualUnlock: Bool
+    public let guardianReady: Bool
+    public let activeLeaseID: String?
+    public let lastRelockReason: String?
+
+    public init(
+        installed: Bool = false,
+        enabled: Bool = false,
+        pluginRegistered: Bool = false,
+        pausedUntilManualUnlock: Bool = false,
+        guardianReady: Bool = false,
+        activeLeaseID: String? = nil,
+        lastRelockReason: String? = nil
+    ) {
+        self.installed = installed
+        self.enabled = enabled
+        self.pluginRegistered = pluginRegistered
+        self.pausedUntilManualUnlock = pausedUntilManualUnlock
+        self.guardianReady = guardianReady
+        self.activeLeaseID = activeLeaseID
+        self.lastRelockReason = lastRelockReason
+    }
+}
+
 public struct SystemStatusReport: Sendable, Codable, Equatable {
     public let version: String
     public let sessionState: GUISessionState
@@ -788,6 +823,7 @@ public struct SystemStatusReport: Sendable, Codable, Equatable {
     public let allowForegroundDefault: Bool
     public let vm: VMStatusSnapshot
     public let activeSessions: Int
+    public let lockedUse: LockedUseStatus?
 
     public init(
         version: String = MCLConstants.contractVersion,
@@ -795,7 +831,8 @@ public struct SystemStatusReport: Sendable, Codable, Equatable {
         permissions: PermissionSnapshot,
         allowForegroundDefault: Bool = true,
         vm: VMStatusSnapshot = VMStatusSnapshot(state: .notConfigured),
-        activeSessions: Int = 0
+        activeSessions: Int = 0,
+        lockedUse: LockedUseStatus? = nil
     ) {
         self.version = version
         self.sessionState = sessionState
@@ -803,6 +840,7 @@ public struct SystemStatusReport: Sendable, Codable, Equatable {
         self.allowForegroundDefault = allowForegroundDefault
         self.vm = vm
         self.activeSessions = activeSessions
+        self.lockedUse = lockedUse
     }
 }
 

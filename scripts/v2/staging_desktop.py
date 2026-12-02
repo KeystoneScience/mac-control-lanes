@@ -80,7 +80,8 @@ def edit(client, app_path):
     def inspect(handle):
         metadata, outline = call("observe", window=handle)
         require(metadata.get("window") == handle and metadata.get("coverage") == "exact_ax" and
-                re.search(r'^ *[\w.-]+ win "?' + re.escape(title) + r'(?:\.txt)?"?(?= |$)', outline, re.M), "Scratch window identity not verified")
+                re.search(r'^ *[\w.-]+ win "?' + re.escape(title) + r'(?:\.txt)?"?(?= |$)', outline, re.M),
+                f"Scratch window identity not verified (meta={metadata}, outline={outline[:240]!r})")
         return metadata, outline
 
     def bind(expected):
@@ -97,28 +98,26 @@ def edit(client, app_path):
         require(result.get("targetHandle") == window and result.get("baseReceipt") == receipt and len(steps) == 1 and
                 steps[0].get("tier") == 1 and steps[0].get("outcome") == "verified_effect", "Background AX effect not verified; not retrying")
 
+    primary_error = None
     try:
         subprocess.run(["/usr/bin/open", "-g", "-a", "/System/Applications/TextEdit.app", "-n", document,
                         "--args", "-ApplePersistenceIgnoreState", "YES"], check=True, timeout=8)
-        handles = until(windows, "Scratch TextEdit window did not appear")
-        require(len(handles) == 1, "Not exactly one new TextEdit window; refusing input")
-        window = handles[0]
-
         def settled_inspect():
-            result = client.request("tools/call", {"name": "observe", "arguments": {"window": window}})
-            data = result.get("structuredContent", {})
-            if result.get("isError"):
-                if data.get("error") == "visibility_unverified":
-                    return None
-                require(False, f"observe: {data.get('error', 'staging call not verified')}")
-            outline = "\n".join(block["text"] for block in result["content"] if block.get("type") == "text")
-            if data.get("window") == window and data.get("coverage") == "exact_ax" and re.search(
-                r'^ *[\w.-]+ win "?' + re.escape(title) + r'(?:\.txt)?"?(?= |$)', outline, re.M
-            ):
-                return data, outline
+            for handle in windows():
+                result = client.request("tools/call", {"name": "observe", "arguments": {"window": handle}})
+                data = result.get("structuredContent", {})
+                if result.get("isError"):
+                    if data.get("error") in ("visibility_unverified", "stale_ref"):
+                        continue
+                    require(False, f"observe: {data.get('error', 'staging call not verified')}")
+                outline = "\n".join(block["text"] for block in result["content"] if block.get("type") == "text")
+                if data.get("window") == handle and data.get("coverage") == "exact_ax" and re.search(
+                    r'^ *[\w.-]+ win "?' + re.escape(title) + r'(?:\.txt)?"?(?= |$)', outline, re.M
+                ):
+                    return handle, data, outline
             return None
 
-        until(settled_inspect, "Scratch TextEdit window did not settle for exact observation")
+        window, _, _ = until(settled_inspect, "Scratch TextEdit window did not settle for exact observation")
         # Live exact-window ScreenCaptureKit progressive 640px overview + exact pixel dedup check
         img1 = client.request("tools/call", {"name": "observe", "arguments": {"window": window, "image": {}}})
         require(not img1.get("isError"), f"observe(image): {img1.get('structuredContent', {}).get('error', 'failed')}")
@@ -162,6 +161,9 @@ def edit(client, app_path):
         verified_close = True
         until(lambda: document.read_text(encoding="utf-8") == seed + insertion,
               "Scratch document disk readback did not match after close", seconds=8)
+    except Exception as exc:
+        primary_error = exc
+        raise
     finally:
         try:
             if window is not None and not verified_close and window in windows():
@@ -171,6 +173,9 @@ def edit(client, app_path):
                     call("manage", op="window.close", window=window, requestID=str(uuid.uuid4()))
                     until(lambda: window not in windows(), "Scratch window closure not verified")
                     verified_close = True
+        except Exception:
+            if primary_error is None:
+                raise
         finally:
             if verified_close:
                 document.unlink()

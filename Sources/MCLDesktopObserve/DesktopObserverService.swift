@@ -68,16 +68,21 @@ public actor DesktopObserverService: DesktopObserverProtocol {
     private var deliveredViews = ObservationLRU<ViewKey, String>(capacity: 64)
     private var latestLease: ObservationLease?
     private var latestEvidence: ObservationEvidence?
+    /// Optional opt-in hook consulted only when the session is locked. Returning `true` means a locked-use turn
+    /// was prepared; the session must still sample `.active` afterwards or the call fails exactly as before.
+    private let lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)?
 
     public init(context: SessionContext, projector: any SemanticProjectorProtocol, oracle: SessionOracle = SessionOracle(),
                 permissions: PermissionProbe = PermissionProbe(), backend: any DesktopObservationBackend = NativeDesktopObservationBackend(),
-                now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+                now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+                lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)? = nil) {
         self.owner = context
         self.projector = projector
         self.oracle = oracle
         self.permissions = permissions
         self.backend = backend
         self.now = now
+        self.lockedSessionHandler = lockedSessionHandler
     }
 
     deinit { latestLease?.revoke() }
@@ -101,6 +106,19 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         }
     }
 
+    /// Gives the locked-use hook (if any) one chance to prepare a turn before `gate()` refuses a locked session.
+    /// Without a hook, or when it declines/fails, the caller falls through to `gate()`, which throws `.sessionLocked`.
+    private func admitLockedSession() async throws {
+        guard let lockedSessionHandler, sampleState() == .locked else { return }
+        let prepared: Bool
+        do { prepared = try await lockedSessionHandler(owner) }
+        catch is CancellationError { throw CancellationError() }
+        catch { prepared = false }
+        guard prepared, sampleState() == .active else {
+            throw MCLError(code: .sessionLocked, message: "The GUI session is locked.")
+        }
+    }
+
     private func gate() throws {
         try Task.checkCancellation()
         let state = sampleState()
@@ -112,7 +130,8 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         try Self.requireActive(state)
     }
 
-    public func listWindows(appBundleID: String?) throws -> [WindowDescriptor] {
+    public func listWindows(appBundleID: String?) async throws -> [WindowDescriptor] {
+        try await admitLockedSession()
         try gate()
         let rows = try backend.inventory(bundleID: appBundleID, windowID: nil, accessibility: permissions.currentPermissions().accessibility == .granted)
         try gate()
@@ -169,6 +188,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
 
     public func observeWindow(windowHandle: String, surface: String = "window", sinceReceipt: String? = nil, find: FindQuery? = nil,
                               includeImage: Bool = false, crop: RectValue? = nil, maxEdge: Int? = nil, context: SessionContext) async throws -> MCPCallResult {
+        try await admitLockedSession()
         try gate()
         guard context.clientID == owner.clientID, context.laneID == owner.laneID, context.laneKind == owner.laneKind,
               context.generation == owner.generation else { throw MCLError(code: .staleRef, message: "Handle belongs to a different observation session.") }

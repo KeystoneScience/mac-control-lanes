@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "MCLContracts", targets: ["MCLContracts"]),
+        .library(name: "MCLLockedUse", targets: ["MCLLockedUse"]),
         .library(name: "MCLProtocol", targets: ["MCLProtocol"]),
         .library(name: "MCLSemantics", targets: ["MCLSemantics"]),
         .library(name: "MCLRouting", targets: ["MCLRouting"]),
@@ -17,6 +18,7 @@ let package = Package(
         .library(name: "MCLBrowserEngine", targets: ["MCLBrowserEngine"]),
         .library(name: "MCLVirtualization", targets: ["MCLVirtualization"]),
         .executable(name: "MacControlLanes", targets: ["MacControlLanesApp"]),
+        .executable(name: "MCLLockScreenGuardian", targets: ["MCLLockScreenGuardian"]),
         .executable(name: "lanesctl", targets: ["lanesctl"]),
         .executable(name: "lanes-login", targets: ["lanes-login"]),
         .executable(name: "lanes-vm", targets: ["lanes-vm"]),
@@ -31,6 +33,21 @@ let package = Package(
             name: "MCLContractsTests",
             dependencies: ["MCLContracts"],
             path: "SwiftTests/MCLContractsTests"
+        ),
+        .target(
+            name: "MCLLockedUse",
+            dependencies: ["MCLContracts"],
+            path: "Sources/MCLLockedUse"
+        ),
+        .executableTarget(
+            name: "MCLLockScreenGuardian",
+            dependencies: ["MCLContracts", "MCLLockedUse", "MCLDesktopObserve"],
+            path: "Sources/MCLLockScreenGuardian"
+        ),
+        .testTarget(
+            name: "MCLLockedUseTests",
+            dependencies: ["MCLLockedUse", "MCLContracts"],
+            path: "SwiftTests/MCLLockedUseTests"
         ),
 
         // Astra-01: MCP stdio JSON-RPC, ultra-lean tool catalogs, Unix socket IPC
@@ -140,6 +157,7 @@ let package = Package(
             name: "MacControlLanesApp",
             dependencies: [
                 "MCLContracts",
+                "MCLLockedUse",
                 "MCLProtocol",
                 "MCLSemantics",
                 "MCLRouting",
@@ -181,7 +199,7 @@ let package = Package(
         // Astra-09: Lightweight native CLI & MCP stdio relay (no AppKit/VZ linkage)
         .executableTarget(
             name: "lanesctl",
-            dependencies: ["MCLContracts", "MCLProtocol", "MCLSemantics"],
+            dependencies: ["MCLContracts", "MCLProtocol", "MCLSemantics", "MCLLockedUse"],
             path: "Sources/lanesctl"
         ),
         .testTarget(

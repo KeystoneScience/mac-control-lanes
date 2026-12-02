@@ -7,15 +7,24 @@ unset CDPATH
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 arch=${RELEASE_ARCH:-$(uname -m)}; vm=${WITH_VM:-0}
 if [[ -z ${WITH_VM+x} && $arch == arm64 ]]; then vm=1; fi
-parts=(. Contents/Helpers/lanesctl Contents/Helpers/lanes-login)
+parts=(. Contents/Helpers/lanesctl Contents/Helpers/lanes-login
+  Contents/Helpers/MCLLockScreenGuardian.app Contents/Library/Security/MCLAuthorizationPlugin.bundle)
 if [[ $vm == 1 ]]; then parts+=(Contents/Helpers/lanes-vm); fi
+identifier() {
+  case $1 in
+    .) echo com.mac-control-lanes.app;;
+    */MCLLockScreenGuardian.app) echo com.mac-control-lanes.app.guardian;;
+    */MCLAuthorizationPlugin.bundle) echo com.mac-control-lanes.app.authplugin;;
+    *) echo "com.mac-control-lanes.app.${1##*/}";;
+  esac
+}
 for app in "$@"; do
   /usr/bin/python3 -IB "$here/bundle.py" audit "$app" "$arch" "$vm" release
   /usr/bin/codesign --verify --strict --deep --all-architectures "$app"
   if [[ -e "$app/Contents/CodeResources" ]]; then xcrun stapler validate "$app"; fi
   for relative in "${parts[@]}"; do
-    item="$app"; id=com.mac-control-lanes.app
-    if [[ $relative != . ]]; then item="$app/$relative"; id+=".${relative##*/}"; fi
+    item="$app"; id=$(identifier "$relative")
+    if [[ $relative != . ]]; then item="$app/$relative"; fi
     policy="anchor apple generic and identifier \"$id\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM_ID\""
     /usr/bin/codesign --verify --strict --all-architectures -R "=$policy" "$item"
   done

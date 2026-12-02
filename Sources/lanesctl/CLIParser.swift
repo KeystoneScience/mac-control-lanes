@@ -15,6 +15,7 @@ enum Command {
     case mcp(lane: String, surface: MCPSurface?, engine: Engine?, fixture: String?, socket: String?)
     case vm([String])
     case remote(operation: String, id: String?, lane: String?, config: String?, json: Bool)
+    case lockedUse(LockedUseOperation)
 }
 
 enum CLIParser {
@@ -25,6 +26,9 @@ enum CLIParser {
     lanesctl mcp --lane ID [--surface compact|compat] [--engine native|compat] [--fixture PATH | --socket PATH]
     lanesctl vm list|status|create|start|stop|login|delete [HELPER OPTIONS...]
     lanesctl remote list [--json] | check ID | mcp ID [--lane desktop|PROFILE] [--config PATH]
+    lanesctl locked-use status [--json] [--state-dir PATH] | enable | disable [--state-dir PATH]
+    lanesctl locked-use install [--dry-run] [--i-understand-adhoc-is-insecure] | uninstall [--dry-run] [--force]
+    lanesctl locked-use test-curtain [--seconds N] [--capture-probe]
     Live MCP: set MCL_CLIENT_ID to the paired client UUID. Store its token in the private file
     $MCL_CONFIG_DIR/clients/<id>.token or set MCL_TOKEN_FILE. No automatic pairing.
     lanesctl mcp --fixture PATH [--lane ID] serves a synthetic scenario or a JSON object with optional state and canned calls. No host access.
@@ -61,7 +65,37 @@ enum CLIParser {
             let options = try Options(Array(tail.dropFirst(hasID ? 2 : 1)), values: op == "mcp" ? ["--config", "--lane"] : ["--config"], flags: op == "list" ? ["--json"] : [])
             if let lane = options["--lane"], !validID(lane) { throw CLIError("Invalid remote lane") }
             return .remote(operation: op, id: id, lane: options["--lane"], config: options["--config"], json: options.json)
+        case "locked-use":
+            return .lockedUse(try parseLockedUse(tail))
         default: throw CLIError("Unknown command; use lanesctl --help")
+        }
+    }
+
+    static func parseLockedUse(_ tail: [String]) throws -> LockedUseOperation {
+        guard let op = tail.first else { throw CLIError("Unknown or missing locked-use operation") }
+        let rest = Array(tail.dropFirst())
+        switch op {
+        case "status":
+            let options = try Options(rest, values: ["--state-dir"], flags: ["--json"])
+            return .status(json: options.json, stateDir: options["--state-dir"])
+        case "enable", "disable":
+            let options = try Options(rest, values: ["--state-dir"])
+            return op == "enable" ? .enable(stateDir: options["--state-dir"]) : .disable(stateDir: options["--state-dir"])
+        case "install":
+            let options = try Options(rest, values: [], flags: ["--dry-run", "--i-understand-adhoc-is-insecure"])
+            return .install(dryRun: options.has("--dry-run"), allowAdHoc: options.has("--i-understand-adhoc-is-insecure"))
+        case "uninstall":
+            let options = try Options(rest, values: [], flags: ["--dry-run", "--force"])
+            return .uninstall(dryRun: options.has("--dry-run"), force: options.has("--force"))
+        case "test-curtain":
+            let options = try Options(rest, values: ["--seconds"], flags: ["--capture-probe"])
+            let seconds = try options["--seconds"].map { raw -> Int in
+                guard raw.wholeMatch(of: /[0-9]{1,2}/) != nil, let value = Int(raw), (1...30).contains(value) else { throw CLIError("--seconds must be 1...30") }
+                return value
+            } ?? 3
+            return .testCurtain(seconds: seconds, captureProbe: options.has("--capture-probe"))
+        default:
+            throw CLIError("Unknown or missing locked-use operation")
         }
     }
 
@@ -78,6 +112,7 @@ enum CLIParser {
     private struct Options {
         var entries = [String: String]()
         var json: Bool { entries["--json"] != nil }
+        func has(_ flag: String) -> Bool { entries[flag] != nil }
         subscript(_ key: String) -> String? { entries[key] }
         init(_ tail: [String], values: Set<String>, flags: Set<String> = []) throws {
             var arguments = tail.makeIterator()

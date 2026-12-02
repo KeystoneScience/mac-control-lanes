@@ -40,6 +40,56 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertFalse(dest.exists())
 
+    def test_dev_signing_overrides_are_validated_before_output(self):
+        cases = ({"SIGNING_IDENTITY": "Developer ID Application: Example", "TEAM_ID": ""},
+                 {"SIGNING_IDENTITY": "Developer ID Application: Example", "TEAM_ID": "short"},
+                 {"SIGNING_IDENTITY": "", "TEAM_ID": "lowercase1"})
+        for overrides in cases:
+            with self.subTest(**overrides):
+                env = {**os.environ, **overrides}
+                dest = self.work / "dev"
+                proc = subprocess.run([bundle.ROOT / "build.sh", "dev", dest], env=env, capture_output=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(dest.exists())
+
+    def test_authorization_plugin_linkage_policy(self):
+        allowed = sorted(bundle.AUTHPLUGIN_DYLIBS)
+        bundle.check_authplugin_linkage(allowed, ["_AuthorizationPluginCreate"])
+        security = "/System/Library/Frameworks/Security.framework/Versions/A/Security"
+        bundle.check_authplugin_linkage([security, "/usr/lib/libSystem.B.dylib"], ["_AuthorizationPluginCreate"])
+        rejected = (
+            (allowed + ["/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"], ["_AuthorizationPluginCreate"]),
+            (allowed + ["/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit"], ["_AuthorizationPluginCreate"]),
+            (allowed + ["/System/Library/Frameworks/Virtualization.framework/Versions/A/Virtualization"], ["_AuthorizationPluginCreate"]),
+            (allowed + ["@rpath/libswiftCore.dylib"], ["_AuthorizationPluginCreate"]),
+            (allowed + ["/usr/lib/swift/libswiftCore.dylib"], ["_AuthorizationPluginCreate"]),
+            (["/usr/lib/libSystem.B.dylib"], ["_AuthorizationPluginCreate"]),
+            (allowed, ["_AuthorizationPluginCreate", "_mclQueryBrokerUnlockLease"]),
+            (allowed, []),
+        )
+        for dylibs, exports in rejected:
+            with self.subTest(dylibs=dylibs[-1:], exports=exports):
+                with self.assertRaises(SystemExit):
+                    bundle.check_authplugin_linkage(dylibs, exports)
+
+    def test_nested_code_policy(self):
+        for mode_id in (bundle.BASE_ID, bundle.BASE_ID + ".dev"):
+            with self.subTest(bundle_id=mode_id):
+                policies = bundle.nested_info(mode_id, "2.0.0", "42")
+                guardian = policies[bundle.GUARDIAN_APP + "/Contents/Info.plist"]
+                plugin = policies[bundle.AUTHPLUGIN_BUNDLE + "/Contents/Info.plist"]
+                self.assertEqual(guardian["CFBundleIdentifier"], mode_id + ".guardian")
+                self.assertIs(guardian["LSUIElement"], True)
+                self.assertEqual((guardian["CFBundlePackageType"], guardian["CFBundleVersion"]), ("APPL", "42"))
+                self.assertEqual(plugin["CFBundleIdentifier"], mode_id + ".authplugin")
+                self.assertEqual((plugin["CFBundlePackageType"], plugin["CFBundleExecutable"]), ("BNDL", "MCLAuthorizationPlugin"))
+                self.assertEqual((plugin["CFBundleShortVersionString"], plugin["CFBundleVersion"]), ("2.0.0", "42"))
+                self.assertNotIn("__", json.dumps(plugin))
+                self.assertEqual(bundle.signing_identifier(mode_id, bundle.GUARDIAN), mode_id + ".guardian")
+                self.assertEqual(bundle.signing_identifier(mode_id, bundle.AUTHPLUGIN), mode_id + ".authplugin")
+                self.assertEqual(bundle.signing_identifier(mode_id, "Contents/Helpers/lanesctl"), mode_id + ".lanesctl")
+                self.assertEqual(bundle.signing_identifier(mode_id, "Contents/MacOS/MacControlLanes"), mode_id)
+
     def test_notarization_without_key_never_creates_output(self):
         env = {key: value for key, value in os.environ.items() if not key.startswith("ASC_")}
         proc = subprocess.run([bundle.ROOT / "scripts/v2/notarize.sh", self.work], env=env, capture_output=True)

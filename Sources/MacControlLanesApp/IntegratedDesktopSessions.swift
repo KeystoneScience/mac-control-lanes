@@ -11,21 +11,26 @@ import MCLDesktopObserve
     private let projector: any SemanticProjectorProtocol, router: any AppRouterProtocol
     private let journal: RequestLedger, oracle: SessionOracle, permissions: PermissionProbe
     private let makeBackend: () -> any DesktopObservationBackend, makeBridge: () -> ObservationInputBridge
+    private let lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)?
     private var sessions: [InputScope: Session] = [:]
 
     init(projector: any SemanticProjectorProtocol, router: any AppRouterProtocol, journal: RequestLedger,
          oracle: SessionOracle, permissions: PermissionProbe,
          makeBackend: @escaping () -> any DesktopObservationBackend = { NativeDesktopObservationBackend() },
-         makeBridge: (() -> ObservationInputBridge)? = nil) {
+         makeBridge: (() -> ObservationInputBridge)? = nil,
+         lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)? = nil) {
         self.projector = projector; self.router = router; self.journal = journal; self.oracle = oracle; self.permissions = permissions
         self.makeBackend = makeBackend; self.makeBridge = makeBridge ?? { ObservationInputBridge(router: router) }
+        self.lockedSessionHandler = lockedSessionHandler
     }
 
     private func session(_ context: SessionContext) -> Session {
         let key = InputScope(context)
         if let existing = sessions[key] { return existing }
         let driver = makeBridge()
-        let session = Session(observer: DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions, backend: makeBackend()),
+        let handler = context.laneKind == .desktop ? lockedSessionHandler : nil
+        let session = Session(observer: DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions,
+                                                               backend: makeBackend(), lockedSessionHandler: handler),
                               driver: driver, input: DesktopInputService(driver: driver, router: router, ledger: journal))
         sessions[key] = session
         return session

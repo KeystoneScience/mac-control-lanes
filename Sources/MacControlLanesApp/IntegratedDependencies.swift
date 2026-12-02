@@ -21,8 +21,9 @@ extension BrokerDependencies {
         defer { withExtendedLifetime(store) {} }
         let projector = SemanticEngine(), router = AppRoutingRegistry()
         let journal = try RequestLedger(journal: directory.appendingPathComponent("input-journal.json"))
+        let relay = role == .host ? LockedSessionRelay() : nil
         let services = IntegratedDesktopSessions(projector: projector, router: router, journal: journal,
-                                                oracle: oracle, permissions: permissions)
+                                                oracle: oracle, permissions: permissions, lockedSessionHandler: relay?.handler)
         let context = SessionContext(clientID: "broker-status", laneID: "desktop", laneKind: .desktop, allowForeground: role == .host)
         let observer = DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions)
         let config = role == .host ? try BrowserLaneBindings.load(directory: directory, stagingWorker: stagingWorker) : .empty
@@ -33,7 +34,7 @@ extension BrokerDependencies {
         let vm: any VMSupervisorProtocol = role == .host ? try VMSupervisor(store: VMManifestStore(root: vmRoot)) : Self.standalone.vm
         let executor = IntegratedMCPToolExecutor(role: role, desktop: services, observer: observer, browser: browser, vm: vm)
         return Self(observer: observer, input: services, browser: browser, vm: vm, router: router, toolExecutor: executor,
-                    retire: { context in await executor.retire(context) })
+                    retire: { context in await executor.retire(context) }, lockedSessionRelay: relay)
     }
 }
 

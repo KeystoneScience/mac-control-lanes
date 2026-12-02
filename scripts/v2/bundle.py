@@ -16,6 +16,20 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE_ID = "com.mac-control-lanes.app"
+GUARDIAN_APP = "Contents/Helpers/MCLLockScreenGuardian.app"
+GUARDIAN = GUARDIAN_APP + "/Contents/MacOS/MCLLockScreenGuardian"
+AUTHPLUGIN_BUNDLE = "Contents/Library/Security/MCLAuthorizationPlugin.bundle"
+AUTHPLUGIN = AUTHPLUGIN_BUNDLE + "/Contents/MacOS/MCLAuthorizationPlugin"
+# The authorization plug-in is loaded into SecurityAgent/authorizationhost: pure C/Obj-C, no Swift runtime, no GUI stack.
+AUTHPLUGIN_DYLIBS = frozenset({
+    "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+    "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+    "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+    "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration",
+    "/usr/lib/libobjc.A.dylib",
+    "/usr/lib/libSystem.B.dylib",
+})
+AUTHPLUGIN_EXPORTS = ["_AuthorizationPluginCreate"]
 
 
 def require(condition, message):
@@ -46,6 +60,36 @@ def output_dir(raw, mode):
     print(path)
 
 
+def check_authplugin_linkage(dylibs, exports):
+    """Exact policy for the authorization plug-in's load commands and exported symbols."""
+    unexpected = sorted(set(dylibs) - AUTHPLUGIN_DYLIBS)
+    require(not unexpected, f"Unexpected authorization plug-in linkage: {unexpected}")
+    require("/System/Library/Frameworks/Security.framework/Versions/A/Security" in dylibs, "Authorization plug-in must link Security")
+    require(sorted(exports) == AUTHPLUGIN_EXPORTS, f"Unexpected authorization plug-in exports: {sorted(exports)}")
+
+
+def signing_identifier(bundle_id, relative):
+    if relative == "Contents/MacOS/MacControlLanes":
+        return bundle_id
+    if relative == GUARDIAN:
+        return bundle_id + ".guardian"
+    if relative == AUTHPLUGIN:
+        return bundle_id + ".authplugin"
+    return bundle_id + "." + Path(relative).name
+
+
+def nested_info(bundle_id, version, build):
+    """Exact Info.plist policies for the nested guardian app and authorization plug-in."""
+    guardian = dict(CFBundleIdentifier=bundle_id + ".guardian", CFBundleExecutable="MCLLockScreenGuardian",
+                    CFBundleName="MCLLockScreenGuardian", CFBundlePackageType="APPL", CFBundleInfoDictionaryVersion="6.0",
+                    CFBundleShortVersionString=version, CFBundleVersion=build, LSMinimumSystemVersion="15.0", LSUIElement=True)
+    template = (ROOT / "plugin/Info.plist.in").read_text()
+    for key, value in (("__BUNDLE_ID__", bundle_id + ".authplugin"), ("__VERSION__", version), ("__BUILD__", build)):
+        template = template.replace(key, value)
+    return {GUARDIAN_APP + "/Contents/Info.plist": guardian,
+            AUTHPLUGIN_BUNDLE + "/Contents/Info.plist": plistlib.loads(template.encode())}
+
+
 def contents(app, arch, vm, mode):
     require(mode in ("dev", "release") and arch in ("arm64", "x86_64") and vm in ("0", "1"), "Invalid build policy")
     require(vm == "0" or arch == "arm64", "VM requires arm64")
@@ -57,7 +101,10 @@ def contents(app, arch, vm, mode):
     binaries = [main, "Contents/Helpers/lanesctl", "Contents/Helpers/lanes-login"]
     if vm == "1":
         binaries.append("Contents/Helpers/lanes-vm")
-    expected = set(binaries + [login, "Contents/Info.plist", "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources"])
+    binaries += [GUARDIAN, AUTHPLUGIN]
+    nested = [GUARDIAN_APP, AUTHPLUGIN_BUNDLE]
+    expected = set(binaries + [login, "Contents/Info.plist", "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources"] +
+                   [f"{item}/Contents/{leaf}" for item in nested for leaf in ("Info.plist", "_CodeSignature/CodeResources")])
     if mode == "release" and (app / "Contents/CodeResources").exists():
         expected.add("Contents/CodeResources")
     directories = {str(parent) for item in expected for parent in Path(item).parents}
@@ -79,6 +126,8 @@ def contents(app, arch, vm, mode):
                     CFBundleVersion=info.get("CFBundleVersion"), CFBundleShortVersionString=info.get("CFBundleShortVersionString"))
     require(plistlib.dumps(info) == plistlib.dumps(template), "Info.plist differs from bundle policy")
     require(re.fullmatch(r"[1-9][0-9]{0,3}", info["CFBundleVersion"]) and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", info["CFBundleShortVersionString"]), "Invalid bundle version")
+    for relative, policy in nested_info(bundle_id, info["CFBundleShortVersionString"], info["CFBundleVersion"]).items():
+        require(plistlib.dumps(plistlib.loads((app / relative).read_bytes())) == plistlib.dumps(policy), f"Unexpected nested Info.plist: {relative}")
     agent = {"Label": bundle_id + ".login", "BundleProgram": "Contents/Helpers/lanes-login", "RunAtLoad": True, "LimitLoadToSessionType": "Aqua"}
     require(plistlib.dumps(plistlib.loads((app / login).read_bytes())) == plistlib.dumps(agent), "Unexpected login item policy")
     for relative in binaries:
@@ -86,7 +135,7 @@ def contents(app, arch, vm, mode):
         slices = subprocess.check_output(["/usr/bin/lipo", "-archs", binary], text=True).split()
         require(slices == [arch], f"Unexpected slices: {relative}: {slices}")
         meta = subprocess.check_output(["/usr/bin/codesign", "-dvvv", "--arch", arch, binary], stderr=subprocess.STDOUT, text=True)
-        identifier = bundle_id if relative == main else bundle_id + "." + binary.name
+        identifier = signing_identifier(bundle_id, relative)
         require(f"Identifier={identifier}" in meta.splitlines() and re.search(r"flags=0x[\da-f]+\([^)]*\bruntime\b", meta), f"Bad signing identity/runtime: {relative}")
         proc = subprocess.run(["/usr/bin/codesign", "--display", "--arch", arch, "--entitlements", "-", "--xml", binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         actual = plistlib.loads(proc.stdout) if proc.stdout else {}
@@ -99,12 +148,19 @@ def contents(app, arch, vm, mode):
         target = [block for block in commands if re.search(r"\bcmd LC_BUILD_VERSION\b", block)]
         require(len(target) == 1 and re.search(r"\bplatform (?:1|macos)\s", target[0], re.I) and
                 re.search(r"\bminos 15\.0(?:\.0)?\s", target[0]), f"Wrong deployment target: {relative}")
+        dylibs = []
         for block in commands:
             if re.search(r"\bcmd LC_(?:LOAD(?:_WEAK|_UPWARD)?|REEXPORT|LAZY_LOAD)_DYLIB\b", block):
                 require(re.search(r"^\s+name (?:/System/Library/|/usr/lib/|@rpath/libswift[^/ ]*\.dylib \(offset)", block, re.M)
                         and "/../" not in block, f"Non-system dylib: {relative}")
+                dylibs.append(re.search(r"^\s+name (.+) \(offset [0-9]+\)$", block, re.M)[1])
             if re.search(r"\bcmd LC_RPATH\b", block):
-                require(re.search(r"^\s+path /usr/lib/swift \(offset", block, re.M), f"Unsafe runtime search path: {relative}")
+                require(relative != AUTHPLUGIN and re.search(r"^\s+path /usr/lib/swift \(offset", block, re.M), f"Unsafe runtime search path: {relative}")
+        header = subprocess.check_output(["/usr/bin/otool", "-hv", binary], text=True)
+        require(re.search(r"\b" + ("BUNDLE" if relative == AUTHPLUGIN else "EXECUTE") + r"\b", header), f"Unexpected Mach-O file type: {relative}")
+        if relative == AUTHPLUGIN:
+            exports = subprocess.check_output(["/usr/bin/nm", "-gjU", binary], text=True).split()
+            check_authplugin_linkage(dylibs, exports)
     return info, binaries
 
 
@@ -162,16 +218,28 @@ def smoke(out, app):
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "HOME": str(home), "CFFIXED_USER_HOME": str(home),
                "TMPDIR": str(temp) + "/", "MCL_STATE_DIR": str(state), "MCL_CONFIG_DIR": str(config), "MCL_DATA_DIR": str(data),
                "XDG_CONFIG_HOME": str(config), "XDG_DATA_HOME": str(data), "XDG_STATE_HOME": str(state), "XDG_CACHE_HOME": str(temp)}
-        for name in binaries:
-            print(f"--self-test: {Path(name).name}", flush=True)
+        # The authorization plug-in is a loadable MH_BUNDLE, not an executable; smoke.sh audits its linkage/exports.
+        executables = [name for name in binaries if name != AUTHPLUGIN]
+        for name in executables:
+            json_output = name == GUARDIAN
+            print(f"--self-test: {Path(name).name}" + (" (JSON)" if json_output else ""), flush=True)
             command = out / "bin/lanesctl" if name.endswith("/lanesctl") else app / name
-            with subprocess.Popen([command, "--self-test"], env=env, cwd=home, stdin=subprocess.DEVNULL, start_new_session=True) as proc:
+            with subprocess.Popen([command, "--self-test"], env=env, cwd=home, stdin=subprocess.DEVNULL, start_new_session=True,
+                                  stdout=subprocess.PIPE if json_output else None) as proc:
                 try:
-                    require(proc.wait(timeout=30) == 0, f"Self-test failed: {name}")
+                    stdout, _ = proc.communicate(timeout=30)
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
                     raise SystemExit(f"Self-test timed out: {name}")
-    print(f"Smoke passed ({os.uname().machine}, {len(binaries)} executables).")
+                require(proc.returncode == 0, f"Self-test failed: {name}")
+            if json_output:
+                try:
+                    json.loads(stdout)
+                except ValueError:
+                    raise SystemExit(f"Self-test did not print valid JSON: {name}")
+                sys.stdout.buffer.write(stdout)
+                sys.stdout.flush()
+    print(f"Smoke passed ({os.uname().machine}, {len(executables)} executables).")
 
 
 if __name__ == "__main__":

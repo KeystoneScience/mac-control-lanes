@@ -129,7 +129,7 @@ class NativeProbe(unittest.TestCase):
 class SocketIsolationTests(NativeProbe):
     fixture = "socket_guard.swift"
     module = "Sources/lanesctl"
-    dependencies = ("MCLProtocol", "MCLSemantics")
+    dependencies = ("MCLProtocol", "MCLSemantics", "MCLLockedUse")
     sources = tuple(f"Sources/lanesctl/{name}.swift" for name in (
         "CLIParser", "RuntimePaths", "SocketRelay", "TOMLConfigReader",
     ))

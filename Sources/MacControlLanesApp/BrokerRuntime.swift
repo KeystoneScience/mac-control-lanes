@@ -11,6 +11,8 @@ struct BrokerDependencies: Sendable {
     let router: any AppRouterProtocol
     let toolExecutor: any MCPToolExecutorProtocol
     var retire: @MainActor @Sendable (SessionContext) async -> Void = { _ in }
+    /// Host-only hook the desktop observers consult when the session is locked (nil ⇒ unchanged behaviour).
+    var lockedSessionRelay: LockedSessionRelay? = nil
 }
 
 enum BrokerRole: String, Sendable { case host, guest }
@@ -237,6 +239,8 @@ final class BrokerState {
 final class BrokerRuntime {
     let state: BrokerState
     let directory: URL
+    /// Opt-in locked use (default OFF). Host role only; guest/VM/remote brokers never create one.
+    let lockedUse: LockedUseCoordinator?
     private let dependencies: BrokerDependencies
     private var refreshing = false
     private struct Pending {
@@ -244,12 +248,26 @@ final class BrokerRuntime {
     }
     private var pending: [UUID: Pending] = [:]
 
-    init(directory: URL, role: BrokerRole, dependencies: BrokerDependencies) throws {
+    init(directory: URL, role: BrokerRole, dependencies: BrokerDependencies, bundleID: String = MCLConstants.devBundleID) throws {
         self.directory = directory
         self.dependencies = dependencies
-        state = try BrokerState(role: role, store: PairingStore(directory: directory))
-        state.onPause = { [weak self] in self?.pending.values.filter(\.mutation).forEach { $0.task.cancel() } }
+        let state = try BrokerState(role: role, store: PairingStore(directory: directory))
+        self.state = state
+        if role == .host {
+            let coordinator = LockedUseCoordinator.live(directory: directory, bundleID: bundleID) { state.snapshot().isPaused }
+            dependencies.lockedSessionRelay?.bind { [weak coordinator] context in
+                try await coordinator?.prepareLockedTurn(for: context) ?? false
+            }
+            lockedUse = coordinator
+        } else {
+            lockedUse = nil
+        }
+        state.onPause = { [weak self] in
+            self?.lockedUse?.brokerPaused()
+            self?.pending.values.filter(\.mutation).forEach { $0.task.cancel() }
+        }
         state.onDisconnect = { [weak self] session, context in
+            self?.lockedUse?.clientDisconnected(context)
             let calls = self?.pending.values.filter { $0.session == session } ?? []
             calls.forEach { $0.task.cancel() }
             Task {
@@ -296,6 +314,9 @@ final class BrokerRuntime {
             if state.snapshot().role == .guest {
                 guard Self.guestTools.contains(name), context.laneKind == .desktop, context.laneID == "desktop" else { throw BrokerState.denied }
             }
+            let tracksLockedUse = context.laneKind == .desktop && lockedUse != nil
+            if tracksLockedUse { lockedUse?.callStarted() }
+            defer { if tracksLockedUse { lockedUse?.callFinished() } }
             let key = UUID()
             let task = Task { [dependencies] in
                 guard !Task.isCancelled else { return MCPCallResult.error(BrokerState.denied) }
@@ -309,7 +330,7 @@ final class BrokerRuntime {
                let structured = result.structuredContent,
                let report = try? JSONDecoder().decode(SystemStatusReport.self, from: JSONEncoder().encode(structured)) {
                 state.report(report, vmState: report.vm.state)
-                return Self.statusResult(state.snapshot(), allowForeground: context.allowForeground)
+                return Self.statusResult(state.snapshot(), allowForeground: context.allowForeground, lockedUse: lockedUse?.status())
             }
             return result
         } catch let error as MCLError { return .error(error) } catch { return .error(BrokerState.denied) }
@@ -318,9 +339,10 @@ final class BrokerRuntime {
     private static let passiveTools: Set<String> = ["status", "observe", "verify_state", "wait_for_user"]
     private static let guestTools = passiveTools.union(["act", "manage"])
 
-    static func statusResult(_ snapshot: BrokerSnapshot, allowForeground: Bool) -> MCPCallResult {
+    static func statusResult(_ snapshot: BrokerSnapshot, allowForeground: Bool, lockedUse: LockedUseStatus? = nil) -> MCPCallResult {
         let report = SystemStatusReport(sessionState: snapshot.sessionState, permissions: snapshot.permissions,
-            allowForegroundDefault: allowForeground && snapshot.allowForegroundDefault, vm: VMStatusSnapshot(state: snapshot.vm), activeSessions: snapshot.activeSessions)
+            allowForegroundDefault: allowForeground && snapshot.allowForegroundDefault, vm: VMStatusSnapshot(state: snapshot.vm),
+            activeSessions: snapshot.activeSessions, lockedUse: lockedUse)
         let structured = try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(report))
         return .text("\(snapshot.role.rawValue) · \(snapshot.sessionState.rawValue)", structured: structured)
     }

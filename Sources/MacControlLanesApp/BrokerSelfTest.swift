@@ -90,6 +90,10 @@ import MCLContracts
         var checks = ["bundleIdentity", "directory0700", "file0600", "sha256Only", "pauseResume", "revocation",
                       "durableRevocation", "guestIsolation", "boundedActivity", "unsafeStorageRejected"]
         var report: [String: JSONValue] = [:]
+        let lockedUse = try await LockedUseSelfTest.run(directory: scratch.appendingPathComponent("locked-use-runtime", isDirectory: true))
+        try check(lockedUse.values.allSatisfy { $0 == .bool(true) }, "locked_use")
+        report["lockedUse"] = .object(lockedUse)
+        checks += ["lockedUseDefaultOff", "lockedUseFailsClosed"]
         #if MCL_INTEGRATED_TRANSPORTS
         report["integratedSocket"] = .object(try await IntegratedSocketSelfTest.run())
         checks += ["encryptedGuestMCP", "pairedHostMCP", "integratedSocket"]

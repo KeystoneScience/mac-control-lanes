@@ -12,6 +12,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private lazy var onboarding = PermissionsWindowController()
     private let summary = NSMenuItem(), sessions = NSMenuItem(), gui = NSMenuItem(), grants = NSMenuItem(), vm = NSMenuItem()
     private var pause = NSMenuItem(), pair = NSMenuItem(), pairCLI = NSMenuItem(), revoke = NSMenuItem(), loginItem = NSMenuItem()
+    private let lockedUseMenu = NSMenu(title: "Locked Use")
+    private let lockedUseState = NSMenuItem(), lockedUseToggle = NSMenuItem(), lockedUseRelock = NSMenuItem()
     private var loginPending = false
     private var menuOpen = false
     private var refreshTask: Task<Void, Never>?
@@ -29,6 +31,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         pair = action("Pair a Client…", #selector(pairClient))
         pairCLI = action("Pair Local CLI (lanesctl)…", #selector(pairLocalCLI))
         revoke = action("Revoke All Paired Clients", #selector(revokeClients))
+        if runtime.lockedUse != nil { installLockedUseMenu() }
         menu.addItem(.separator())
         loginItem = action("Start at Login", #selector(toggleLogin))
         _ = action("Open Config Folder", #selector(openFolder))
@@ -68,7 +71,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if onboarding.isWindowLoaded { onboarding.update(permissions) }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { menuOpen = true; refreshLogin(); pollWhileVisible() }
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true; refreshLogin(); refreshLockedUse(); pollWhileVisible() }
     func menuDidClose(_ menu: NSMenu) { menuOpen = false }
 
     private func pollWhileVisible() {
@@ -189,7 +192,63 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let alert = NSAlert(); alert.messageText = "The config folder could not be opened"; alert.runModal()
         }
     }
-    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func quit() {
+        runtime.lockedUse?.shutdown()
+        NSApp.terminate(nil)
+    }
+
+    // MARK: Locked Use (opt-in; host broker only)
+
+    private func installLockedUseMenu() {
+        let parent = menu.addItem(withTitle: "Locked Use", action: nil, keyEquivalent: "")
+        lockedUseMenu.autoenablesItems = false
+        lockedUseState.isEnabled = false
+        lockedUseMenu.addItem(lockedUseState)
+        lockedUseMenu.addItem(.separator())
+        for (entry, title, selector) in [(lockedUseToggle, "Enable Locked Use…", #selector(toggleLockedUse)),
+                                         (lockedUseRelock, "Relock Now", #selector(relockNow))] {
+            entry.title = title
+            entry.action = selector
+            entry.target = self
+            lockedUseMenu.addItem(entry)
+        }
+        menu.setSubmenu(lockedUseMenu, for: parent)
+        refreshLockedUse()
+    }
+
+    private func refreshLockedUse() {
+        guard let coordinator = runtime.lockedUse else { return }
+        let status = coordinator.status()
+        lockedUseState.title = "Status: " + LockedUseCoordinator.menuTitle(for: status)
+        lockedUseToggle.title = status.enabled ? "Disable Locked Use" : "Enable Locked Use…"
+        lockedUseToggle.state = status.enabled ? .on : .off
+        lockedUseToggle.isEnabled = status.installed || status.enabled
+        lockedUseRelock.isEnabled = true
+    }
+
+    @objc private func toggleLockedUse() {
+        guard let coordinator = runtime.lockedUse else { return }
+        let enable = !coordinator.status().enabled
+        if enable {
+            let alert = NSAlert()
+            alert.messageText = "Allow automation to unlock this Mac while it is locked?"
+            alert.informativeText = "Paired clients will be able to unlock the console briefly behind a privacy curtain. Any keypress or pointer movement relocks immediately and pauses Locked Use until you unlock manually."
+            alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Enable Locked Use")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        do { try coordinator.setEnabled(enable) } catch {
+            let alert = NSAlert()
+            alert.messageText = enable ? "Locked Use could not be enabled" : "Locked Use could not be disabled"
+            alert.informativeText = enable ? "Install it first with sudo lanesctl locked-use install, then try again." : "Check the broker’s Application Support folder, then try again."
+            alert.runModal()
+        }
+        refreshLockedUse()
+    }
+
+    @objc private func relockNow() {
+        runtime.lockedUse?.relockNow()
+        refreshLockedUse()
+    }
 }
 
 @MainActor
