@@ -1,0 +1,87 @@
+import Foundation
+import MCLContracts
+import MCLProtocol
+import Testing
+
+@Suite struct CatalogTests {
+    typealias Fields = [String: JSONValue]
+
+    @Test func catalogsAreClosedStableAndLaneScoped() {
+        let desktop = CompactCatalog.desktopTools(), browser = CompactCatalog.browserTools()
+        #expect(desktop.map(\.name) == ["observe", "act", "manage", "status", "verify_state", "wait_for_user"])
+        #expect(browser.map(\.name) == ["browser_tabs", "browser_navigate", "browser_snapshot", "browser_find", "browser_act", "browser_evaluate", "browser_screenshot", "browser_close", "chrome_profile_auth_status"])
+        #expect(CompactCatalog.unifiedTools() == desktop + browser)
+        #expect(CompactCatalog.tools(for: .unified) == desktop + browser)
+        for kind in [LaneKind.desktop, .vm, .remote] { #expect(CompactCatalog.tools(for: kind) == desktop) }
+        #expect(CompactCatalog.tools(for: .chrome) == browser)
+        #expect(CompactCatalog.tools(for: .chromeHeadless) == Array(browser.dropLast()))
+        func checkClosed(_ value: JSONValue) {
+            if value["type"] == .string("object") { #expect(value["additionalProperties"] == .bool(false)) }
+            for child in value.objectValue?.values ?? [:].values { checkClosed(child) }
+            for child in value.arrayValue ?? [] { checkClosed(child) }
+        }
+        for tool in desktop + browser { checkClosed(tool.inputSchema) }
+    }
+
+    private static func reject(_ name: String, _ args: Fields, code: MCLErrorCode = .invalidRequest) {
+        do { try SchemaValidator.validate(name: name, arguments: args); Issue.record("Accepted invalid \(name) arguments") }
+        catch { #expect((error as? MCLError)?.code == code) }
+    }
+
+    @Test func rejectsClosedKeysTypesAndMissingFields() {
+        Self.reject("unknown", [:]); Self.reject("status", ["verbose": .bool(true)])
+        Self.reject("observe", [:]); Self.reject("observe", ["window": .int(5)])
+        Self.reject("observe", ["window": .string("w"), "image": .object(["path": .string("file")])])
+        Self.reject("observe", ["window": .string("w"), "limit": .double(Double.greatestFiniteMagnitude)])
+        Self.reject("observe", ["window": .string("w"), "image": .object(["crop": .array([.int(1)])])])
+        Self.reject("verify_state", ["window": .string("w"), "expect": .object([:])])
+        Self.reject("verify_state", ["window": .string("w"), "expect": .object(["elements": .array([.object(["match": .object(["role": .string("AXButton")])])])])])
+        #expect(throws: MCLError.self) { try SchemaValidator.validate(name: "status", arguments: [:], lane: .chrome) }
+    }
+
+    @Test func foregroundVetoPrecedesNormalValidation() {
+        for (name, base): (String, Fields) in [("observe", [:]), ("manage", ["op": .string("app.launch")]), ("launch", [:])] {
+            for alias: Fields in [["foreground": .bool(true)], ["background": .bool(false)], ["foregroundGrant": .string("not-a-grant")]] {
+                Self.reject(name, base.merging(alias) { $1 }, code: .foregroundDisallowed)
+            }
+        }
+    }
+
+    @Test func desktopStepAndManagementMatrices() throws {
+        func act(_ steps: JSONValue, grant: Bool = false) -> Fields {
+            var result: Fields = ["receipt": .string("r"), "steps": steps]
+            if grant { result["foregroundGrant"] = .string("opaque") }; return result
+        }
+        let click = JSONValue.object(["op": .string("click"), "at": .string("ref")])
+        let move = JSONValue.object(["op": .string("drag"), "from": .array([.int(0), .int(2)]), "to": .string("r2")])
+        try SchemaValidator.validate(name: "act", arguments: act(click))
+        try SchemaValidator.validate(name: "act", arguments: act(.array([click, move])))
+        try SchemaValidator.validate(name: "act", arguments: act(.array(Array(repeating: click, count: 8))))
+        for steps: JSONValue in [.array([]), .array(Array(repeating: click, count: 9)), .object(["op": .string("click")]),
+            .object(["op": .string("press"), "chord": .string("Tab"), "at": .string("r")]),
+            .object(["op": .string("click"), "at": .array([.int(-1), .int(3)])]),
+            .object(["op": .string("ax"), "ref": .string("r"), "name": .string("arbitrary")])] {
+            Self.reject("act", act(steps))
+        }
+        Self.reject("act", act(.array([click, move]), grant: true))
+        try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.list"), "app": .string("a")])
+        for fields: Fields in [["op": .string("app.launch")], ["op": .string("window.list"), "space": .string("s")],
+            ["op": .string("window.focus"), "window": .string("w")], ["op": .string("clipboard.read"), "text": .string("v")],
+            ["op": .string("app.launch"), "app": .string("/Applications/X.app")]] { Self.reject("manage", fields) }
+    }
+
+    @Test func browserAndWaitMatrices() throws {
+        try SchemaValidator.validate(name: "browser_tabs", arguments: ["action": .string("new"), "url": .string("https://example.org")])
+        Self.reject("browser_tabs", ["action": .string("close")]); Self.reject("browser_tabs", ["action": .string("list"), "tab": .string("t")])
+        Self.reject("browser_navigate", ["url": .string("file:///tmp/nothing")]); Self.reject("browser_navigate", [:])
+        Self.reject("browser_act", ["action": .string("click"), "ref": .string("r"), "text": .string("unexpected")])
+        Self.reject("browser_act", ["action": .string("check"), "ref": .string("r"), "checked": .string("true")])
+        Self.reject("browser_act", ["action": .string("fill_form"), "fields": .array([])])
+        Self.reject("browser_act", ["action": .string("fill_form"), "fields": .array([.object(["ref": .string("r"), "checked": .bool(true)])])])
+        try SchemaValidator.validate(name: "browser_act", arguments: ["action": .string("fill_form"), "fields": .array([.object(["ref": .string("r"), "value": .string("")])])])
+        Self.reject("wait_for_user", ["resume": .string("r"), "timeoutSec": .int(1)])
+        Self.reject("wait_for_user", ["until": .object(["kind": .string("window_closed"), "bundleId": .string("x")])])
+        Self.reject("wait_for_user", ["until": .object(["kind": .string("idle"), "idleSec": .int(0)])])
+        try SchemaValidator.validate(name: "wait_for_user", arguments: ["until": .object(["kind": .string("permission_granted"), "permission": .string("accessibility")])])
+    }
+}

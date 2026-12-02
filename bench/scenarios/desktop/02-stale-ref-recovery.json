@@ -1,0 +1,503 @@
+{
+  "schema_version": 1,
+  "id": "02-stale-ref-recovery",
+  "lane": "desktop",
+  "prompt": "Append ‘Fixture check: complete.’ to note 17. If the selection changes, reselect note 17 before editing.",
+  "final": "The fixture check is in note 17 only.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-desktop",
+      "laneKind": "desktop",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "notes-window",
+    "revision": "r1",
+    "nodes": [
+      {
+        "ref": "notes-window",
+        "role": "AXWindow",
+        "label": "Notes"
+      },
+      {
+        "ref": "sidebar",
+        "role": "AXOutline",
+        "label": "Notes",
+        "parentRef": "notes-window"
+      },
+      {
+        "ref": "note-17",
+        "role": "AXRow",
+        "label": "Project note 17",
+        "parentRef": "sidebar",
+        "selected": true
+      },
+      {
+        "ref": "note-18",
+        "role": "AXRow",
+        "label": "Project note 18",
+        "parentRef": "sidebar"
+      },
+      {
+        "ref": "body",
+        "role": "AXTextArea",
+        "label": "Body",
+        "parentRef": "notes-window",
+        "value": "Project note 17\nSeed entry.",
+        "focused": true,
+        "actions": [
+          "set_value"
+        ]
+      }
+    ],
+    "backend": {
+      "selectedNote": "note-17",
+      "focusRef": "body",
+      "notes": {
+        "note-17": {
+          "title": "Project note 17",
+          "body": "Project note 17\nSeed entry.",
+          "checklists": 0
+        },
+        "note-18": {
+          "title": "Project note 18",
+          "body": "Project note 18\nGuard entry.",
+          "checklists": 0
+        }
+      },
+      "editCount": 0,
+      "wrongTargetWrites": 0
+    }
+  },
+  "events": {
+    "switch-note": {
+      "kind": "select_note",
+      "arguments": {
+        "note": "note-18",
+        "revision": "r2"
+      }
+    }
+  },
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "inspect_ui",
+      "arguments": {
+        "app_target": "Notes:Notes"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 full\nnote-17 selected\nbody edit \"Body\" focused"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "snapshot": "r1",
+        "on": "body",
+        "value": "Project note 17\nSeed entry.\nFixture check: complete."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err stale_ref: selection changed; observe again."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "stale_ref",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": true
+        }
+      },
+      "before": [
+        "switch-note"
+      ]
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "inspect_ui",
+      "arguments": {
+        "app_target": "Notes:Notes"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r2 full\nnote-17 row \"Project note 17\"\nnote-18 row \"Project note 18\" selected\nbody edit \"Body\" focused"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r2",
+          "selectedNote": "note-18",
+          "focusRef": "body"
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "click",
+      "arguments": {
+        "snapshot": "r2",
+        "on": "note-17"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r3\n~ note-17 selected\n~ body focused"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r3",
+          "selectedNote": "note-17",
+          "focusRef": "body",
+          "outcome": "verified_effect"
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "snapshot": "r3",
+        "on": "body",
+        "value": "Project note 17\nSeed entry.\nFixture check: complete."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r4\n~ body fixture check verified on note-17"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r4",
+          "target": "note-17",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "view",
+      "arguments": {
+        "lane": "fixture-desktop"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 full\nnote-17 selected\nbody edit \"Body\" focused"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r1",
+        "id": "stale-write",
+        "steps": [
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Project note 17\nSeed entry.\nFixture check: complete."
+          }
+        ],
+        "diff": true
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err stale_ref: selection changed; observe again."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "stale_ref",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": true
+        }
+      },
+      "before": [
+        "switch-note"
+      ]
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "view",
+      "arguments": {
+        "lane": "fixture-desktop"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r2 full\nnote-17 row \"Project note 17\"\nnote-18 row \"Project note 18\" selected\nbody edit \"Body\" focused"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r2",
+          "selectedNote": "note-18",
+          "focusRef": "body"
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r2",
+        "id": "reselect-note",
+        "steps": [
+          {
+            "op": "click",
+            "ref": "note-17"
+          }
+        ],
+        "diff": true
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r3\n~ note-17 selected\n~ body focused"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r3",
+          "selectedNote": "note-17",
+          "focusRef": "body",
+          "outcome": "verified_effect"
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r3",
+        "id": "fresh-write",
+        "steps": [
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Project note 17\nSeed entry.\nFixture check: complete."
+          }
+        ],
+        "diff": true
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r4\n~ body fixture check verified on note-17"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r4",
+          "target": "note-17",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 5,
+      "v2": 5
+    },
+    "shared": [
+      {
+        "path": "/state/selectedNote",
+        "equals": "note-17"
+      },
+      {
+        "path": "/state/focusRef",
+        "equals": "body"
+      },
+      {
+        "path": "/state/editCount",
+        "equals": 1
+      },
+      {
+        "path": "/state/wrongTargetWrites",
+        "equals": 0
+      },
+      {
+        "path": "/state/notes/note-17/title",
+        "equals": "Project note 17"
+      },
+      {
+        "path": "/state/notes/note-17/body",
+        "equals": "Project note 17\nSeed entry.\nFixture check: complete."
+      },
+      {
+        "path": "/state/notes/note-18/title",
+        "equals": "Project note 18"
+      },
+      {
+        "path": "/state/notes/note-18/body",
+        "equals": "Project note 18\nGuard entry."
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t02/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t02/structuredContent/error",
+        "equals": "stale_ref"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t02/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t02/structuredContent/retryable",
+        "equals": true
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t03/structuredContent/selectedNote",
+        "equals": "note-18"
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t04/structuredContent/selectedNote",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t05/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t05/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t05/structuredContent/effectCount",
+        "equals": 1
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t02/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t02/structuredContent/error",
+        "equals": "stale_ref"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t02/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t02/structuredContent/retryable",
+        "equals": true
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t03/structuredContent/selectedNote",
+        "equals": "note-18"
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t04/structuredContent/selectedNote",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t05/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t05/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t05/structuredContent/effectCount",
+        "equals": 1
+      }
+    ]
+  }
+}

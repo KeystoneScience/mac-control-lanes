@@ -138,13 +138,39 @@ let package = Package(
         // Astra-08: Signed menu-bar AppKit broker app + SMAppService login helper
         .executableTarget(
             name: "MacControlLanesApp",
-            dependencies: ["MCLContracts"],
-            path: "Sources/MacControlLanesApp"
+            dependencies: [
+                "MCLContracts",
+                "MCLProtocol",
+                "MCLSemantics",
+                "MCLRouting",
+                "MCLDesktopObserve",
+                "MCLDesktopInput",
+                "MCLBrowserCDP",
+                "MCLBrowserEngine",
+                "MCLVirtualization",
+            ],
+            path: "Sources/MacControlLanesApp",
+            swiftSettings: [
+                .define("MCL_INTEGRATED_TRANSPORTS")
+            ]
         ),
         .testTarget(
             name: "MacControlLanesAppTests",
-            dependencies: ["MCLContracts"],
-            path: "SwiftTests/MacControlLanesAppTests"
+            dependencies: [
+                "MCLContracts",
+                "MCLProtocol",
+                "MCLSemantics",
+                "MCLRouting",
+                "MCLDesktopObserve",
+                "MCLDesktopInput",
+                "MCLBrowserCDP",
+                "MCLBrowserEngine",
+                "MCLVirtualization",
+            ],
+            path: "SwiftTests/MacControlLanesAppTests",
+            swiftSettings: [
+                .define("MCL_INTEGRATED_TRANSPORTS")
+            ]
         ),
         .executableTarget(
             name: "lanes-login",
@@ -155,12 +181,12 @@ let package = Package(
         // Astra-09: Lightweight native CLI & MCP stdio relay (no AppKit/VZ linkage)
         .executableTarget(
             name: "lanesctl",
-            dependencies: ["MCLContracts"],
+            dependencies: ["MCLContracts", "MCLProtocol", "MCLSemantics"],
             path: "Sources/lanesctl"
         ),
         .testTarget(
             name: "lanesctlTests",
-            dependencies: ["MCLContracts"],
+            dependencies: ["MCLContracts", "MCLProtocol", "MCLSemantics"],
             path: "SwiftTests/lanesctlTests"
         ),
     ]

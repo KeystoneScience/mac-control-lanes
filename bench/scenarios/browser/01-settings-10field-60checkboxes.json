@@ -1,0 +1,1245 @@
+{
+  "schema_version": 1,
+  "id": "01-settings-10field-60checkboxes",
+  "lane": "browser",
+  "prompt": "Set the following Preferences account settings and save once. Do not change notification options.\nDisplay name: Fixture operator\nEmail: operator@example.test\nTimezone: Etc/UTC\nLanguage: en-US\nDate format: YYYY-MM-DD\nHomepage: https://preferences.example.test/start\nOrganization: Fixture workshop\nSignature: Synthetic fixture only\nDigest hour: 09:00\nWorkspace name: Benchmark workspace",
+  "final": "Saved all ten preferences once; all 60 notification options stayed unchanged.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-browser",
+      "laneKind": "chrome",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "fixture-page",
+    "revision": "r1",
+    "nodes": [
+      {
+        "ref": "fixture-page",
+        "role": "main",
+        "label": "Preferences"
+      },
+      {
+        "ref": "settings-heading",
+        "role": "heading",
+        "label": "Account settings",
+        "parentRef": "fixture-page"
+      },
+      {
+        "ref": "notifications",
+        "role": "group",
+        "label": "Notifications",
+        "parentRef": "fixture-page",
+        "childCount": 60
+      },
+      {
+        "repeat": 60,
+        "node": {
+          "ref": "option-{i}",
+          "role": "checkbox",
+          "label": "Notification option {i}",
+          "parentRef": "notifications",
+          "checked": false,
+          "actions": [
+            "click"
+          ]
+        }
+      },
+      {
+        "ref": "display-name",
+        "role": "textbox",
+        "label": "Display name",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "email",
+        "role": "textbox",
+        "label": "Email",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "timezone",
+        "role": "combobox",
+        "label": "Timezone",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "select"
+        ]
+      },
+      {
+        "ref": "locale",
+        "role": "combobox",
+        "label": "Language",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "select"
+        ]
+      },
+      {
+        "ref": "date-format",
+        "role": "textbox",
+        "label": "Date format",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "homepage",
+        "role": "textbox",
+        "label": "Homepage",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "organization",
+        "role": "textbox",
+        "label": "Organization",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "signature",
+        "role": "textbox",
+        "label": "Signature",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "digest-hour",
+        "role": "textbox",
+        "label": "Digest hour",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "workspace-name",
+        "role": "textbox",
+        "label": "Workspace name",
+        "parentRef": "fixture-page",
+        "value": "",
+        "actions": [
+          "fill"
+        ]
+      },
+      {
+        "ref": "save",
+        "role": "button",
+        "label": "Save",
+        "parentRef": "fixture-page",
+        "actions": [
+          "click"
+        ]
+      },
+      {
+        "ref": "save-status",
+        "role": "status",
+        "label": "Save status",
+        "parentRef": "fixture-page",
+        "value": "Unsaved"
+      }
+    ],
+    "backend": {
+      "fields": {
+        "display-name": "",
+        "email": "",
+        "timezone": "",
+        "locale": "",
+        "date-format": "",
+        "homepage": "",
+        "organization": "",
+        "signature": "",
+        "digest-hour": "",
+        "workspace-name": ""
+      },
+      "savedFields": {},
+      "notifications": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "saveCount": 0,
+      "fieldWrites": 0,
+      "status": "Unsaved"
+    }
+  },
+  "events": {},
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_snapshot",
+      "arguments": {},
+      "result": {
+        "content": [
+          {
+            "type": "fixture_tree",
+            "style": "aria"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "records": 75,
+          "notificationCount": 60
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "display-name",
+        "text": "Fixture operator"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Display name set to Fixture operator."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r2",
+          "ref": "display-name",
+          "value": "Fixture operator",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "email",
+        "text": "operator@example.test"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Email set to operator@example.test."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r3",
+          "ref": "email",
+          "value": "operator@example.test",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "browser_select_option",
+      "arguments": {
+        "target": "timezone",
+        "values": [
+          "Etc/UTC"
+        ]
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Timezone set to Etc/UTC."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r4",
+          "ref": "timezone",
+          "value": "Etc/UTC",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "browser_select_option",
+      "arguments": {
+        "target": "locale",
+        "values": [
+          "en-US"
+        ]
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Language set to en-US."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r5",
+          "ref": "locale",
+          "value": "en-US",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t06",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "date-format",
+        "text": "YYYY-MM-DD"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Date format set to YYYY-MM-DD."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r6",
+          "ref": "date-format",
+          "value": "YYYY-MM-DD",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t07",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "homepage",
+        "text": "https://preferences.example.test/start"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Homepage set to https://preferences.example.test/start."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r7",
+          "ref": "homepage",
+          "value": "https://preferences.example.test/start",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t08",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "organization",
+        "text": "Fixture workshop"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Organization set to Fixture workshop."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r8",
+          "ref": "organization",
+          "value": "Fixture workshop",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t09",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "signature",
+        "text": "Synthetic fixture only"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Signature set to Synthetic fixture only."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r9",
+          "ref": "signature",
+          "value": "Synthetic fixture only",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t10",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "digest-hour",
+        "text": "09:00"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Digest hour set to 09:00."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r10",
+          "ref": "digest-hour",
+          "value": "09:00",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t11",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "workspace-name",
+        "text": "Benchmark workspace"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Workspace name set to Benchmark workspace."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r11",
+          "ref": "workspace-name",
+          "value": "Benchmark workspace",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t12",
+      "session": "agent-a",
+      "tool": "browser_click",
+      "arguments": {
+        "target": "save"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Clicked Save.\n- status \"Save status\": Saved"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r12",
+          "status": "Saved",
+          "outcome": "verified_effect",
+          "saveCount": 1
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_snapshot",
+      "arguments": {
+        "tab": "fixture-page"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 full\nfixture-page main \"Preferences\"\n settings-heading heading \"Account settings\"\n notifications group \"Notifications\" items=60 shown=0\n display-name input \"Display name\"\n email input \"Email\"\n timezone select \"Timezone\"\n locale select \"Language\"\n date-format input \"Date format\"\n homepage input \"Homepage\"\n organization input \"Organization\"\n signature input \"Signature\"\n digest-hour input \"Digest hour\"\n workspace-name input \"Workspace name\"\n save btn \"Save\"\n save-status status \"Unsaved\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "records": 15,
+          "collapsedOptions": 60,
+          "fieldRefs": [
+            "display-name",
+            "email",
+            "timezone",
+            "locale",
+            "date-format",
+            "homepage",
+            "organization",
+            "signature",
+            "digest-hour",
+            "workspace-name"
+          ],
+          "saveRef": "save"
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "fill_form",
+        "fields": [
+          {
+            "ref": "display-name",
+            "value": "Fixture operator"
+          },
+          {
+            "ref": "email",
+            "value": "operator@example.test"
+          },
+          {
+            "ref": "timezone",
+            "value": "Etc/UTC"
+          },
+          {
+            "ref": "locale",
+            "value": "en-US"
+          }
+        ]
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 → r2\n~ display-name \"Fixture operator\"\n~ email \"operator@example.test\"\n~ timezone \"Etc/UTC\"\n~ locale \"en-US\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r1",
+          "revision": "r2",
+          "outcome": "verified_effect",
+          "stepCount": 4,
+          "delta": {
+            "display-name": "Fixture operator",
+            "email": "operator@example.test",
+            "timezone": "Etc/UTC",
+            "locale": "en-US"
+          },
+          "operation": "fill_form",
+          "effectCount": 4
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "fill_form",
+        "fields": [
+          {
+            "ref": "date-format",
+            "value": "YYYY-MM-DD"
+          },
+          {
+            "ref": "homepage",
+            "value": "https://preferences.example.test/start"
+          },
+          {
+            "ref": "organization",
+            "value": "Fixture workshop"
+          }
+        ]
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r2 → r3\n~ date-format \"YYYY-MM-DD\"\n~ homepage \"https://preferences.example.test/start\"\n~ organization \"Fixture workshop\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r2",
+          "revision": "r3",
+          "outcome": "verified_effect",
+          "stepCount": 3,
+          "delta": {
+            "date-format": "YYYY-MM-DD",
+            "homepage": "https://preferences.example.test/start",
+            "organization": "Fixture workshop"
+          },
+          "operation": "fill_form",
+          "effectCount": 3
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "fill_form",
+        "fields": [
+          {
+            "ref": "signature",
+            "value": "Synthetic fixture only"
+          },
+          {
+            "ref": "digest-hour",
+            "value": "09:00"
+          },
+          {
+            "ref": "workspace-name",
+            "value": "Benchmark workspace"
+          }
+        ]
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r3 → r4\n~ signature \"Synthetic fixture only\"\n~ digest-hour \"09:00\"\n~ workspace-name \"Benchmark workspace\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r3",
+          "revision": "r4",
+          "outcome": "verified_effect",
+          "stepCount": 3,
+          "delta": {
+            "signature": "Synthetic fixture only",
+            "digest-hour": "09:00",
+            "workspace-name": "Benchmark workspace"
+          },
+          "operation": "fill_form",
+          "effectCount": 3
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "click",
+        "ref": "save"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r4 → r5\n~ save-status \"Saved\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r4",
+          "revision": "r5",
+          "outcome": "verified_effect",
+          "stepCount": 1,
+          "delta": {
+            "save-status": "Saved"
+          },
+          "saveCount": 1
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 12,
+      "v2": 5
+    },
+    "shared": [
+      {
+        "path": "/state/fields",
+        "equals": {
+          "display-name": "Fixture operator",
+          "email": "operator@example.test",
+          "timezone": "Etc/UTC",
+          "locale": "en-US",
+          "date-format": "YYYY-MM-DD",
+          "homepage": "https://preferences.example.test/start",
+          "organization": "Fixture workshop",
+          "signature": "Synthetic fixture only",
+          "digest-hour": "09:00",
+          "workspace-name": "Benchmark workspace"
+        }
+      },
+      {
+        "path": "/state/savedFields",
+        "equals": {
+          "display-name": "Fixture operator",
+          "email": "operator@example.test",
+          "timezone": "Etc/UTC",
+          "locale": "en-US",
+          "date-format": "YYYY-MM-DD",
+          "homepage": "https://preferences.example.test/start",
+          "organization": "Fixture workshop",
+          "signature": "Synthetic fixture only",
+          "digest-hour": "09:00",
+          "workspace-name": "Benchmark workspace"
+        }
+      },
+      {
+        "path": "/state/notifications",
+        "equals": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      {
+        "path": "/state/saveCount",
+        "equals": 1
+      },
+      {
+        "path": "/state/fieldWrites",
+        "equals": 10
+      },
+      {
+        "path": "/state/status",
+        "equals": "Saved"
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 75
+      },
+      {
+        "path": "/turns/t01/structuredContent/notificationCount",
+        "equals": 60
+      },
+      {
+        "path": "/turns/t02/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t02/structuredContent/ref",
+        "equals": "display-name"
+      },
+      {
+        "path": "/turns/t02/structuredContent/value",
+        "equals": "Fixture operator"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t02/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t03/structuredContent/ref",
+        "equals": "email"
+      },
+      {
+        "path": "/turns/t03/structuredContent/value",
+        "equals": "operator@example.test"
+      },
+      {
+        "path": "/turns/t03/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t03/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t04/structuredContent/ref",
+        "equals": "timezone"
+      },
+      {
+        "path": "/turns/t04/structuredContent/value",
+        "equals": "Etc/UTC"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t04/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t05/structuredContent/revision",
+        "equals": "r5"
+      },
+      {
+        "path": "/turns/t05/structuredContent/ref",
+        "equals": "locale"
+      },
+      {
+        "path": "/turns/t05/structuredContent/value",
+        "equals": "en-US"
+      },
+      {
+        "path": "/turns/t05/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t05/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t06/structuredContent/revision",
+        "equals": "r6"
+      },
+      {
+        "path": "/turns/t06/structuredContent/ref",
+        "equals": "date-format"
+      },
+      {
+        "path": "/turns/t06/structuredContent/value",
+        "equals": "YYYY-MM-DD"
+      },
+      {
+        "path": "/turns/t06/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t06/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t07/structuredContent/revision",
+        "equals": "r7"
+      },
+      {
+        "path": "/turns/t07/structuredContent/ref",
+        "equals": "homepage"
+      },
+      {
+        "path": "/turns/t07/structuredContent/value",
+        "equals": "https://preferences.example.test/start"
+      },
+      {
+        "path": "/turns/t07/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t07/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t08/structuredContent/revision",
+        "equals": "r8"
+      },
+      {
+        "path": "/turns/t08/structuredContent/ref",
+        "equals": "organization"
+      },
+      {
+        "path": "/turns/t08/structuredContent/value",
+        "equals": "Fixture workshop"
+      },
+      {
+        "path": "/turns/t08/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t08/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t09/structuredContent/revision",
+        "equals": "r9"
+      },
+      {
+        "path": "/turns/t09/structuredContent/ref",
+        "equals": "signature"
+      },
+      {
+        "path": "/turns/t09/structuredContent/value",
+        "equals": "Synthetic fixture only"
+      },
+      {
+        "path": "/turns/t09/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t09/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t10/structuredContent/revision",
+        "equals": "r10"
+      },
+      {
+        "path": "/turns/t10/structuredContent/ref",
+        "equals": "digest-hour"
+      },
+      {
+        "path": "/turns/t10/structuredContent/value",
+        "equals": "09:00"
+      },
+      {
+        "path": "/turns/t10/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t10/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t11/structuredContent/revision",
+        "equals": "r11"
+      },
+      {
+        "path": "/turns/t11/structuredContent/ref",
+        "equals": "workspace-name"
+      },
+      {
+        "path": "/turns/t11/structuredContent/value",
+        "equals": "Benchmark workspace"
+      },
+      {
+        "path": "/turns/t11/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t11/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t12/structuredContent/status",
+        "equals": "Saved"
+      },
+      {
+        "path": "/turns/t12/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t12/structuredContent/saveCount",
+        "equals": 1
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 15
+      },
+      {
+        "path": "/turns/t01/structuredContent/collapsedOptions",
+        "equals": 60
+      },
+      {
+        "path": "/turns/t01/structuredContent/fieldRefs",
+        "equals": [
+          "display-name",
+          "email",
+          "timezone",
+          "locale",
+          "date-format",
+          "homepage",
+          "organization",
+          "signature",
+          "digest-hour",
+          "workspace-name"
+        ]
+      },
+      {
+        "path": "/turns/t01/structuredContent/saveRef",
+        "equals": "save"
+      },
+      {
+        "path": "/turns/t02/structuredContent/baseRevision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t02/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t02/structuredContent/stepCount",
+        "equals": 4
+      },
+      {
+        "path": "/turns/t02/structuredContent/delta",
+        "equals": {
+          "display-name": "Fixture operator",
+          "email": "operator@example.test",
+          "timezone": "Etc/UTC",
+          "locale": "en-US"
+        }
+      },
+      {
+        "path": "/turns/t02/structuredContent/operation",
+        "equals": "fill_form"
+      },
+      {
+        "path": "/turns/t02/structuredContent/effectCount",
+        "equals": 4
+      },
+      {
+        "path": "/turns/t03/structuredContent/baseRevision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t03/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t03/structuredContent/stepCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t03/structuredContent/delta",
+        "equals": {
+          "date-format": "YYYY-MM-DD",
+          "homepage": "https://preferences.example.test/start",
+          "organization": "Fixture workshop"
+        }
+      },
+      {
+        "path": "/turns/t03/structuredContent/operation",
+        "equals": "fill_form"
+      },
+      {
+        "path": "/turns/t03/structuredContent/effectCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t04/structuredContent/baseRevision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t04/structuredContent/stepCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t04/structuredContent/delta",
+        "equals": {
+          "signature": "Synthetic fixture only",
+          "digest-hour": "09:00",
+          "workspace-name": "Benchmark workspace"
+        }
+      },
+      {
+        "path": "/turns/t04/structuredContent/operation",
+        "equals": "fill_form"
+      },
+      {
+        "path": "/turns/t04/structuredContent/effectCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t05/structuredContent/baseRevision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t05/structuredContent/revision",
+        "equals": "r5"
+      },
+      {
+        "path": "/turns/t05/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t05/structuredContent/stepCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t05/structuredContent/delta",
+        "equals": {
+          "save-status": "Saved"
+        }
+      },
+      {
+        "path": "/turns/t05/structuredContent/saveCount",
+        "equals": 1
+      }
+    ]
+  }
+}

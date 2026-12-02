@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "encoding": "o200k_base",
+  "catalog_max_tokens": {
+    "desktop": 1200,
+    "chrome": 1200,
+    "unified": 2400
+  },
+  "tasks": {
+    "min_token_reduction_percent": 50,
+    "min_decision_round_trip_ratio": 2,
+    "max_v2_duplicate_images": 0
+  }
+}

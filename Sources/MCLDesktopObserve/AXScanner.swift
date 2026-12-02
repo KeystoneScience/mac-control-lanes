@@ -1,0 +1,270 @@
+import ApplicationServices
+import Foundation
+import MCLContracts
+
+public enum DesktopSurface: String, Sendable { case window, dialog, menu }
+
+enum AXReadFailure: Error { case deadline, unavailable }
+
+struct AXQuery {
+    let deadline: ContinuousClock.Instant
+    init(deadline: ContinuousClock.Instant = .now.advanced(by: .milliseconds(750))) { self.deadline = deadline }
+
+    func prepare(_ element: AXUIElement) throws {
+        let left = ContinuousClock.now.duration(to: deadline).components
+        let remaining = Double(left.seconds) + Double(left.attoseconds) * 1e-18
+        guard remaining > 0.0001 else { throw AXReadFailure.deadline }
+        guard AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining))) == .success else { throw AXReadFailure.unavailable }
+    }
+
+    func attributes(_ element: AXUIElement, _ names: [String], verifyNulls: Set<String> = []) throws -> [AnyObject?] {
+        try prepare(element)
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &result) == .success,
+              let values = result as? [AnyObject], values.count == names.count else { throw AXReadFailure.unavailable }
+        return try zip(names, values).map { name, value in
+            if CFGetTypeID(value) == CFNullGetTypeID() {
+                guard verifyNulls.contains(name) else { return nil }
+                try prepare(element)
+                var individual: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(element, name as CFString, &individual)
+                if status == .attributeUnsupported || status == .noValue { return nil }
+                guard status == .success, let individual, CFGetTypeID(individual) != CFNullGetTypeID() else { throw AXReadFailure.unavailable }
+                return individual
+            }
+            if CFGetTypeID(value) == AXValueGetTypeID() {
+                let ax = value as! AXValue
+                if AXValueGetType(ax) == .axError {
+                    var error = AXError.failure
+                    guard AXValueGetValue(ax, .axError, &error), error == .noValue || error == .attributeUnsupported else { throw AXReadFailure.unavailable }
+                    return nil
+                }
+            }
+            return value
+        }
+    }
+
+    func count(_ element: AXUIElement, _ name: String) throws -> Int {
+        try prepare(element)
+        var total = 0
+        let status = AXUIElementGetAttributeValueCount(element, name as CFString, &total)
+        if status == .attributeUnsupported || status == .noValue { return 0 }
+        guard status == .success, total >= 0 else { throw AXReadFailure.unavailable }
+        return total
+    }
+
+    func page(_ element: AXUIElement, _ name: String, _ offset: Int, _ limit: Int) throws -> [AXUIElement] {
+        try prepare(element)
+        var result: CFArray?
+        guard AXUIElementCopyAttributeValues(element, name as CFString, offset, limit, &result) == .success,
+              let objects = result as? [AnyObject], objects.count == limit,
+              objects.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { throw AXReadFailure.unavailable }
+        return objects.map { $0 as! AXUIElement }
+    }
+}
+
+func axSize(_ raw: AnyObject?) -> CGSize? {
+    guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+    var size = CGSize.zero
+    return AXValueGetValue(raw as! AXValue, .cgSize, &size) ? size : nil
+}
+
+private func axPoint(_ raw: AnyObject?) -> CGPoint? {
+    guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    return AXValueGetValue(raw as! AXValue, .cgPoint, &point) ? point : nil
+}
+
+struct AXKind {
+    let role: String
+    let subrole: String?
+    var isDialog: Bool { role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSystemDialog" }
+    var isContainer: Bool { isDialog || role == "AXWindow" || role == "AXPanel" || subrole == "AXFloatingWindow" }
+    static func sensitive(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return ["secure", "password", "passphrase", "credential", "authentication", "authorization", "passcode"].contains { lower.contains($0) }
+    }
+    var isSecure: Bool { Self.sensitive(role) || subrole.map(Self.sensitive) == true }
+}
+
+struct AXDetails {
+    var label: String?
+    var value: String?
+    var identifier: String?
+    var focused = false
+    var selected = false
+    var enabled = true
+    var checked: Bool?
+    var bounds: RectValue?
+    var actions: [String] = []
+}
+
+protocol AXTreeReader {
+    associatedtype Element: Hashable
+    func kind(_ element: Element) throws -> AXKind
+    func panelTitle(_ element: Element) throws -> String?
+    func details(_ element: Element, kind: AXKind) throws -> AXDetails
+    func count(_ element: Element) throws -> Int
+    func children(_ element: Element, offset: Int, limit: Int) throws -> [Element]
+}
+
+struct NativeAXTree: AXTreeReader {
+    let query: AXQuery
+    let pid: pid_t
+
+    func kind(_ element: AXUIElement) throws -> AXKind {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { throw AXReadFailure.unavailable }
+        let values = try query.attributes(element, ["AXRole", "AXSubrole"], verifyNulls: ["AXSubrole"])
+        guard let role = values[0] as? String, !role.isEmpty,
+              values[1] == nil || values[1] is String else { throw AXReadFailure.unavailable }
+        return AXKind(role: role, subrole: values[1] as? String)
+    }
+
+    func panelTitle(_ element: AXUIElement) throws -> String? { try query.attributes(element, ["AXTitle"])[0] as? String }
+    func count(_ element: AXUIElement) throws -> Int { try query.count(element, "AXChildren") }
+    func children(_ element: AXUIElement, offset: Int, limit: Int) throws -> [AXUIElement] {
+        try query.page(element, "AXChildren", offset, limit)
+    }
+
+    func details(_ element: AXUIElement, kind: AXKind) throws -> AXDetails {
+        let values = try query.attributes(element, ["AXTitle", "AXDescription", "AXIdentifier", "AXFocused", "AXSelected", "AXEnabled", "AXPosition", "AXSize"])
+        var info = AXDetails()
+        info.label = (values[0] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? values[1] as? String
+        info.identifier = values[2] as? String
+        info.focused = values[3] as? Bool ?? false
+        info.selected = values[4] as? Bool ?? false
+        info.enabled = values[5] as? Bool ?? true
+        if let origin = axPoint(values[6]), let size = axSize(values[7]) { info.bounds = RectValue(CGRect(origin: origin, size: size)) }
+        if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(kind.role) {
+            let length = try query.attributes(element, ["AXNumberOfCharacters"])[0] as? Int
+            if let length, length > 0 {
+                var range = CFRange(location: 0, length: min(120, length))
+                if let input = AXValueCreate(.cfRange, &range) {
+                    try query.prepare(element)
+                    var value: CFTypeRef?
+                    let status = AXUIElementCopyParameterizedAttributeValue(element, "AXStringForRange" as CFString, input, &value)
+                    if status == .success { info.value = value as? String }
+                    else if status != .parameterizedAttributeUnsupported && status != .noValue { throw AXReadFailure.unavailable }
+                }
+            }
+        } else if ["AXCheckBox", "AXRadioButton", "AXSlider", "AXStaticText"].contains(kind.role) {
+            let value = try query.attributes(element, ["AXValue"])[0]
+            info.value = value as? String ?? (value as? NSNumber)?.stringValue
+            if ["AXCheckBox", "AXRadioButton"].contains(kind.role) { info.checked = (value as? NSNumber)?.boolValue }
+        }
+        try query.prepare(element)
+        var names: CFArray?
+        let status = AXUIElementCopyActionNames(element, &names)
+        if status == .success { info.actions = Array(((names as? [String]) ?? []).prefix(16)) }
+        else if status != .actionUnsupported && status != .noValue && status != .notImplemented { throw AXReadFailure.unavailable }
+        return info
+    }
+}
+
+struct AXScanner {
+    var maxDepth = 8
+    var maxVisited = 256
+    var maxReturned = 64
+
+    func directDialog<Tree: AXTreeReader>(_ tree: Tree, of window: Tree.Element) throws -> (root: Tree.Element, inspected: Int) {
+        let count = try tree.count(window)
+        guard count < maxVisited else { throw MCLError(code: .windowTargetUnverified, message: "Cannot verify all dialog candidates within the query budget.") }
+        var dialog: Tree.Element?
+        for offset in stride(from: 0, to: count, by: 32) {
+            for child in try tree.children(window, offset: offset, limit: min(32, count - offset)) where try tree.kind(child).isDialog {
+                guard dialog == nil || dialog == child else { throw MCLError(code: .ambiguousTarget, message: "Multiple attached dialogs.") }
+                dialog = child
+            }
+        }
+        guard let dialog else { throw MCLError(code: .notApplicable, message: "No attached sheet or dialog.") }
+        return (dialog, count + 1)
+    }
+
+    func scan<Tree: AXTreeReader>(_ tree: Tree, root: Tree.Element, window: WindowDescriptor, lane: String,
+                                  expired: () -> Bool, reference: (Tree.Element) -> String) -> SemanticSnapshot {
+        var seen = Set<Tree.Element>()
+        var visited = 0
+        var nodes: [SemanticNode] = []
+        var reason: String?
+        func partial(_ why: String) { if reason == nil { reason = why } }
+        func room() -> Bool {
+            if expired() { partial("deadline"); return false }
+            if visited >= maxVisited { partial("max_visited"); return false }
+            if nodes.count >= maxReturned { partial("max_returned"); return false }
+            return true
+        }
+        func visit(_ element: Tree.Element, parent: String?, depth: Int) {
+            guard room() else { return }
+            visited += 1
+            guard seen.insert(element).inserted else { return }
+            do {
+                let kind = try tree.kind(element)
+                let secure = try kind.isSecure || (kind.isContainer && (tree.panelTitle(element).map(AXKind.sensitive) == true))
+                let ref = reference(element)
+                if secure {
+                    nodes.append(SemanticNode(ref: ref, parentRef: parent, role: kind.role, subrole: kind.subrole, secure: true))
+                    return
+                }
+                let info = try tree.details(element, kind: kind)
+                let count = try tree.count(element)
+                nodes.append(SemanticNode(ref: ref, parentRef: parent, role: kind.role, subrole: kind.subrole,
+                                          label: info.label.map { String($0.prefix(256)) }, value: info.value.map { String($0.prefix(120)) },
+                                          identifier: info.identifier.map { String($0.prefix(256)) }, focused: info.focused, selected: info.selected,
+                                          enabled: info.enabled, checked: info.checked, actions: info.actions.map { String($0.prefix(80)) },
+                                          bounds: info.bounds, childCount: count))
+                guard count > 0 else { return }
+                guard depth < maxDepth else { partial("max_depth"); return }
+                var offset = 0
+                while offset < count && room() {
+                    let limit = min(32, count - offset, maxVisited - visited, maxReturned - nodes.count)
+                    let page = try tree.children(element, offset: offset, limit: limit)
+                    guard page.count == limit else { partial("children_changed"); return }
+                    for child in page { guard room() else { return }; visit(child, parent: ref, depth: depth + 1) }
+                    offset += page.count
+                }
+            } catch AXReadFailure.deadline { partial("deadline") }
+            catch { partial(expired() ? "deadline" : "ax_unavailable") }
+        }
+        visit(root, parent: nil, depth: 0)
+        if expired() { partial("deadline") }
+        return SemanticSnapshot(laneAlias: lane, targetHandle: window.handle, revision: UUID().uuidString,
+                                generation: window.generation, complete: reason == nil, truncatedBy: reason, nodes: nodes)
+    }
+
+    func native(window: WindowDescriptor, surface: DesktopSurface, lane: String,
+                reference: (AXUIElement) -> String) throws -> SemanticSnapshot? {
+        let query = AXQuery()
+        let tree = NativeAXTree(query: query, pid: window.process.pid)
+        guard let exact = try ExactAX.windows(window.process.pid, query: query)[window.windowID] else { return nil }
+        var root = exact
+        var traversal = self
+        if surface != .window {
+            let kind = try tree.kind(exact)
+            guard try !kind.isSecure && !(kind.isContainer && tree.panelTitle(exact).map(AXKind.sensitive) == true) else {
+                throw MCLError(code: .protectedSurface, message: "Protected window.")
+            }
+            switch surface {
+            case .dialog where !kind.isDialog:
+                let count = try query.count(exact, "AXSheets")
+                guard count <= 1 else { throw MCLError(code: .ambiguousTarget, message: "Multiple attached sheets.") }
+                if count == 1 { root = try query.page(exact, "AXSheets", 0, 1)[0] }
+                else {
+                    let selected = try directDialog(tree, of: exact)
+                    root = selected.root
+                    traversal.maxVisited -= selected.inspected
+                }
+                guard try tree.kind(root).isDialog else { throw MCLError(code: .windowTargetUnverified, message: "Unverified sheet.") }
+            case .menu:
+                let app = AXUIElementCreateApplication(window.process.pid)
+                guard let raw = try query.attributes(app, ["AXMenuBar"])[0], CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+                    throw MCLError(code: .notApplicable, message: "Application has no readable menu bar.")
+                }
+                root = raw as! AXUIElement
+                guard try tree.kind(root).role == "AXMenuBar" else { throw MCLError(code: .windowTargetUnverified, message: "Unverified menu bar.") }
+            default: break
+            }
+        }
+        return traversal.scan(tree, root: root, window: window, lane: lane, expired: { .now >= query.deadline }, reference: reference)
+    }
+}

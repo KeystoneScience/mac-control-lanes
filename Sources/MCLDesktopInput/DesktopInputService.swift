@@ -1,0 +1,281 @@
+import Foundation
+import MCLContracts
+
+public struct InputClock: Sendable {
+    public let now: @Sendable () -> TimeInterval, activity: @Sendable () -> ActivitySample
+    public let sleep: @Sendable (TimeInterval) async throws -> Void
+    public init(
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        activity: @escaping @Sendable () -> ActivitySample = ActivitySample.live,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+    ) {
+        self.now = now
+        self.activity = activity
+        self.sleep = sleep
+    }
+}
+
+public actor DesktopInputService: DesktopInputProtocol {
+    let driver: any DesktopInputDriverProtocol, router: any AppRouterProtocol, clock: InputClock
+    let ledger: RequestLedger, leases: ForegroundLeaseManager
+    struct EvidenceKey: Hashable {
+        let scope: InputScope
+        let window: String
+    }
+    struct Debt: Equatable {
+        let id: UUID
+        var predicate: String?
+    }
+    var debts: [EvidenceKey: Debt] = [:]
+    var uncertainReceipts = Set<EvidenceKey>()
+    struct Wait {
+        let scope: InputScope, until: InputArguments, start: Double, deadline: Double
+        var interacted: Bool
+    }
+    var waits: [String: Wait] = [:]
+
+    public init(
+        driver: any DesktopInputDriverProtocol, router: any AppRouterProtocol, ledger: RequestLedger,
+        leases: ForegroundLeaseManager = .shared, clock: InputClock = .init()
+    ) {
+        self.driver = driver
+        self.router = router
+        self.ledger = ledger
+        self.leases = leases
+        self.clock = clock
+    }
+
+    public func recordIncompleteObservation(window: String, context: SessionContext) {
+        debts[EvidenceKey(scope: InputScope(context), window: window)] = Debt(id: UUID(), predicate: nil)
+    }
+
+    func key(_ args: InputArguments, context: SessionContext, fallback: String) throws -> RequestLedger.Key {
+        .init(clientID: context.clientID, requestID: args["requestID"] == nil ? fallback : try args.string("requestID"))
+    }
+    func journalDigest(_ args: InputArguments, _ tool: String, _ context: SessionContext) throws -> String {
+        try InputDigest.hash(
+            .object([
+                "tool": .string(tool), "args": .object(args), "lane": .string(context.laneID),
+                "epoch": .string(String(context.generation)), "kind": .string(context.laneKind.rawValue),
+                "clipboard": .bool(context.allowClipboard), "foreground": .bool(context.allowForeground),
+            ]))
+    }
+    func result(_ receipt: ActionBatchReceipt) throws -> MCPCallResult {
+        let value = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(receipt))
+        var object = value.objectValue ?? [:]
+        let done = receipt.steps.filter { $0.outcome == .verifiedEffect }.count
+        object["done"] = .int(Int64(done))
+        object["skipped"] = .int(Int64(receipt.skippedCount))
+        return .text(
+            "\(receipt.overallOutcome.rawValue) done=\(done) skipped=\(receipt.skippedCount) next=\(receipt.recommendedNext)",
+            isError: receipt.overallOutcome != .verifiedEffect, structured: .object(object))
+    }
+    func errorResult(_ error: any Error) -> MCPCallResult {
+        .error(error as? MCLError ?? failure(error is CancellationError ? .cancelled : .internalError))
+    }
+    func receipt(_ key: RequestLedger.Key, window: String, base: String, steps: [StepOutcome], count: Int)
+        -> ActionBatchReceipt
+    {
+        let outcome = steps.last?.outcome ?? .refusedBeforeDispatch
+        return .init(
+            requestID: key.requestID, targetHandle: window, baseReceipt: base, overallOutcome: outcome, steps: steps,
+            skippedCount: count - steps.filter { $0.outcome != .refusedBeforeDispatch }.count,
+            recommendedNext: outcome == .verifiedEffect ? "none" : "observe")
+    }
+
+    public func executeAct(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
+        do {
+            try args.keysOnly("requestID", "receipt", "steps", "foregroundGrant")
+            let base = try args.string("receipt")
+            guard let raw = args["steps"] else { throw failure(.invalidRequest) }
+            let list = raw.arrayValue ?? [raw]
+            guard (1...MCLConstants.maxBatchSteps).contains(list.count) else { throw failure(.invalidRequest) }
+            let steps = try list.map(InputAction.init)
+            let token = args["foregroundGrant"] == nil ? nil : try args.string("foregroundGrant")
+            if token != nil && list.count != 1 { throw failure(.invalidRequest) }
+            let digest = try InputDigest.intent(tool: "act", arguments: args)
+            let requestKey = try key(args, context: context, fallback: journalDigest(args, "act", context))
+            switch try await ledger.admit(requestKey, digest: journalDigest(args, "act", context)) {
+            case .replay(let saved): return try result(saved)
+            case .fresh: break
+            }
+            var outcomes: [StepOutcome] = []
+            var window = ""
+            var lease: ForegroundLeaseManager.Lease?
+            do {
+                guard token == nil || context.allowForeground else { throw failure(.foregroundDisallowed) }
+                guard !uncertainReceipts.contains(EvidenceKey(scope: InputScope(context), window: base)) else {
+                    throw failure(.staleRef)
+                }
+                try await driver.sessionCheck(context: context)
+                let binding = try await driver.resolve(receipt: base, context: context)
+                window = binding.target.handle
+                if !binding.complete { recordIncompleteObservation(window: window, context: context) }
+                guard let bundle = binding.target.process?.bundleID,
+                    !router.isProtectedSurface(bundleID: bundle, role: nil, subrole: nil, windowTitle: nil)
+                else { throw failure(.protectedSurface) }
+                lease = try await leases.acquire(
+                    binding.target, context: context, exclusive: false, digest: digest, token: nil)
+                guard !uncertainReceipts.contains(EvidenceKey(scope: InputScope(context), window: base)) else {
+                    throw failure(.staleRef)
+                }
+                for action in steps { try await driver.validate(action, binding: binding, context: context) }
+                for (index, action) in steps.enumerated() {
+                    try Task.checkCancellation()
+                    try await driver.validate(action, binding: binding, context: context)
+                    let route = router.route(bundleID: bundle, intent: action.intent)
+                    guard route.bundleID == bundle, route.intent == action.intent else { throw failure(.unauthorized) }
+                    if route.requiresExplicitSendApproval,
+                        !(await driver.approvedSensitiveAction(action, binding: binding, context: context))
+                    {
+                        throw failure(.unauthorized)
+                    }
+                    var selected: (DispatchTier, PreparedInput)?
+                    for tier in Set(route.preferredTiers.map(\.rawValue)).sorted().compactMap(
+                        DispatchTier.init(rawValue:)) where tier != .controlledForeground
+                    {
+                        if let plan = try await driver.prepare(action, tier: tier, binding: binding, context: context) {
+                            selected = (tier, plan)
+                            break
+                        }
+                    }
+                    if selected == nil, route.preferredTiers.contains(.controlledForeground) {
+                        guard context.allowForeground else { throw failure(.foregroundDisallowed) }
+                        guard token != nil, steps.count == 1 else { throw failure(.needsForeground) }
+                        if let old = lease {
+                            await leases.release(old)
+                            lease = nil
+                        }
+                        lease = try await leases.acquire(
+                            binding.target, context: context, exclusive: true, digest: digest, token: token)
+                        try await driver.validate(action, binding: binding, context: context)
+                        if let plan = try await driver.prepare(
+                            action, tier: .controlledForeground, binding: binding, context: context)
+                        {
+                            selected = (.controlledForeground, plan)
+                        }
+                    }
+                    guard let (tier, plan) = selected, let held = lease else { throw failure(.unsupported) }
+                    try await plan.check()
+                    try held.fence.check()
+                    let pending = StepOutcome(
+                        index: index, op: action.intent.rawValue, outcome: .dispatchedUnverified, tier: tier,
+                        reason: "journal_recovery", interference: .unknown)
+                    try await ledger.markPossible(
+                        requestKey,
+                        pending: receipt(
+                            requestKey, window: window, base: base, steps: outcomes + [pending], count: steps.count))
+                    let step = await plan.dispatch(held.fence, index: index, op: action.intent.rawValue, tier: tier)
+                    outcomes.append(step)
+                    if step.outcome != .verifiedEffect || step.interference == .interferenceDetected { break }
+                }
+            } catch {
+                let index = outcomes.count
+                outcomes.append(
+                    .init(
+                        index: index, op: steps[index].intent.rawValue, outcome: .refusedBeforeDispatch,
+                        reason: inputReason(error)))
+            }
+            if outcomes.last?.outcome == .dispatchedUnverified {
+                recordIncompleteObservation(window: window, context: context)
+                uncertainReceipts.insert(EvidenceKey(scope: InputScope(context), window: base))
+            }
+            if let lease { await leases.release(lease) }
+            let saved = receipt(requestKey, window: window, base: base, steps: outcomes, count: steps.count)
+            try await ledger.finish(requestKey, receipt: saved)
+            return try result(saved)
+        } catch { return errorResult(error) }
+    }
+
+    public func executeManage(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
+        do {
+            let op = try args.string("op")
+            let reads = ["app.list", "window.list", "space.list", "clipboard.read"]
+            let fields = args.filter { $0.key != "requestID" }
+            switch op {
+            case "app.list", "space.list", "clipboard.read": try fields.keysOnly("op")
+            case "window.list":
+                try fields.keysOnly("op", "app")
+                if fields["app"] != nil { _ = try fields.string("app") }
+            case "app.launch", "app.quit":
+                try fields.keysOnly("op", "app")
+                let app = try fields.string("app")
+                if op == "app.launch",
+                    app.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) == nil
+                {
+                    throw failure(.invalidRequest)
+                }
+            case "window.close", "window.minimize", "window.restore", "window.zoom":
+                try fields.keysOnly("op", "window")
+                _ = try fields.string("window")
+            case "window.place":
+                try fields.keysOnly("op", "window", "space")
+                _ = try fields.string("window")
+                _ = try fields.string("space")
+            case "window.geometry":
+                try fields.keysOnly("op", "window", "geometry")
+                _ = try fields.string("window")
+                guard let geo = fields["geometry"]?.objectValue, !geo.isEmpty else { throw failure(.invalidRequest) }
+                try geo.keysOnly("x", "y", "width", "height")
+                for field in geo.keys {
+                    _ = try geo.integer(
+                        field, range: (["width", "height"].contains(field) ? 1 : Int(Int32.min))...Int(Int32.max),
+                        default: 0)
+                }
+            case "window.focus":
+                try fields.keysOnly("op", "window", "foregroundGrant")
+                _ = try fields.string("window")
+            case "clipboard.write":
+                try fields.keysOnly("op", "text", "foregroundGrant")
+                _ = try fields.string("text", empty: true, max: 16384)
+            default: throw failure(.invalidRequest)
+            }
+            if op.hasPrefix("clipboard."), !context.allowClipboard || !context.allowForeground {
+                throw failure(.permissionDenied)
+            }
+            if reads.contains(op) {
+                try await driver.sessionCheck(context: context)
+                let value = try await driver.readManagement(fields, context: context)
+                try await driver.sessionCheck(context: context)
+                return .text(op, structured: .object(["result": value]))
+            }
+            let exclusive = op == "window.focus" || op == "clipboard.write"
+            if exclusive && !context.allowForeground { throw failure(.foregroundDisallowed) }
+            let token = fields["foregroundGrant"] == nil ? nil : try fields.string("foregroundGrant")
+            if exclusive && token == nil { throw failure(.needsForeground) }
+            let digest = try InputDigest.intent(tool: "manage", arguments: args)
+            let key = try key(args, context: context, fallback: journalDigest(args, "manage", context))
+            switch try await ledger.admit(key, digest: journalDigest(args, "manage", context)) {
+            case .replay(let saved): return try result(saved)
+            case .fresh: break
+            }
+            let step: StepOutcome
+            var handle = ""
+            var lease: ForegroundLeaseManager.Lease?
+            do {
+                try await driver.sessionCheck(context: context)
+                let target = try await driver.manageTarget(fields, context: context)
+                handle = target.handle
+                let held = try await leases.acquire(
+                    target, context: context, exclusive: exclusive, digest: digest, token: token)
+                lease = held
+                let plan = try await driver.prepareManagement(fields, target: target, context: context)
+                try await plan.check()
+                try held.fence.check()
+                let tier: DispatchTier =
+                    exclusive ? .controlledForeground : (op.hasPrefix("app.") ? .documentCommand : .accessibility)
+                let pending = StepOutcome(
+                    index: 0, op: op, outcome: .dispatchedUnverified, tier: tier, reason: "journal_recovery",
+                    interference: .unknown)
+                try await ledger.markPossible(
+                    key, pending: receipt(key, window: handle, base: "", steps: [pending], count: 1))
+                step = await plan.dispatch(held.fence, index: 0, op: op, tier: tier)
+            } catch { step = .init(index: 0, op: op, outcome: .refusedBeforeDispatch, reason: inputReason(error)) }
+            if let lease { await leases.release(lease) }
+            if step.outcome == .dispatchedUnverified { recordIncompleteObservation(window: handle, context: context) }
+            let saved = receipt(key, window: handle, base: "", steps: [step], count: 1)
+            try await ledger.finish(key, receipt: saved)
+            return try result(saved)
+        } catch { return errorResult(error) }
+    }
+}

@@ -1,0 +1,3476 @@
+{
+  "catalogs": {
+    "chrome": {
+      "metrics": {
+        "cl100k_base": 6004,
+        "o200k_base": 6197,
+        "sha256": "301c77132aafcc2c6771d126991882650ed3b056ba9e8d3218659be30d5a517d",
+        "tools": 46,
+        "utf8_bytes": 28825
+      },
+      "payload": {
+        "tools": [
+          {
+            "description": "Open the Playwright Dashboard in annotation mode for the current page and wait for the user to draw annotations. Returns the annotated screenshot, ARIA snapshot, and the list of annotations.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_annotate"
+          },
+          {
+            "description": "Perform click on a web page",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "button": {
+                  "description": "Button to click, defaults to left",
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ],
+                  "type": "string"
+                },
+                "doubleClick": {
+                  "description": "Whether to perform a double click instead of a single click",
+                  "type": "boolean"
+                },
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "modifiers": {
+                  "description": "Modifier keys to press",
+                  "items": {
+                    "enum": [
+                      "Alt",
+                      "Control",
+                      "ControlOrMeta",
+                      "Meta",
+                      "Shift"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
+            },
+            "name": "browser_click"
+          },
+          {
+            "description": "Close every tab you opened in this Chrome profile (and your window if now empty), then disconnect. Shared user tabs are released, not closed. Next browser call reconnects.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_close"
+          },
+          {
+            "description": "Returns all console messages",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "all": {
+                  "description": "Return all console messages since the beginning of the session, not just since the last navigation. Defaults to false.",
+                  "type": "boolean"
+                },
+                "filename": {
+                  "description": "File name to save the console messages to. Relative file names are resolved against the workspace root. If not provided, messages are returned as text.",
+                  "type": "string"
+                },
+                "level": {
+                  "default": "info",
+                  "description": "Level of the console messages to return. Each level includes the messages of more severe levels. Defaults to \"info\".",
+                  "enum": [
+                    "error",
+                    "warning",
+                    "info",
+                    "debug"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "level"
+              ],
+              "type": "object"
+            },
+            "name": "browser_console_messages"
+          },
+          {
+            "description": "Perform drag and drop between two elements",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "endElement": {
+                  "description": "Human-readable target element description used to obtain the permission to interact with the element",
+                  "type": "string"
+                },
+                "endTarget": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                },
+                "startElement": {
+                  "description": "Human-readable source element description used to obtain the permission to interact with the element",
+                  "type": "string"
+                },
+                "startTarget": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "startTarget",
+                "endTarget"
+              ],
+              "type": "object"
+            },
+            "name": "browser_drag"
+          },
+          {
+            "description": "Drop files or MIME-typed data onto an element, as if dragged from outside the page. At least one of \"paths\" or \"data\" must be provided.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "data": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Data to drop, as a map of MIME type to string value (e.g. {\"text/plain\": \"hello\", \"text/uri-list\": \"https://example.com\"}).",
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "paths": {
+                  "description": "Absolute paths to files to drop onto the element.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
+            },
+            "name": "browser_drop"
+          },
+          {
+            "description": "Emulate CSS media features for the page, for example switch between the light and dark color scheme. Omitted parameters are left unchanged; null clears an override.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "colorScheme": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "light",
+                        "dark"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Emulates the prefers-color-scheme media feature"
+                },
+                "contrast": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "more",
+                        "no-preference"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Emulates the prefers-contrast media feature"
+                },
+                "forcedColors": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "active",
+                        "none"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Emulates the forced-colors media feature"
+                },
+                "media": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "screen",
+                        "print"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Changes the CSS media type of the page"
+                },
+                "reducedMotion": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "reduce",
+                        "no-preference"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Emulates the prefers-reduced-motion media feature"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_emulate_media"
+          },
+          {
+            "description": "Evaluate JavaScript expression on page or element",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "filename": {
+                  "description": "File name to save the result to. Relative file names are resolved against the workspace root. If not provided, result is returned as text.",
+                  "type": "string"
+                },
+                "function": {
+                  "description": "() => { /* code */ } or (element) => { /* code */ } when element is provided",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "function"
+              ],
+              "type": "object"
+            },
+            "name": "browser_evaluate"
+          },
+          {
+            "description": "Upload one or multiple files",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "paths": {
+                  "description": "The absolute paths to the files to upload. Can be single file or multiple files. If omitted, file chooser is cancelled.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_file_upload"
+          },
+          {
+            "description": "Fill multiple form fields",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "fields": {
+                  "description": "Fields to fill in",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "element": {
+                        "description": "Human-readable element description used to obtain permission to interact with the element",
+                        "type": "string"
+                      },
+                      "name": {
+                        "description": "Human-readable field name",
+                        "type": "string"
+                      },
+                      "target": {
+                        "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                        "type": "string"
+                      },
+                      "type": {
+                        "description": "Type of the field",
+                        "enum": [
+                          "textbox",
+                          "checkbox",
+                          "radio",
+                          "combobox",
+                          "slider"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "description": "Value to fill in the field. If the field is a checkbox, the value should be `true` or `false`. If the field is a combobox, the value should be the text of the option.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "target",
+                      "name",
+                      "type",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "fields"
+              ],
+              "type": "object"
+            },
+            "name": "browser_fill_form"
+          },
+          {
+            "description": "Search the accessibility snapshot of the current page for text or a regular expression. Returns matching snapshot nodes with a few lines of surrounding context (like search snippets), each shown under its path from the root of the tree, which is cheaper than capturing the whole snapshot when you only need to locate an element and its ref.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "filename": {
+                  "description": "Save results to a file instead of returning them in the response. Relative file names are resolved against the workspace root.",
+                  "type": "string"
+                },
+                "maxResults": {
+                  "description": "Maximum number of matching items to return. Defaults to returning all matches.",
+                  "type": "number"
+                },
+                "regex": {
+                  "description": "Regular expression to search for in the page snapshot. Matching is case-sensitive by default; wrap the pattern in slashes to add flags, e.g. \"/error/i\" for case-insensitive. Provide either text or regex, not both.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Plain text to search for in the page snapshot (case-insensitive substring match). Provide either text or regex, not both.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_find"
+          },
+          {
+            "description": "Handle a dialog",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "accept": {
+                  "description": "Whether to accept the dialog.",
+                  "type": "boolean"
+                },
+                "promptText": {
+                  "description": "The text of the prompt in case of a prompt dialog.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "accept"
+              ],
+              "type": "object"
+            },
+            "name": "browser_handle_dialog"
+          },
+          {
+            "description": "Remove a highlight overlay previously added for the element.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "element": {
+                  "description": "Human-readable element description used when adding the highlight; must match the value passed to browser_highlight.",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_hide_highlight"
+          },
+          {
+            "description": "Show a persistent highlight overlay around the element on the page.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "style": {
+                  "description": "Additional inline CSS applied to the highlight overlay, e.g. \"outline: 2px dashed red\".",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
+            },
+            "name": "browser_highlight"
+          },
+          {
+            "description": "Hover over element on page",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
+            },
+            "name": "browser_hover"
+          },
+          {
+            "description": "Click mouse button at a given position",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "button": {
+                  "description": "Button to click, defaults to left",
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ],
+                  "type": "string"
+                },
+                "clickCount": {
+                  "description": "Number of clicks, defaults to 1",
+                  "type": "number"
+                },
+                "delay": {
+                  "description": "Time to wait between mouse down and mouse up in milliseconds, defaults to 0",
+                  "type": "number"
+                },
+                "x": {
+                  "description": "X coordinate",
+                  "type": "number"
+                },
+                "y": {
+                  "description": "Y coordinate",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "type": "object"
+            },
+            "name": "browser_mouse_click_xy"
+          },
+          {
+            "description": "Press mouse down",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "button": {
+                  "description": "Button to press, defaults to left",
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_mouse_down"
+          },
+          {
+            "description": "Drag left mouse button to a given position",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "endX": {
+                  "description": "End X coordinate",
+                  "type": "number"
+                },
+                "endY": {
+                  "description": "End Y coordinate",
+                  "type": "number"
+                },
+                "startX": {
+                  "description": "Start X coordinate",
+                  "type": "number"
+                },
+                "startY": {
+                  "description": "Start Y coordinate",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "startX",
+                "startY",
+                "endX",
+                "endY"
+              ],
+              "type": "object"
+            },
+            "name": "browser_mouse_drag_xy"
+          },
+          {
+            "description": "Move mouse to a given position",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "x": {
+                  "description": "X coordinate",
+                  "type": "number"
+                },
+                "y": {
+                  "description": "Y coordinate",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "type": "object"
+            },
+            "name": "browser_mouse_move_xy"
+          },
+          {
+            "description": "Press mouse up",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "button": {
+                  "description": "Button to press, defaults to left",
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_mouse_up"
+          },
+          {
+            "description": "Scroll mouse wheel",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "deltaX": {
+                  "default": 0,
+                  "description": "X delta",
+                  "type": "number"
+                },
+                "deltaY": {
+                  "default": 0,
+                  "description": "Y delta",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "deltaX",
+                "deltaY"
+              ],
+              "type": "object"
+            },
+            "name": "browser_mouse_wheel"
+          },
+          {
+            "description": "Navigate to a URL",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "description": "The URL to navigate to",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "type": "object"
+            },
+            "name": "browser_navigate"
+          },
+          {
+            "description": "Go back to the previous page in the history",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_navigate_back"
+          },
+          {
+            "description": "Returns full details (headers and body) of a single network request, or a single part if `part` is set. Use the number from browser_network_requests.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "filename": {
+                  "description": "File name to save the result to. Relative file names are resolved against the workspace root. If not provided, output is returned as text.",
+                  "type": "string"
+                },
+                "index": {
+                  "description": "1-based index of the request, as printed by browser_network_requests.",
+                  "maximum": 9007199254740991,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "part": {
+                  "description": "Return only this part of the request. Omit to return full details.",
+                  "enum": [
+                    "request-headers",
+                    "request-body",
+                    "response-headers",
+                    "response-body"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "index"
+              ],
+              "type": "object"
+            },
+            "name": "browser_network_request"
+          },
+          {
+            "description": "Returns a numbered list of network requests since loading the page. Use browser_network_request with the number to get full details.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "filename": {
+                  "description": "File name to save the network requests to. Relative file names are resolved against the workspace root. If not provided, requests are returned as text.",
+                  "type": "string"
+                },
+                "filter": {
+                  "description": "Only return requests whose URL matches this regexp (e.g. \"/api/.*user\").",
+                  "type": "string"
+                },
+                "static": {
+                  "default": false,
+                  "description": "Whether to include successful static resources like images, fonts, scripts, etc. Defaults to false.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "static"
+              ],
+              "type": "object"
+            },
+            "name": "browser_network_requests"
+          },
+          {
+            "description": "Save page as PDF",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "filename": {
+                  "description": "File name to save the pdf to. Relative file names are resolved against the workspace root. If not specified, the pdf is saved into the output directory as `page-{timestamp}.pdf`.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_pdf_save"
+          },
+          {
+            "description": "Press a key on the keyboard",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "description": "Name of the key to press or a character to generate, such as `ArrowLeft` or `a`",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key"
+              ],
+              "type": "object"
+            },
+            "name": "browser_press_key"
+          },
+          {
+            "description": "Resize the browser window",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "height": {
+                  "description": "Height of the browser window",
+                  "type": "number"
+                },
+                "width": {
+                  "description": "Width of the browser window",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "width",
+                "height"
+              ],
+              "type": "object"
+            },
+            "name": "browser_resize"
+          },
+          {
+            "description": "Resume script execution after it was paused. When called with step set to true, execution will pause again before the next action.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "location": {
+                  "description": "Pause execution at a specific <file>:<line>, e.g. \"example.spec.ts:42\".",
+                  "type": "string"
+                },
+                "step": {
+                  "description": "When true, execution will pause again before the next action, allowing step-by-step debugging.",
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_resume"
+          },
+          {
+            "description": "Run a Playwright code snippet. Unsafe: executes arbitrary JavaScript in the Playwright server process and is RCE-equivalent.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "description": "A JavaScript function containing Playwright code to execute. It will be invoked with a single argument, page, which you can use for any page interaction. For example: `async (page) => { await page.getByRole('button', { name: 'Submit' }).click(); return await page.title(); }`",
+                  "type": "string"
+                },
+                "filename": {
+                  "description": "Load code from the specified file. Relative file names are resolved against the workspace root. If both code and filename are provided, code will be ignored.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_run_code_unsafe"
+          },
+          {
+            "description": "Select an option in a dropdown",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                },
+                "values": {
+                  "description": "Array of values to select in the dropdown. This can be a single value or multiple values.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "target",
+                "values"
+              ],
+              "type": "object"
+            },
+            "name": "browser_select_option"
+          },
+          {
+            "description": "Capture accessibility snapshot of the current page, this is better than screenshot",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "boxes": {
+                  "description": "Include each element's bounding box as [box=x,y,width,height] in the snapshot. Coordinates are viewport-relative, in CSS pixels (Element.getBoundingClientRect)",
+                  "type": "boolean"
+                },
+                "depth": {
+                  "description": "Limit the depth of the snapshot tree",
+                  "type": "number"
+                },
+                "filename": {
+                  "description": "Save snapshot to a file instead of returning it in the response. Relative file names are resolved against the workspace root.",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_snapshot"
+          },
+          {
+            "description": "Start recording actions that the user performs in the browser as Playwright code. Use it when the user wants to demonstrate a flow manually. Call browser_stop_recording when the user says they are done to retrieve the recorded actions.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_start_recording"
+          },
+          {
+            "description": "Start trace recording",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_start_tracing"
+          },
+          {
+            "description": "Start video recording",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "cursor": {
+                  "description": "Render an animated mouse cursor that travels to each action point. Paces actions by 800ms so that the cursor has time to travel.",
+                  "type": "boolean"
+                },
+                "filename": {
+                  "description": "File name to save the video to. Relative file names are resolved against the workspace root. If not specified, the video is saved into the output directory as `video-{timestamp}.webm`.",
+                  "type": "string"
+                },
+                "fps": {
+                  "description": "Video frame rate in frames per second, defaults to 25",
+                  "type": "number"
+                },
+                "size": {
+                  "additionalProperties": false,
+                  "description": "Video size",
+                  "properties": {
+                    "height": {
+                      "description": "Video height",
+                      "type": "number"
+                    },
+                    "width": {
+                      "description": "Video width",
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "width",
+                    "height"
+                  ],
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_start_video"
+          },
+          {
+            "description": "Stop the recording started with browser_start_recording and return the recorded actions as Playwright code.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_stop_recording"
+          },
+          {
+            "description": "Stop trace recording",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_stop_tracing"
+          },
+          {
+            "description": "Stop video recording",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_stop_video"
+          },
+          {
+            "description": "List, create, close, or select a browser tab.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Operation to perform",
+                  "enum": [
+                    "list",
+                    "new",
+                    "close",
+                    "select"
+                  ],
+                  "type": "string"
+                },
+                "index": {
+                  "description": "Tab index, used for close/select. If omitted for close, current tab is closed.",
+                  "type": "number"
+                },
+                "isolatedContext": {
+                  "description": "Name of an isolated browser context to create the new tab in, used for new. Tabs in the same isolated context share cookies and storage, tabs in different contexts are fully isolated. If omitted or \"default\", the tab is created in the default context.",
+                  "type": "string"
+                },
+                "url": {
+                  "description": "URL to navigate to in the new tab, used for new.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "browser_tabs"
+          },
+          {
+            "description": "Take a screenshot of the current page. You can't perform actions based on the screenshot, use browser_snapshot for actions.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "filename": {
+                  "description": "File name to save the screenshot to. Relative file names are resolved against the workspace root. If not specified, the screenshot is saved into the output directory as `page-{timestamp}.{png|jpeg|webp}`.",
+                  "type": "string"
+                },
+                "fullPage": {
+                  "description": "When true, takes a screenshot of the full scrollable page, instead of the currently visible viewport. Cannot be used with element screenshots.",
+                  "type": "boolean"
+                },
+                "scale": {
+                  "default": "css",
+                  "description": "Image resolution scale. \"css\" produces a screenshot sized in CSS pixels (smaller, consistent across devices). \"device\" produces a high-resolution screenshot using device pixels (larger, accounts for the device pixel ratio). Default is css.",
+                  "enum": [
+                    "css",
+                    "device"
+                  ],
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "Image format for the screenshot. If unset, inferred from the filename extension, otherwise png.",
+                  "enum": [
+                    "png",
+                    "jpeg",
+                    "webp"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "scale"
+              ],
+              "type": "object"
+            },
+            "name": "browser_take_screenshot"
+          },
+          {
+            "description": "Type text into editable element",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "element": {
+                  "description": "Human-readable element description used to obtain permission to interact with the element",
+                  "type": "string"
+                },
+                "slowly": {
+                  "description": "Whether to type one character at a time. Useful for triggering key handlers in the page. By default entire text is filled in at once.",
+                  "type": "boolean"
+                },
+                "submit": {
+                  "description": "Whether to submit entered text (press Enter after)",
+                  "type": "boolean"
+                },
+                "target": {
+                  "description": "Exact target element reference from the page snapshot, or a unique element selector",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text to type into the element",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "text"
+              ],
+              "type": "object"
+            },
+            "name": "browser_type"
+          },
+          {
+            "description": "Add a chapter marker to the video recording. Shows a full-screen chapter card with blurred backdrop.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "description": "Chapter description",
+                  "type": "string"
+                },
+                "duration": {
+                  "description": "Duration in milliseconds to show the chapter card",
+                  "type": "number"
+                },
+                "title": {
+                  "description": "Chapter title",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title"
+              ],
+              "type": "object"
+            },
+            "name": "browser_video_chapter"
+          },
+          {
+            "description": "Stop annotating actions performed on the page.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "browser_video_hide_actions"
+          },
+          {
+            "description": "Annotate subsequent actions performed on the page with a callout that names the action and, when styled, marks the action point and highlights the target element. Useful while video recording or screencasting.",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "cursor": {
+                  "description": "Cursor decoration for pointer actions. \"pointer\" (default) animates a mouse pointer from the previous action point to the next one; \"none\" disables the cursor decoration.",
+                  "enum": [
+                    "none",
+                    "pointer"
+                  ],
+                  "type": "string"
+                },
+                "duration": {
+                  "description": "How long each action annotation stays on screen, in milliseconds. Defaults to 500.",
+                  "type": "number"
+                },
+                "position": {
+                  "description": "Where to place the action title relative to the page. Defaults to top-right.",
+                  "enum": [
+                    "top-left",
+                    "top",
+                    "top-right",
+                    "bottom-left",
+                    "bottom",
+                    "bottom-right"
+                  ],
+                  "type": "string"
+                },
+                "style": {
+                  "additionalProperties": false,
+                  "description": "Styles of the action decorations.",
+                  "properties": {
+                    "highlight": {
+                      "description": "CSS declarations for the box that covers the target element, e.g. \"outline: 2px solid #333\". Not shown when omitted.",
+                      "type": "string"
+                    },
+                    "point": {
+                      "description": "CSS declarations for the zero-sized marker centered on the action point, e.g. \"width: 20px; height: 20px; border-radius: 50%; background: red\". Not shown when omitted.",
+                      "type": "string"
+                    },
+                    "title": {
+                      "description": "CSS declarations for the action title, e.g. \"font-size: 16px\".",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_video_show_actions"
+          },
+          {
+            "description": "Wait for text to appear or disappear or a specified time to pass. When both text and textGone are provided, waits for the first one to happen",
+            "inputSchema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "text": {
+                  "description": "The text to wait for",
+                  "type": "string"
+                },
+                "textGone": {
+                  "description": "The text to wait for to disappear",
+                  "type": "string"
+                },
+                "time": {
+                  "description": "The time to wait in seconds, at most 30. When combined with text or textGone, serves as a timeout for them instead of the default action timeout",
+                  "type": "number"
+                }
+              },
+              "type": "object"
+            },
+            "name": "browser_wait_for"
+          },
+          {
+            "description": "Fast, read-only local comparison of Chrome profiles for a site. Checks cookie metadata and History metadata for the configured Chrome profiles without opening Chrome, creating tabs, navigating, or returning cookie values, URLs, or credentials. Results compare every configured profile in registry order and use friendly profile names. A live browser check may still be needed because metadata cannot prove a session is valid.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "profiles": {
+                  "description": "Optional friendly profile names or Profile N directories to inspect; defaults to the configured profile registry.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "site": {
+                  "description": "Site name or hostname, such as Facebook, AWS, or example.com.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "site"
+              ],
+              "type": "object"
+            },
+            "name": "chrome_profile_auth_status"
+          }
+        ]
+      },
+      "source_raw_sha256": "00eead6c1305d426be15a2daf5bdc7f00375c0772e2bfe4c1465d8933387ccc7",
+      "source_raw_utf8_bytes": 28757
+    },
+    "desktop": {
+      "metrics": {
+        "cl100k_base": 14674,
+        "o200k_base": 15090,
+        "sha256": "d42ce8da72aa078bb8fd6fbf65bb1d7602d1c438b08472a2d2f70228668677ec",
+        "tools": 28,
+        "utf8_bytes": 68225
+      },
+      "payload": {
+        "tools": [
+          {
+            "description": "Invokes a named accessibility action on an element, such as AXPress, AXShowMenu, or AXIncrement.\nUse with element IDs from `see` or `inspect_ui` when a semantic action is available.\nBackground-only policy refuses actions that can raise or expose foreground UI, including AXPress and\nAXShowMenu; use a dedicated background semantic tool or a human-authorized foreground-capable session.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Accessibility action name to invoke, e.g. AXPress, AXShowMenu, AXIncrement, or the title of a UIKit/Catalyst custom action the element advertises (custom actions need foreground authorization).",
+                  "type": "string"
+                },
+                "on": {
+                  "description": "Opaque element ID from current `see` or `inspect_ui` output, or a query string.",
+                  "type": "string"
+                },
+                "snapshot": {
+                  "description": "Optional snapshot ID from `see` or `inspect_ui`; latest is used when omitted.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "on",
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "action"
+          },
+          {
+            "description": "Execute complex automation tasks using the configured AI provider.\nThe agent can understand natural language instructions and break them down into specific\nPeekaboo commands to accomplish complex workflows.\n\nCapabilities:\n- Natural Language Processing: Understands tasks described in plain English\n- Multi-step Automation: Breaks complex tasks into sequential steps\n- Visual Feedback: Can take screenshots to verify results\n- Context Awareness: Maintains session state across multiple actions\n- Error Recovery: Can adapt and retry when actions fail\n\nThe agent has access to all Peekaboo automation tools including:\n- Screen capture and analysis\n- UI element interaction (click, type, scroll)\n- Background application control (already-running launch readiness checks, quit, inspect)\n- Window management (move, resize, close)\n- Background text delivery and native Accessibility actions\n\nMCP-started Agent sessions are always background-only. They refuse focus/activation, shared-pointer/global\ninput, foreground capture, persistent clipboard writes, targetless dialog input, dialog file actions, shared\nsystem UI mutations, Space switch/follow, browser setup/fronting, and Shell-tool access before dispatch.\nBackground-only Agent sessions may use raw `press` only with a fresh exact non-dialog snapshot receipt. Targetless, app/PID-only, window-selector-only, and `foreground: true` raw press remain unavailable.\nBackground-only Agent typing requires an explicit fresh exact non-dialog snapshot receipt. An optional element ID must come from that snapshot. Do not combine snapshot typing with app, PID, or window selectors; implicit-latest, selector-only, and targetless typing remain unavailable.\nBackground-only Agent sessions may use exact targeted `dialog click`, `dismiss`, and `input` with an explicit app, PID, or window target. Click and dismiss use prepared one-shot dialog receipts; input resolves the exact target and uses AXValue. Targetless dialog mutations, dialog `file`, forced dismiss, and foreground dialog routes remain unavailable.\nAfter receipt-pinned raw press, observe the exact target before another mutation because delivery is semantically unverified.\nSpace listing and unfollowed window placement remain available. This UI authority boundary\nis not a process sandbox; trusted prompts can operate terminal or scripting apps through their UI. Only the\nhuman-facing CLI can explicitly authorize foreground UI for a session. Direct text paste is available only\nwith a generation-pinned app/PID/window target and a canonical background result; targetless, foreground,\ncurrent-clipboard, and binary paste remain refused.\n\nExample tasks:\n- \"Inspect the current page in an already-running Safari window\"\n- \"Take a screenshot of the current window and save it to Desktop\"\n- \"Find the login button and click it, then type my credentials\"\n- \"In an already-running TextEdit document, write 'Hello World'\"\n\nRequires a configured provider credential or local model runtime.\nPeekaboo MCP 4.9.10",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "dry_run": {
+                  "default": false,
+                  "description": "Validate and echo the task without calling a model or tools",
+                  "type": "boolean"
+                },
+                "listSessions": {
+                  "default": false,
+                  "description": "List available sessions",
+                  "type": "boolean"
+                },
+                "max_steps": {
+                  "description": "Maximum model/tool-loop turns before failing (1-100, default 20)",
+                  "type": "integer"
+                },
+                "model": {
+                  "description": "OpenAI model to use (e.g., gpt-5.6, gpt-5-mini).\nCall `list_models` first to see available presets and descriptions.\nChoose 'FastChat' for quick responses, 'DeepAnalysis' for complex reasoning, etc.\nIf omitted, the tool auto-selects the first mode-compatible preset.",
+                  "type": "string"
+                },
+                "noCache": {
+                  "default": false,
+                  "description": "Run without saving a resumable session; incompatible with resume/list options",
+                  "type": "boolean"
+                },
+                "quiet": {
+                  "default": false,
+                  "description": "Quiet mode - only show final result",
+                  "type": "boolean"
+                },
+                "resume": {
+                  "default": false,
+                  "description": "Resume the most recent session",
+                  "type": "boolean"
+                },
+                "resumeSession": {
+                  "description": "Resume a specific session by ID",
+                  "type": "string"
+                },
+                "task": {
+                  "description": "Task to perform in natural language (omit when only listing sessions)",
+                  "type": "string"
+                },
+                "verbose": {
+                  "default": false,
+                  "description": "Enable verbose output with full JSON debug information",
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "name": "agent"
+          },
+          {
+            "description": "Analyzes a pre-existing image file from the local filesystem using a configured AI model.\n\nThis tool is useful when an image already exists (e.g., previously captured, downloaded, or generated)\nand you need to understand its content, extract text, or answer specific questions about it.\nAccepts regular image files up to 10 MiB (10,485,760 bytes). Resize or compress larger images before retrying.\n\nCapabilities:\n- Image Understanding: Provide any question about the image (e.g., \"What objects are in this picture?\",\n  \"Describe the scene.\", \"Is there a red car?\").\n- Text Extraction (OCR): Ask the AI to extract text from the image\n  (e.g., \"What text is visible in this screenshot?\").\n- Flexible AI Configuration: Can use server-default AI providers/models or specify a particular one per call\n  via 'provider_config'.\n\nExample:\nIf you have an image '/tmp/chart.png' showing a bar chart, you could ask:\n{ \"image_path\": \"/tmp/chart.png\", \"question\": \"Which category has the highest value in this bar chart?\" }\nThe AI will analyze the image and attempt to answer your question based on its visual content.\n\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "image_path": {
+                  "description": "Required. Absolute path to image file (.png, .jpg, .webp) to be analyzed.",
+                  "type": "string"
+                },
+                "provider_config": {
+                  "additionalProperties": false,
+                  "description": "Optional provider/model. Validated against server defaults.",
+                  "properties": {
+                    "model": {
+                      "description": "Optional. Model name. If omitted, uses server defaults.",
+                      "type": "string"
+                    },
+                    "type": {
+                      "default": "auto",
+                      "description": "AI provider, default: auto. 'auto' uses server's",
+                      "enum": [
+                        "auto",
+                        "ollama",
+                        "openai",
+                        "anthropic",
+                        "grok"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "question": {
+                  "description": "Required. Question for the AI about the image.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "question"
+              ],
+              "type": "object"
+            },
+            "name": "analyze"
+          },
+          {
+            "description": "Control applications with explicit foreground-capable authority. Focus and switch activate shared desktop UI;\ncold launch, open, new-instance, relaunch, and unhide require `foreground=true` because macOS cannot guarantee\nthose operations preserve the user's foreground work. Prefer background targeting after foreground setup.\nProcess-generation chaining must use `target_identity.process_start_identity_decimal`; the numeric\n`process_start_identity` field remains compatibility-only and can lose precision above 2^53.\n\nAlways include the `action` field in your JSON payload. Examples:\n- Already-running readiness probe: { \"action\": \"launch\", \"name\": \"PID:1234\" }\n- Cold launch with foreground consent: { \"action\": \"launch\", \"name\": \"Calendar\", \"foreground\": true }\n- { \"action\": \"launch\", \"name\": \"TextEdit\", \"newInstance\": true, \"foreground\": true }\n- { \"action\": \"open\", \"name\": \"Safari\", \"openTargets\": [\"https://example.com\"], \"foreground\": true }\n- { \"action\": \"switch\", \"to\": \"Safari\" }\n- { \"action\": \"focus\", \"name\": \"Google Chrome\" }\n- { \"action\": \"quit\", \"name\": \"Slack\", \"force\": false }",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Action to perform; focus and switch use the session's explicit foreground authority",
+                  "enum": [
+                    "launch",
+                    "open",
+                    "quit",
+                    "relaunch",
+                    "focus",
+                    "hide",
+                    "unhide",
+                    "switch",
+                    "list"
+                  ],
+                  "type": "string"
+                },
+                "all": {
+                  "default": false,
+                  "description": "Quit all applications",
+                  "type": "boolean"
+                },
+                "bundleId": {
+                  "description": "Bundle identifier when launching",
+                  "type": "string"
+                },
+                "cycle": {
+                  "default": false,
+                  "description": "Cycle to the next application (like Cmd+Tab)",
+                  "type": "boolean"
+                },
+                "except": {
+                  "description": "Comma-separated list of apps to exclude when quitting all",
+                  "type": "string"
+                },
+                "force": {
+                  "default": false,
+                  "description": "Force quit application",
+                  "type": "boolean"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Required for cold launch, open, new-instance, relaunch, and unhide",
+                  "type": "boolean"
+                },
+                "name": {
+                  "description": "App name/bundle ID/PID (e.g., 'Safari', 'com.apple.Safari', 'PID:663')",
+                  "type": "string"
+                },
+                "newInstance": {
+                  "default": false,
+                  "description": "Launch a distinct process even if the app is already running",
+                  "type": "boolean"
+                },
+                "openTargets": {
+                  "description": "URL or file paths to open; required for open, optional for launch",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "to": {
+                  "description": "Target application when switching",
+                  "type": "string"
+                },
+                "wait": {
+                  "default": 2,
+                  "description": "Wait time (seconds) between quit/launch for relaunch",
+                  "type": "number"
+                },
+                "waitForWindow": {
+                  "default": false,
+                  "description": "Wait until the launched app exposes an exact WindowServer window",
+                  "type": "boolean"
+                },
+                "waitUntilReady": {
+                  "default": false,
+                  "description": "Wait until LaunchServices reports startup complete",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "app"
+          },
+          {
+            "description": "Controls and inspects Chrome web pages through Chrome DevTools MCP.\n\nUse this for page content: DOM/accessibility, forms, navigation, console/network, screenshots, and traces.\nUse Peekaboo native tools for macOS UI, browser chrome, menus, dialogs, permissions, and other apps.\n\nChrome DevTools MCP requires Chrome 144+ with remote debugging enabled at\nchrome://inspect/#remote-debugging. The user must accept Chrome's remote debugging prompt.\nRoutes that can enter Puppeteer page evaluation are foreground-only because the pinned provider grants browser\nuser activation even for headless or background pages.\ndom_click invokes synthetic element.click(), not trusted pointer input. It still requires foreground authority.\nIt may activate Chrome; verify page effects afterward. double and include_snapshot do not apply.\nPeekaboo starts chrome-devtools-mcp with usage statistics and CrUX lookups disabled.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Browser action. Use status before explicit connect; connect may present Chrome approval UI.",
+                  "enum": [
+                    "status",
+                    "connect",
+                    "disconnect",
+                    "list_pages",
+                    "select_page",
+                    "close_page",
+                    "new_page",
+                    "navigate",
+                    "wait_for",
+                    "snapshot",
+                    "click",
+                    "dom_click",
+                    "fill",
+                    "fill_form",
+                    "drag",
+                    "hover",
+                    "type",
+                    "press_key",
+                    "upload_file",
+                    "handle_dialog",
+                    "console",
+                    "network",
+                    "screenshot",
+                    "performance_trace",
+                    "call"
+                  ],
+                  "type": "string"
+                },
+                "auto_stop": {
+                  "default": true,
+                  "description": "Auto-stop trace after capture.",
+                  "type": "boolean"
+                },
+                "background": {
+                  "default": true,
+                  "description": "Open new page in the background.",
+                  "type": "boolean"
+                },
+                "bring_to_front": {
+                  "default": false,
+                  "description": "Bring selected page to front.",
+                  "type": "boolean"
+                },
+                "browser_url": {
+                  "description": "Exact loopback DevTools HTTP endpoint for connect, for example http://127.0.0.1:9222.\nPeekaboo resolves and pins its browser WebSocket identity. Required when multiple Chrome\nprocesses share one channel.",
+                  "type": "string"
+                },
+                "channel": {
+                  "description": "Chrome channel selected by explicit connect. Defaults to the running Chrome channel, then stable.\nOther actions never auto-connect in a background-only context.",
+                  "enum": [
+                    "stable",
+                    "beta",
+                    "dev",
+                    "canary"
+                  ],
+                  "type": "string"
+                },
+                "dialog_action": {
+                  "description": "Browser dialog action.",
+                  "enum": [
+                    "accept",
+                    "dismiss"
+                  ],
+                  "type": "string"
+                },
+                "double": {
+                  "default": false,
+                  "description": "Double-click for click.",
+                  "type": "boolean"
+                },
+                "format": {
+                  "description": "Screenshot format.",
+                  "enum": [
+                    "png",
+                    "jpeg",
+                    "webp"
+                  ],
+                  "type": "string"
+                },
+                "full_page": {
+                  "default": false,
+                  "description": "Capture a full-page screenshot.",
+                  "type": "boolean"
+                },
+                "include_preserved": {
+                  "default": false,
+                  "description": "Include preserved console/network data from recent navigations.",
+                  "type": "boolean"
+                },
+                "include_snapshot": {
+                  "default": false,
+                  "description": "Ask Chrome DevTools MCP to include a fresh snapshot when supported.",
+                  "type": "boolean"
+                },
+                "insight_name": {
+                  "description": "Insight name from trace summary.",
+                  "type": "string"
+                },
+                "insight_set_id": {
+                  "description": "Insight set id from trace summary.",
+                  "type": "string"
+                },
+                "key": {
+                  "description": "Key or key combination for press_key.",
+                  "type": "string"
+                },
+                "mcp_args_json": {
+                  "description": "Advanced: JSON object args for raw MCP call. Page-targeted tools require top-level page_id; nested pageId cannot select the page.",
+                  "type": "string"
+                },
+                "mcp_tool": {
+                  "description": "Advanced: audited Chrome DevTools MCP v1.13.0 tool name for call. Routes that enter page evaluation use foreground browser authority.",
+                  "enum": [
+                    "click",
+                    "close_page",
+                    "drag",
+                    "emulate",
+                    "evaluate_script",
+                    "fill",
+                    "fill_form",
+                    "get_console_message",
+                    "get_network_request",
+                    "handle_dialog",
+                    "hover",
+                    "lighthouse_audit",
+                    "list_console_messages",
+                    "list_network_requests",
+                    "list_pages",
+                    "navigate_page",
+                    "new_page",
+                    "performance_analyze_insight",
+                    "performance_start_trace",
+                    "performance_stop_trace",
+                    "press_key",
+                    "resize_page",
+                    "screencast_start",
+                    "screencast_stop",
+                    "select_page",
+                    "take_heapsnapshot",
+                    "take_screenshot",
+                    "take_snapshot",
+                    "type_text",
+                    "upload_file",
+                    "wait_for"
+                  ],
+                  "type": "string"
+                },
+                "message_id": {
+                  "description": "Console message ID for get_console_message.",
+                  "type": "integer"
+                },
+                "navigation_type": {
+                  "description": "Navigation type for navigate.",
+                  "enum": [
+                    "url",
+                    "back",
+                    "forward",
+                    "reload"
+                  ],
+                  "type": "string"
+                },
+                "page_id": {
+                  "description": "Opaque page capability from this session's latest list_pages or new_page response. Raw Chrome page\nintegers and references from another caller or expired connection are refused before dispatch.",
+                  "type": "string"
+                },
+                "page_index": {
+                  "description": "Zero-based page index for console/network listings.",
+                  "type": "integer"
+                },
+                "page_size": {
+                  "description": "Pagination size for console/network listings.",
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Absolute input file for upload_file; output path for snapshots, screenshots, or traces. Uploads accept current-user regular files up to 100 MiB.",
+                  "type": "string"
+                },
+                "quality": {
+                  "description": "Screenshot quality for jpeg/webp.",
+                  "type": "integer"
+                },
+                "reload": {
+                  "default": true,
+                  "description": "Reload page when starting a trace.",
+                  "type": "boolean"
+                },
+                "request_file_path": {
+                  "description": "Path for saving a network request body.",
+                  "type": "string"
+                },
+                "request_id": {
+                  "description": "Network request ID for get_network_request.",
+                  "type": "integer"
+                },
+                "resource_types": {
+                  "description": "Network resource types to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "response_file_path": {
+                  "description": "Path for saving a network response body.",
+                  "type": "string"
+                },
+                "submit_key": {
+                  "description": "Optional key pressed after type_text.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text for type or wait_for.",
+                  "type": "string"
+                },
+                "timeout": {
+                  "description": "Timeout in milliseconds for navigation/waits.",
+                  "type": "integer"
+                },
+                "to_uid": {
+                  "description": "Drop target uid for drag.",
+                  "type": "string"
+                },
+                "trace_action": {
+                  "description": "Performance trace operation.",
+                  "enum": [
+                    "start",
+                    "stop",
+                    "analyze"
+                  ],
+                  "type": "string"
+                },
+                "types": {
+                  "description": "Console message types to include.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "uid": {
+                  "description": "Opaque element capability from this session's latest browser snapshot. It is bound to the exact page,\nconnection, snapshot, and navigation generation and becomes stale after a newer snapshot or navigation.",
+                  "type": "string"
+                },
+                "url": {
+                  "description": "URL for navigate/new_page.",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Value for fill.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "browser"
+          },
+          {
+            "description": "Capture live screens/windows/regions or ingest a video file and return kept PNG frames,\na contact sheet, and metadata (diff stats, warnings, grid info).",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "active_fps": {
+                  "default": 8,
+                  "description": "Active FPS; must be finite and >= idle_fps (default 8, range 0.5...15)",
+                  "maximum": 15,
+                  "minimum": 0.5,
+                  "type": "number"
+                },
+                "app": {
+                  "description": "Optional app/bundle/PID target for window mode",
+                  "type": "string"
+                },
+                "autoclean_minutes": {
+                  "description": "Minutes to keep temp outputs (default 120)",
+                  "type": "integer"
+                },
+                "capture_focus": {
+                  "default": "background",
+                  "description": "background (default)|foreground (activate target)|auto (legacy)",
+                  "enum": [
+                    "background",
+                    "foreground",
+                    "auto"
+                  ],
+                  "type": "string"
+                },
+                "diff_budget_ms": {
+                  "description": "Diff time budget ms before falling back to fast (default 30 for quality)",
+                  "type": "integer"
+                },
+                "diff_strategy": {
+                  "default": "fast",
+                  "description": "fast|quality (default fast)",
+                  "enum": [
+                    "fast",
+                    "quality"
+                  ],
+                  "type": "string"
+                },
+                "duration_seconds": {
+                  "description": "Duration seconds (default 60, max 180)",
+                  "type": "number"
+                },
+                "end_ms": {
+                  "description": "Trim end in ms",
+                  "type": "integer"
+                },
+                "every_ms": {
+                  "description": "Sample every N ms. Exclusive with sample_fps.",
+                  "type": "integer"
+                },
+                "heartbeat_sec": {
+                  "description": "Heartbeat interval seconds (default 5, 0 disables)",
+                  "type": "number"
+                },
+                "highlight_changes": {
+                  "description": "Overlay motion boxes on frames",
+                  "type": "boolean"
+                },
+                "idle_fps": {
+                  "default": 2,
+                  "description": "Idle FPS; must be finite (default 2, range 0.1...5)",
+                  "maximum": 5,
+                  "minimum": 0.1,
+                  "type": "number"
+                },
+                "input": {
+                  "description": "Video file path (required for source=video)",
+                  "type": "string"
+                },
+                "max_frames": {
+                  "description": "Soft frame cap (default 800)",
+                  "type": "integer"
+                },
+                "max_mb": {
+                  "description": "Soft size cap MB (optional)",
+                  "type": "integer"
+                },
+                "mode": {
+                  "description": "screen|window|frontmost|area (region alias)",
+                  "enum": [
+                    "screen",
+                    "window",
+                    "frontmost",
+                    "area",
+                    "region"
+                  ],
+                  "type": "string"
+                },
+                "no_diff": {
+                  "description": "Keep all sampled frames (disable diff filtering)",
+                  "type": "boolean"
+                },
+                "output_dir": {
+                  "description": "Optional absolute directory for outputs",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Optional process ID target for window mode",
+                  "type": "integer"
+                },
+                "quiet_ms": {
+                  "description": "Calm period before returning to idle (default 1000)",
+                  "type": "integer"
+                },
+                "region": {
+                  "description": "x,y,width,height for area mode",
+                  "type": "string"
+                },
+                "resolution_cap": {
+                  "description": "Cap longest side px (default 1440)",
+                  "type": "number"
+                },
+                "sample_fps": {
+                  "description": "Sample FPS (default 2). Exclusive with every_ms.",
+                  "type": "number"
+                },
+                "screen_index": {
+                  "description": "Optional screen index",
+                  "type": "integer"
+                },
+                "source": {
+                  "default": "live",
+                  "description": "live|video (default live)",
+                  "enum": [
+                    "live",
+                    "video"
+                  ],
+                  "type": "string"
+                },
+                "start_ms": {
+                  "description": "Trim start in ms",
+                  "type": "integer"
+                },
+                "threshold_percent": {
+                  "description": "Whole-frame change percent to keep motion frames (default 2.5; 0 keeps all)",
+                  "type": "number"
+                },
+                "video_out": {
+                  "description": "Optional MP4 output path",
+                  "type": "string"
+                },
+                "window_index": {
+                  "description": "Optional window index; requires app or pid",
+                  "type": "integer"
+                },
+                "window_title": {
+                  "description": "Optional window title filter",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "capture"
+          },
+          {
+            "description": "Clicks on UI elements or coordinates.\nSupports element queries, specific IDs from `see` or `inspect_ui`, or raw coordinates.\nChoose exactly one of on, query, or coords, and at most one of double, triple, right, or middle.\nBackground delivery is the default. Background coordinates require a nonempty snapshot or coordinate_reference\nfrom a fresh exact-window `see`; pid alone is never a safe coordinate target. Set `foreground` to true only for\nintentional shared-pointer input, which may omit the capture reference.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "background": {
+                  "default": true,
+                  "description": "Deprecated inverse alias. false explicitly selects foreground shared-pointer delivery.",
+                  "type": "boolean"
+                },
+                "coordinate_reference": {
+                  "description": "Nonempty snapshot reference_id returned by a fresh exact-window see. Provide this or snapshot for\nevery background coordinate click; required for image_pixels and normalized coords.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "coordinate_space": {
+                  "description": "Optional. Coordinate basis for coords. image_pixels and normalized require coordinate_reference.",
+                  "enum": [
+                    "global_display_points",
+                    "image_pixels",
+                    "normalized"
+                  ],
+                  "type": "string"
+                },
+                "coords": {
+                  "description": "Coordinates in 'x,y' format, exclusive with on and query. Background delivery requires a nonempty\nsnapshot or coordinate_reference from a fresh exact-window see. Without a reference, set\nforeground=true for intentional shared-pointer global logical points.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "double": {
+                  "default": false,
+                  "description": "Optional. Double-click instead of single click.",
+                  "type": "boolean"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Use foreground/shared-pointer delivery. Background delivery is the default.",
+                  "type": "boolean"
+                },
+                "middle": {
+                  "default": false,
+                  "description": "Optional. Middle-click with the center mouse button.",
+                  "type": "boolean"
+                },
+                "modifiers": {
+                  "description": "Foreground-only modifier keys. Requires foreground=true and a fresh exact snapshot.",
+                  "items": {
+                    "enum": [
+                      "cmd",
+                      "shift",
+                      "option"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "on": {
+                  "description": "Opaque element ID copied exactly from current `see` or `inspect_ui` output. Exclusive with query\nand coords; may use the latest UI snapshot.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Optional process consistency check. It never replaces the exact-window capture receipt.",
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "query": {
+                  "description": "Element text or query to click. Exclusive with on and coords; may use the latest UI snapshot.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "right": {
+                  "default": false,
+                  "description": "Optional. Right-click (secondary click) instead of left-click.",
+                  "type": "boolean"
+                },
+                "snapshot": {
+                  "description": "Snapshot ID from `see` or `inspect_ui`. Element/query clicks may omit it to use the latest snapshot.\nBackground coordinate clicks must provide a nonempty ID from a fresh exact-window see.",
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "triple": {
+                  "default": false,
+                  "description": "Optional. Triple-click instead of single click.",
+                  "type": "boolean"
+                },
+                "wait_for": {
+                  "default": 5000,
+                  "description": "Optional. Maximum milliseconds to re-observe the selected exact window until a query matches.\nDefault: 5000. Maximum: 60000. A missing snapshot-local on id is reported immediately and is not\nremapped onto a later observation. 0 checks the current snapshot once.",
+                  "maximum": 60000,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "type": "object"
+            },
+            "name": "click"
+          },
+          {
+            "description": "Work with the macOS clipboard (pasteboard). Actions: status, get, set, clear, save, restore.\nReads require silent native permission; MCP never opts into clipboard privacy alerts.\nThe `set`, `clear`, and `restore` actions persistently change the user's shared clipboard state. Use them only\nwhen the human-authorized workflow intends that state change; prefer save/restore around temporary mutation.\n- status: report this process's native read policy without reading clipboard contents.\n- get: read the clipboard; optionally prefer a UTI and/or write binary data to a filesystem path.\n  MCP stdout is reserved for JSON-RPC, so outputPath '-' is rejected.\n- set: write text, file, image, or base64+UTI data to the clipboard (optionally also set plain text).\n- clear: empty the clipboard.\n- save/restore: snapshot and restore clipboard contents to/from a named slot (default slot \"0\").",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Action to perform; set, clear, and restore persistently change the user's clipboard",
+                  "enum": [
+                    "status",
+                    "get",
+                    "set",
+                    "clear",
+                    "save",
+                    "restore"
+                  ],
+                  "type": "string"
+                },
+                "allowLarge": {
+                  "description": "Allow writes larger than the 10 MB guard",
+                  "type": "boolean"
+                },
+                "alsoText": {
+                  "description": "Optional plain text companion when setting binary data",
+                  "type": "string"
+                },
+                "data_base64": {
+                  "description": "Base64-encoded data to copy",
+                  "type": "string"
+                },
+                "file_path": {
+                  "description": "Path to a file to copy (binary or text)",
+                  "type": "string"
+                },
+                "outputPath": {
+                  "description": "When reading, filesystem path to write binary data. The '-' stdout sentinel is not supported because MCP stdout carries JSON-RPC; omit outputPath to receive UTF-8 text in the tool response.",
+                  "type": "string"
+                },
+                "prefer": {
+                  "description": "Preferred UTI when reading clipboard",
+                  "type": "string"
+                },
+                "slot": {
+                  "description": "Save/restore slot name (default: \"0\")",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Plain text to set on the clipboard",
+                  "type": "string"
+                },
+                "uti": {
+                  "description": "Uniform Type Identifier for data_base64 or to force type",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "clipboard"
+          },
+          {
+            "description": "Interact with system dialogs and alerts (alerts, sheets, NSSavePanel/NSOpenPanel).\n\nActions:\n- list: inspect dialog structure (buttons, text fields, static text)\n- click: press a dialog button\n- input: type into a dialog text field\n- file: drive NSOpenPanel/NSSavePanel dialogs (path/name/select/verify)\n- dismiss: close the active dialog\n\nTargeting:\n- click and non-forced dismiss require app/pid or an exact window_id target.\n- targeted input defaults to background AXValue delivery; targetless input requires foreground=true.\n- file interaction always requires foreground=true.\n- list may be targetless; targeted list remains read-only and must resolve exactly one dialog.\n- app and pid are alternatives. Provide at most one window selector; title/index require app or pid.\n- Set foreground=true only for explicit keyboard/file interaction or a global fallback.\n\nExamples:\n- Click OK: { \"action\": \"click\", \"button\": \"OK\", \"app\": \"TextEdit\" }\n- Default action: { \"action\": \"click\", \"button\": \"default\", \"app\": \"TextEdit\" }\n- Background input: { \"action\": \"input\", \"text\": \"hello\", \"field\": \"Name\", \"app\": \"TextEdit\" }\n- Save file (OKButton): { \"action\": \"file\", \"path\": \"/tmp\", \"name\": \"poem.rtf\",\n  \"select\": \"default\", \"ensure_expanded\": true, \"app\": \"TextEdit\", \"foreground\": true }",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Action to perform",
+                  "enum": [
+                    "list",
+                    "click",
+                    "input",
+                    "file",
+                    "dismiss"
+                  ],
+                  "type": "string"
+                },
+                "app": {
+                  "description": "Target app name/bundle ID, or 'PID:<n>'.",
+                  "type": "string"
+                },
+                "button": {
+                  "description": "Button text to click. Use 'default' to click OKButton.",
+                  "type": "string"
+                },
+                "clear": {
+                  "default": false,
+                  "description": "Clear existing text first.",
+                  "type": "boolean"
+                },
+                "ensure_expanded": {
+                  "default": false,
+                  "description": "Ensure file dialogs are expanded (Show Details) before applying path navigation.",
+                  "type": "boolean"
+                },
+                "field": {
+                  "description": "Field label/placeholder to target (for input action).",
+                  "type": "string"
+                },
+                "field_index": {
+                  "description": "Field index (0-based) to target (for input action).",
+                  "type": "integer"
+                },
+                "force": {
+                  "default": false,
+                  "description": "Force dismiss (sends Escape).",
+                  "type": "boolean"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Allow focus/global input. Required for targetless input, file, and forced dismiss.",
+                  "type": "boolean"
+                },
+                "name": {
+                  "description": "Filename to enter (for save dialogs).",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "Directory (or full path) to navigate to (for file action).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Target process ID (alternative to app).",
+                  "type": "integer"
+                },
+                "select": {
+                  "description": "Button to click after setting path/name; default clicks OKButton.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text to input (for input action).",
+                  "type": "string"
+                },
+                "window_id": {
+                  "description": "Window ID (preferred stable selector).",
+                  "type": "integer"
+                },
+                "window_index": {
+                  "description": "Window index (0-based); requires app/pid.",
+                  "type": "integer"
+                },
+                "window_title": {
+                  "description": "Window title (substring match).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "dialog"
+          },
+          {
+            "description": "Interact with the macOS Dock - launch apps, show context menus, hide/show dock.\nActions: launch, right-click (with menu selection), hide, show, list\nlaunch and right-click activate global Dock UI and require foreground=true.\nCan list all dock items including persistent and running applications.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6\nand anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Action to perform on the Dock",
+                  "enum": [
+                    "launch",
+                    "right-click",
+                    "hide",
+                    "show",
+                    "list"
+                  ],
+                  "type": "string"
+                },
+                "app": {
+                  "description": "Application name for launch/right-click actions",
+                  "type": "string"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Confirm foreground/global Dock UI for launch and right-click actions.",
+                  "type": "boolean"
+                },
+                "include_all": {
+                  "default": false,
+                  "description": "Include all items when listing (default: false)",
+                  "type": "boolean"
+                },
+                "select": {
+                  "description": "Menu item to select after right-clicking",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "dock"
+          },
+          {
+            "description": "Perform drag and drop operations between UI elements or coordinates.\nSupports element queries, specific IDs, or raw coordinates for both start and end points.\nBackground drag requires an explicit fresh snapshot and a bounded linear path inside its exact window.\nCoordinates are global logical points. Cross-window drops and shared cursor input require foreground=true.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "button": {
+                  "default": "left",
+                  "description": "Optional. Mouse button to hold during drag.",
+                  "enum": [
+                    "left",
+                    "right"
+                  ],
+                  "type": "string"
+                },
+                "duration": {
+                  "default": 500,
+                  "description": "Optional. Duration in milliseconds (default: 500)",
+                  "type": "integer"
+                },
+                "foreground": {
+                  "description": "Optional. Confirm foreground use of the shared physical cursor. Default: false.",
+                  "type": "boolean"
+                },
+                "from": {
+                  "description": "Optional. Start element ID or query",
+                  "type": "string"
+                },
+                "from_coords": {
+                  "description": "Optional. Start coordinates in format 'x,y' (e.g., '100,200')",
+                  "type": "string"
+                },
+                "modifiers": {
+                  "description": "Optional. Comma-separated modifiers (cmd, shift, alt, ctrl)",
+                  "type": "string"
+                },
+                "profile": {
+                  "default": "linear",
+                  "description": "Optional. Movement profile. Use 'linear' (default) or 'human'.",
+                  "enum": [
+                    "linear",
+                    "human"
+                  ],
+                  "type": "string"
+                },
+                "snapshot": {
+                  "description": "Required in background mode: an explicit fresh exact-window snapshot from `see` or `inspect_ui`. Foreground mode may use the latest snapshot.",
+                  "type": "string"
+                },
+                "steps": {
+                  "default": 10,
+                  "description": "Optional. Number of intermediate steps (default: 10)",
+                  "type": "integer"
+                },
+                "to": {
+                  "description": "Optional. End element ID or query",
+                  "type": "string"
+                },
+                "to_app": {
+                  "description": "Optional. Target application name when dragging between apps",
+                  "type": "string"
+                },
+                "to_coords": {
+                  "description": "Optional. End coordinates in format 'x,y' (e.g., '300,400')",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "drag"
+          },
+          {
+            "description": "Screenshot only; use see for element detection.\nCaptures macOS screen content without building an element map or running AI analysis.\nTargets include entire displays, the frontmost window, app-specific windows (`app_target`),\nor the menu bar. Capture is background-only by default. Set `capture_focus` to `foreground`\nfor visible capture feedback and exact app/PID activation before an app-targeted capture.\nOutput can be written to disk or returned inline as Base64 data (`format: \"data\"`).\nWindow shadows/frames are excluded automatically.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "app_target": {
+                  "description": "Optional. Specifies the capture target.",
+                  "type": "string"
+                },
+                "capture_focus": {
+                  "default": "background",
+                  "description": "Optional. background (default), foreground (activate target), or legacy auto.",
+                  "enum": [
+                    "background",
+                    "auto",
+                    "foreground"
+                  ],
+                  "type": "string"
+                },
+                "format": {
+                  "description": "Optional. Output format.",
+                  "enum": [
+                    "png",
+                    "jpg",
+                    "data"
+                  ],
+                  "type": "string"
+                },
+                "max_dimension": {
+                  "description": "Optional. Downscales the captured image so its longest side does not exceed this value.\nDefaults to 1500 when format is \"data\".",
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Optional. Base absolute path for saving the image.",
+                  "type": "string"
+                },
+                "retina": {
+                  "default": false,
+                  "description": "Optional. Shorthand for scale=native.",
+                  "type": "boolean"
+                },
+                "scale": {
+                  "default": "logical",
+                  "description": "Optional. Capture scale: logical|1x or native|retina|2x.",
+                  "enum": [
+                    "logical",
+                    "1x",
+                    "native",
+                    "retina",
+                    "2x"
+                  ],
+                  "type": "string"
+                },
+                "window_id": {
+                  "description": "Optional. Exact WindowServer window ID; may be combined with an app target.",
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "name": "image"
+          },
+          {
+            "description": "Inspects the accessibility tree of the active UI and returns visible text, labels,\nbuttons, text fields, and control state. No screenshot is captured.\n\nUse this when you only need to read UI text or discover interactive elements and do not\nneed a visual screenshot. Inspection does not focus the target by default. For visual layout\nor when AX text is incomplete, use `see`. The CLI equivalent is `peekaboo see --tree --no-screenshot`.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "app_target": {
+                  "description": "Optional. Specifies the app/window to inspect via Accessibility.\nOmit, use an empty string, or use 'frontmost' for the current foreground application.\nUse 'AppName' (e.g., 'Safari') for a specific application.\nUse 'PID:PROCESS_ID' to target a specific process.\nUse 'AppName:WindowTitle' or 'PID:PROCESS_ID:WindowTitle' for a specific window title.\nScreen and menu bar targets require screenshots; use `see` for those.",
+                  "type": "string"
+                },
+                "fresh": {
+                  "default": false,
+                  "description": "Optional. Require a fresh, uncached Accessibility tree; refuse if unavailable.",
+                  "type": "boolean"
+                },
+                "include_elements": {
+                  "default": false,
+                  "description": "Optional. Also return the element table as structured data in `_meta.ui_elements`, using the same fields as\n`peekaboo see --json`, together with `_meta.snapshot_id`. Off by default because a window can expose hundreds\nof elements.",
+                  "type": "boolean"
+                },
+                "max_children": {
+                  "description": "Optional. Maximum AX children per node. Env fallback: PEEKABOO_AX_MAX_CHILDREN.\nIncrease this for flat Qt/Electron panels with many sibling controls.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "max_depth": {
+                  "description": "Optional. Maximum AX traversal depth. Env fallback: PEEKABOO_AX_MAX_DEPTH.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "max_elements": {
+                  "description": "Optional. Maximum AX elements to collect. Env fallback: PEEKABOO_AX_MAX_ELEMENTS.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "snapshot": {
+                  "description": "Optional. Snapshot ID for UI automation tracking. A new snapshot is created when absent.",
+                  "type": "string"
+                },
+                "web_focus": {
+                  "default": false,
+                  "description": "Optional. Allow an AXPress retry on sparse Chromium/Tauri web content.",
+                  "type": "boolean"
+                },
+                "window_id": {
+                  "description": "Optional. Exact CoreGraphics window ID. Requires an application or PID app_target; Peekaboo\nverifies the window belongs to that owner. Numeric app_target suffixes remain window indexes.",
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "name": "inspect_ui"
+          },
+          {
+            "description": "Interact with application menu bars - list available menus and menu items\nfor an application, or click on a specific menu item using path notation.\n\nActions:\n- list: Discover all available menus and menu items for an application\n- click: Click on a specific menu item using path notation\n\nTarget applications by name (e.g., \"Safari\"), bundle ID (e.g., \"com.apple.Safari\"),\nor process ID (e.g., \"PID:663\"). Click and foreground-list actions require an exact\nname, bundle ID, or PID; background read-only listing retains fuzzy name matching.\n\nExamples:\n- List Chrome menus: { \"action\": \"list\", \"app\": \"Google Chrome\" }\n- Save document: { \"action\": \"click\", \"app\": \"TextEdit\", \"path\": \"File > Save\" }\n- Copy selection: { \"action\": \"click\", \"app\": \"Safari\", \"path\": \"Edit > Copy\" }\nPeekaboo MCP 4.9.10 using openai/gpt-5.6\nand anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "Use 'list' to discover menus or 'click' to interact with menu items.",
+                  "enum": [
+                    "list",
+                    "click"
+                  ],
+                  "type": "string"
+                },
+                "app": {
+                  "description": "Target application name, bundle ID, or process ID. Click and foreground list require an exact selector; background list permits fuzzy names.",
+                  "type": "string"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Focus the target before list/click. Defaults to background AX access.",
+                  "type": "boolean"
+                },
+                "item": {
+                  "description": "Simple menu item to click (for non-nested items)",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "Menu path for nested items (e.g., 'File > Save As...' or 'Edit > Copy')",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "menu"
+          },
+          {
+            "description": "Move the mouse cursor to a specific position or UI element.\nSupports absolute coordinates, UI element targeting, or centering on screen.\nThis always changes the shared physical cursor and requires foreground=true.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "default": false,
+                  "description": "Optional. Move to center of screen.",
+                  "type": "boolean"
+                },
+                "coordinates": {
+                  "description": "Optional. Alias for 'to' - coordinates in format 'x,y' (e.g., '100,200').",
+                  "type": "string"
+                },
+                "duration": {
+                  "default": 500,
+                  "description": "Optional. Duration in milliseconds for smooth movement. Default: 500.",
+                  "type": "integer"
+                },
+                "foreground": {
+                  "description": "Required. Confirm foreground use of the shared physical cursor.",
+                  "type": "boolean"
+                },
+                "id": {
+                  "description": "Optional. Element ID to move to (from `see` or `inspect_ui` output).",
+                  "type": "string"
+                },
+                "profile": {
+                  "default": "linear",
+                  "description": "Optional. Movement profile. Use 'linear' (default) or 'human' for natural paths.",
+                  "enum": [
+                    "linear",
+                    "human"
+                  ],
+                  "type": "string"
+                },
+                "smooth": {
+                  "default": false,
+                  "description": "Optional. Use smooth animated movement.",
+                  "type": "boolean"
+                },
+                "snapshot": {
+                  "description": "Optional. Snapshot ID from `see` or `inspect_ui`. Uses latest snapshot if not specified.",
+                  "type": "string"
+                },
+                "steps": {
+                  "default": 10,
+                  "description": "Optional. Number of steps for smooth movement. Default: 10.",
+                  "type": "integer"
+                },
+                "to": {
+                  "description": "Optional. Coordinates in format 'x,y' (e.g., '100,200') or 'center' to center on screen.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "foreground"
+              ],
+              "type": "object"
+            },
+            "name": "move"
+          },
+          {
+            "description": "Paste the current clipboard, or temporarily set the clipboard, paste (Cmd+V), then restore it while still owned.\nIf another app copies newer contents, preserve that update instead of restoring the prior clipboard.\n\nUse this when you want fewer steps than:\n- clipboard set\n- foreground raw press cmd+v --foreground\n- clipboard restore\n\nTargeting:\n- Provide app/pid for process-targeted background paste.\n- app and pid are alternatives. Provide at most one window selector; title/index require app or pid.\n- Add window_id, window_title, or window_index for atomic exact-window background delivery. Peekaboo pins the\n  selected window ID, owner PID, and bounds through dispatch instead of falling back to a sibling window.\n- Set foreground=true only for intentional focus-changing/global paste.\n\nPayload:\n- Omit payload fields to paste the current clipboard.\n- Or provide text OR filePath/imagePath OR dataBase64+uti (optionally alsoText).\n\nResult honesty:\n- Targeted text uses direct background text delivery without touching the clipboard. If delivery fails or is\n  cancelled after it begins, a prefix may already be present; Peekaboo returns an indeterminate, retry-unsafe\n  error and requires a fresh observation.\n- Targeted Cmd+V delivery has no receiver acknowledgement, so binary/current-clipboard calls return an\n  explicit may-have-pasted error after cleanup and unlocking. Observe the target; do not retry blindly.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "allowLarge": {
+                  "default": false,
+                  "description": "Allow payloads larger than 10 MB.",
+                  "type": "boolean"
+                },
+                "alsoText": {
+                  "description": "Optional plain-text companion for dataBase64.",
+                  "type": "string"
+                },
+                "app": {
+                  "description": "Target app name/bundle ID, or 'PID:<n>'.",
+                  "type": "string"
+                },
+                "dataBase64": {
+                  "description": "Base64-encoded payload to paste; limited to 10 MB without foreground authority.",
+                  "type": "string"
+                },
+                "filePath": {
+                  "description": "Path to a file to paste (file bytes placed on clipboard).",
+                  "type": "string"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Optional. Focus a target or intentionally send foreground/global Cmd+V.",
+                  "type": "boolean"
+                },
+                "imagePath": {
+                  "description": "Path to an image to paste (alias of filePath).",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Target process ID (alternative to app).",
+                  "type": "integer"
+                },
+                "restore_delay_ms": {
+                  "default": 250,
+                  "description": "Delay before restoring the previous clipboard (ms). Default: 250. Maximum: 10000. Raise it for apps that read the clipboard slowly.",
+                  "maximum": 10000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "description": "Plain text. Background delivery leaves the clipboard untouched; a failure after dispatch begins is retry-unsafe because a prefix may already be present.",
+                  "type": "string"
+                },
+                "uti": {
+                  "description": "UTI for dataBase64, or a foreground-authorized file.",
+                  "type": "string"
+                },
+                "window_id": {
+                  "description": "Exact window ID for atomic background delivery, or foreground focus when requested.",
+                  "type": "integer"
+                },
+                "window_index": {
+                  "description": "Window index (0-based); requires app/pid and pins that exact window.",
+                  "type": "integer"
+                },
+                "window_title": {
+                  "description": "Window title substring for atomic exact-window background delivery.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "paste"
+          },
+          {
+            "description": "Check macOS system permissions required for automation.\nVerifies Screen Recording and Accessibility as required permissions and reports\nEvent Synthesizing as an action-specific input limitation when it is unavailable.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {},
+              "type": "object"
+            },
+            "name": "permissions"
+          },
+          {
+            "description": "Presses one or more raw keyboard chords. Use `keys` for a Peekaboo chord sequence such as\n[\"cmd+c\", \"Return\"], or use `key` plus `modifiers` for a single chord. The two input shapes are\nmutually exclusive. Foreground-capable callers may use foreground=true or an exact window/snapshot receipt whose focused\nelement can be pinned through native background dispatch.\nUse case-insensitive macOS key names joined with '+' (cmd+shift+t). delete (also Delete, backspace or del) erases backward; forwarddelete/forward_delete erase forward. Use cmd/command for Command, not super.\nRaw chords cannot prove semantic intent or effect; observe the exact target after unverified delivery.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "description": "Optional target app name/bundle ID, or 'PID:<n>'.",
+                  "type": "string"
+                },
+                "count": {
+                  "default": 1,
+                  "description": "Optional repeat count for the complete chord sequence. Default: 1.",
+                  "maximum": 100,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "delay": {
+                  "default": 100,
+                  "description": "Optional delay between chord presses in milliseconds. Default: 100.",
+                  "maximum": 10000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Required true for targetless, app-only, or PID-only raw input; false is allowed only with an exact window or fresh snapshot receipt.",
+                  "type": "boolean"
+                },
+                "hold": {
+                  "default": 50,
+                  "description": "Hold duration for synthesized chords in milliseconds (default: 50). Semantic AX/menu actions do not hold keys.",
+                  "maximum": 10000,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "key": {
+                  "description": "Optional single primary key, used with modifiers instead of keys.",
+                  "type": "string"
+                },
+                "keys": {
+                  "description": "Optional chord sequence, e.g. ['cmd+c', 'Return']. Use case-insensitive macOS key names joined with '+' (cmd+shift+t). delete (also Delete, backspace or del) erases backward; forwarddelete/forward_delete erase forward. Use cmd/command for Command, not super.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "modifiers": {
+                  "description": "Optional modifiers for the single key form.",
+                  "items": {
+                    "enum": [
+                      "cmd",
+                      "command",
+                      "shift",
+                      "option",
+                      "alt",
+                      "ctrl",
+                      "control",
+                      "fn"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "pid": {
+                  "description": "Optional process to focus before foreground raw input.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "snapshot": {
+                  "description": "Optional exact-window snapshot for receipt-pinned background press.",
+                  "type": "string"
+                },
+                "window_id": {
+                  "description": "Optional window ID to focus before raw input.",
+                  "type": "integer"
+                },
+                "window_index": {
+                  "description": "Optional window index (0-based); requires app/pid.",
+                  "type": "integer"
+                },
+                "window_title": {
+                  "description": "Optional window title (substring match) to focus before raw input.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "press"
+          },
+          {
+            "description": "Scrolls a fresh UI target in the background without interrupting the user. Peekaboo prefers\nAccessibility, then may use exact-window PID-routed wheel events for an opaque visible WebKit target.\nSet foreground=true to focus the target and allow global wheel events at the pointer.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6\nand anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "amount": {
+                  "default": 3,
+                  "description": "Optional. Number of scroll ticks/lines. Default: 3.",
+                  "type": "integer"
+                },
+                "coordinate_reference": {
+                  "description": "Capture-owned reference from see; must match snapshot when both are supplied.",
+                  "type": "string"
+                },
+                "coordinate_space": {
+                  "description": "Coordinate basis, matching click. Image/normalized points need coordinate_reference.",
+                  "enum": [
+                    "global_display_points",
+                    "image_pixels",
+                    "normalized"
+                  ],
+                  "type": "string"
+                },
+                "coords": {
+                  "description": "Background point x,y; global display points by default. Mutually exclusive with on.",
+                  "type": "string"
+                },
+                "delay": {
+                  "default": 0,
+                  "description": "Optional. Foreground-only delay between scroll ticks in milliseconds. Default: 0.",
+                  "type": "integer"
+                },
+                "direction": {
+                  "description": "Scroll direction: up (content moves up), down (content moves down), left, or right.",
+                  "enum": [
+                    "up",
+                    "down",
+                    "left",
+                    "right"
+                  ],
+                  "type": "string"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Optional. Focus the target and allow global wheel events. Default: false.",
+                  "type": "boolean"
+                },
+                "on": {
+                  "description": "Element ID from see or inspect_ui; mutually exclusive with coords.",
+                  "type": "string"
+                },
+                "smooth": {
+                  "default": false,
+                  "description": "Optional. Use smooth synthetic scrolling; requires foreground=true.",
+                  "type": "boolean"
+                },
+                "snapshot": {
+                  "description": "Snapshot ID from see or inspect_ui. Element scroll defaults to latest; coords requires an explicit pixel-backed snapshot or coordinate_reference.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "direction"
+              ],
+              "type": "object"
+            },
+            "name": "scroll"
+          },
+          {
+            "description": "Captures a screenshot of the active UI and generates an element map.\n\nReturns opaque Peekaboo element IDs that can be passed unchanged to interaction commands.\nDo not infer an element's role or type from the shape of its ID. Creates or updates a\nsnapshot that tracks UI state. Observation is background-only and does not focus the target\nunless `web_focus` is explicitly enabled for sparse embedded web content.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "annotate": {
+                  "default": false,
+                  "description": "Optional. Add interaction markers and IDs to the returned screenshot.",
+                  "type": "boolean"
+                },
+                "app_target": {
+                  "description": "Optional. Specifies the capture target (same as image tool).\nFor example:\nOmit or use an empty string (e.g., '') for all screens.\nUse 'screen:INDEX' (e.g., 'screen:0') for a specific display.\nUse 'frontmost' for all windows of the current foreground application.\nUse 'AppName' (e.g., 'Safari') for all windows of that application.\nUse 'PID:PROCESS_ID' (e.g., 'PID:663') to target a specific process by its PID.",
+                  "type": "string"
+                },
+                "capture_engine": {
+                  "default": "auto",
+                  "description": "Optional. auto (default), modern (ScreenCaptureKit), or classic (no ScreenCaptureKit).\nUse classic to recover safely from a ScreenCaptureKit owner refusal.",
+                  "enum": [
+                    "auto",
+                    "modern",
+                    "classic"
+                  ],
+                  "type": "string"
+                },
+                "fresh": {
+                  "default": false,
+                  "description": "Optional. Require a fresh, uncached Accessibility tree; refuse if unavailable.",
+                  "type": "boolean"
+                },
+                "include_elements": {
+                  "default": false,
+                  "description": "Optional. Also return the element table as structured data in `_meta.ui_elements`, using the same fields as\n`peekaboo see --json`, together with `_meta.snapshot_id`. Off by default because a window can expose hundreds\nof elements.",
+                  "type": "boolean"
+                },
+                "max_children": {
+                  "description": "Optional. Maximum AX children per node. Env fallback: PEEKABOO_AX_MAX_CHILDREN.\nIncrease this for flat Qt/Electron panels with many sibling controls.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "max_depth": {
+                  "description": "Optional. Maximum AX traversal depth. Env fallback: PEEKABOO_AX_MAX_DEPTH.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "max_elements": {
+                  "description": "Optional. Maximum AX elements to collect. Env fallback: PEEKABOO_AX_MAX_ELEMENTS.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "ocr": {
+                  "default": false,
+                  "description": "Optional. Add text recognized locally on the selected host with Apple Vision to the accessibility\nelement map. OCR text is non-actionable and does not replace accessible controls.",
+                  "type": "boolean"
+                },
+                "path": {
+                  "description": "Optional. Path to save the screenshot. If omitted, a temporary file is used.",
+                  "type": "string"
+                },
+                "roi": {
+                  "description": "Optional. Crop the exact window as x,y,width,height in window-local logical points. Requires\nwindow_id, creates a fresh snapshot, and returns ROI-local element bounds plus a coordinate\ncontext for image_pixels or normalized clicks.",
+                  "type": "string"
+                },
+                "snapshot": {
+                  "description": "Optional. Snapshot ID for UI automation tracking. A new snapshot is created when absent.",
+                  "type": "string"
+                },
+                "web_focus": {
+                  "default": false,
+                  "description": "Optional. Allow an AXPress retry on sparse Chromium/Tauri web content.",
+                  "type": "boolean"
+                },
+                "window_id": {
+                  "description": "Optional. Exact CoreGraphics window ID. May be used alone; when app_target names an application\nor PID, Peekaboo also verifies owner agreement. Numeric app_target suffixes remain window indexes.",
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "name": "see"
+          },
+          {
+            "description": "Select literal text or place a caret before/after it in an observed element without activating, focusing, typing, or using the clipboard. Requires a fresh exact-window snapshot and settable AXSelectedTextRange; refuses missing or ambiguous matches. Prefix/suffix are immediately adjacent context.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "on": {
+                  "description": "Observed element ID or unique query.",
+                  "type": "string"
+                },
+                "prefix": {
+                  "description": "Literal context immediately before the match.",
+                  "type": "string"
+                },
+                "selection_type": {
+                  "default": "text",
+                  "description": "Select text or place a caret at either boundary.",
+                  "enum": [
+                    "text",
+                    "cursor_before",
+                    "cursor_after"
+                  ],
+                  "type": "string"
+                },
+                "snapshot": {
+                  "description": "Fresh exact-window snapshot ID; latest when omitted.",
+                  "type": "string"
+                },
+                "suffix": {
+                  "description": "Literal context immediately after the match.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Nonempty literal text to match, without Unicode normalization.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "on",
+                "text"
+              ],
+              "type": "object"
+            },
+            "name": "select_text"
+          },
+          {
+            "description": "Sets an accessibility element value directly without synthesizing keystrokes.\nUse for forms and controls after `see` or `inspect_ui` returns an element ID. Requires a settable AX value.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "on": {
+                  "description": "Opaque element ID copied exactly from current `see` or `inspect_ui` output, or a query string.",
+                  "type": "string"
+                },
+                "snapshot": {
+                  "description": "Optional. Snapshot ID from `see` or `inspect_ui`. Uses latest snapshot if not specified.",
+                  "type": "string"
+                },
+                "value": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ],
+                  "description": "Value to set. Supported types: string, boolean, integer, or number."
+                }
+              },
+              "required": [
+                "on",
+                "value"
+              ],
+              "type": "object"
+            },
+            "name": "set_value"
+          },
+          {
+            "description": "Pauses execution for a specified duration.\nUseful for waiting between UI actions or allowing animations to complete.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "duration": {
+                  "description": "Sleep duration in milliseconds.",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "duration"
+              ],
+              "type": "object"
+            },
+            "name": "sleep"
+          },
+          {
+            "description": "Manage macOS Spaces (virtual desktops).\n\nActions:\n- list: List spaces with detailed information\n- switch: Switch to a specific space\n- move-window: Move windows between spaces\n\nSpace switching changes the user's visible desktop. `switch` and `move-window` with `follow=true`\nrequire explicit `foreground=true`. Unfollowed window placement remains background-safe.\n\nExamples:\n- List spaces: { \"action\": \"list\" }\n- List with details: { \"action\": \"list\", \"detailed\": true }\n- Switch to space 2: { \"action\": \"switch\", \"to\": 2, \"foreground\": true }\n- Move window to space 3: { \"action\": \"move-window\", \"app\": \"Safari\", \"to\": 3 }\n- Move window to current space: { \"action\": \"move-window\", \"app\": \"TextEdit\", \"to_current\": true }\n- Move and follow: { \"action\": \"move-window\", \"app\": \"Terminal\", \"to\": 2, \"follow\": true,\n  \"foreground\": true }\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "The action to perform",
+                  "enum": [
+                    "list",
+                    "switch",
+                    "move-window"
+                  ],
+                  "type": "string"
+                },
+                "app": {
+                  "description": "Application name for move-window action",
+                  "type": "string"
+                },
+                "detailed": {
+                  "default": false,
+                  "description": "Show detailed space information (for list action)",
+                  "type": "boolean"
+                },
+                "follow": {
+                  "default": false,
+                  "description": "Follow the window to the new space; requires foreground=true",
+                  "type": "boolean"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Explicit consent for switch and move-window follow actions",
+                  "type": "boolean"
+                },
+                "to": {
+                  "description": "Space number to switch or move a window to",
+                  "type": "integer"
+                },
+                "to_current": {
+                  "default": false,
+                  "description": "Move window to current space (for move-window action)",
+                  "type": "boolean"
+                },
+                "window_id": {
+                  "description": "Exact window ID for move-window action",
+                  "type": "integer"
+                },
+                "window_index": {
+                  "description": "Window index for multi-window apps",
+                  "type": "integer"
+                },
+                "window_title": {
+                  "description": "Window title to move",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "space"
+          },
+          {
+            "description": "Types text into UI elements, a targeted app process, or one exact background window.\nSupports human typing (--wpm) or fixed-delay (--delay) pacing. Use `press` for key presses and chords.\nForeground-capable callers may use snapshot, element, app, PID, or exact-window targeting and set\nforeground=true when focused/global input is intentional.\nPeekaboo MCP 4.9.10 using openai/gpt-5.6\nand anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "description": "Optional foreground-capable app target; unavailable with background snapshot typing.",
+                  "type": "string"
+                },
+                "clear": {
+                  "default": false,
+                  "description": "Optional. Clear before typing. Clear plus literal text can be confirmed by private non-secure AX value readback; clear=false typing remains unverifiable.",
+                  "type": "boolean"
+                },
+                "coordinate_reference": {
+                  "description": "Optional capture reference from see. When supplied it must equal snapshot.",
+                  "type": "string"
+                },
+                "coordinate_space": {
+                  "description": "Coordinate basis for coords. Defaults to global_display_points.",
+                  "enum": [
+                    "global_display_points",
+                    "image_pixels",
+                    "normalized"
+                  ],
+                  "type": "string"
+                },
+                "coords": {
+                  "description": "Optional exact-window focus point in x,y form. It is mutually exclusive with on and requires a fresh\nscreenshot snapshot. Peekaboo performs focus-only Accessibility targeting at this point, never clicks,\npresses, or selects the hit element, and types under one exact target lane.",
+                  "type": "string"
+                },
+                "delay": {
+                  "default": 0,
+                  "description": "Optional. Delay between keystrokes in milliseconds (linear profile). Default: 0.",
+                  "type": "integer"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "Optional. Focus a supplied target or intentionally send global keyboard input.",
+                  "type": "boolean"
+                },
+                "on": {
+                  "description": "Optional element ID from a supplied or current snapshot.",
+                  "type": "string"
+                },
+                "pid": {
+                  "description": "Optional foreground-capable process target; unavailable with background snapshots.",
+                  "type": "integer"
+                },
+                "profile": {
+                  "description": "Optional. Typing profile: linear (default) or human.",
+                  "type": "string"
+                },
+                "snapshot": {
+                  "description": "Optional snapshot ID from `see` or `inspect_ui`.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "The text to type.",
+                  "type": "string"
+                },
+                "window_id": {
+                  "description": "Optional foreground-capable exact-window target; unavailable with background snapshots.",
+                  "type": "integer"
+                },
+                "window_index": {
+                  "description": "Optional. Window index (0-based); requires app/pid.",
+                  "type": "integer"
+                },
+                "window_title": {
+                  "description": "Optional. Exact window title substring; must resolve uniquely.",
+                  "type": "string"
+                },
+                "wpm": {
+                  "description": "Optional. Human typing speed (80-220 WPM). Overrides delay when set.",
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "name": "type"
+          },
+          {
+            "description": "Waits for 1–8 AND predicates against one exact app/PID and its exact resolved window.\nWhen an incomplete observation creates completion-evidence debt, the first same-target call commits this\nexact predicate set but cannot clear the debt. Repeat the identical target and predicates; only a later\nfully satisfied receipt can authorize completion.\nIt polls fresh native window/Accessibility state every 100 ms, requires two identical\nsatisfied samples by default, and never focuses, clicks, types, or replays an action.\nThe hard timeout is 10 seconds. Results are `satisfied`, `unsatisfied`, or `unknown`;\ntruncated, stale, ambiguous, process-generation-changed, or owner-mismatched observations are `unknown`.\nPredicates are structured JSON objects, never prose strings or AX expressions. For example:\n{\"kind\":\"element_value\",\"selector\":{\"identifier\":\"basic-text-field\"},\"expected_value\":\"Ready\"}",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "description": "Exact running app name or bundle ID, pinned to its first PID. Exclusive with pid.",
+                  "type": "string"
+                },
+                "final_screenshot": {
+                  "default": false,
+                  "description": "Attach one silent exact-window screenshot after verification when available.",
+                  "type": "boolean"
+                },
+                "pid": {
+                  "description": "Exact running process ID. Mutually exclusive with app.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "predicates": {
+                  "description": "One to eight structured predicate objects. Every predicate must be satisfied.",
+                  "items": {
+                    "description": "Each item must be a JSON object, never a prose string or AX expression. Supported shapes:\n{\"kind\":\"window_exists\",\"expected\":true}\n{\"kind\":\"window_bounds\",\"bounds\":{\"x\":0,\"y\":0,\"width\":800,\"height\":600},\"tolerance\":1}\n{\"kind\":\"element_exists\",\"selector\":{\"identifier\":\"save-button\"},\"expected\":true}\n{\"kind\":\"element_value\",\"selector\":{\"identifier\":\"basic-text-field\"},\"expected_value\":\"Ready\"}\n{\"kind\":\"element_enabled\",\"selector\":{\"label\":\"Save\"},\"expected\":true}\n{\"kind\":\"element_selected\",\"selector\":{\"role\":\"AXCheckBox\"},\"expected\":true}\nSelectors accept one or more exact identifier, label, or role fields.",
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "expected": {
+                            "type": "boolean"
+                          },
+                          "kind": {
+                            "enum": [
+                              "window_exists"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "expected"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "bounds": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "height": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "width": {
+                                "minimum": 0,
+                                "type": "number"
+                              },
+                              "x": {
+                                "type": "number"
+                              },
+                              "y": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "x",
+                              "y",
+                              "width",
+                              "height"
+                            ],
+                            "type": "object"
+                          },
+                          "kind": {
+                            "enum": [
+                              "window_bounds"
+                            ],
+                            "type": "string"
+                          },
+                          "tolerance": {
+                            "default": 1,
+                            "maximum": 100,
+                            "minimum": 0,
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "bounds"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "expected": {
+                            "type": "boolean"
+                          },
+                          "kind": {
+                            "enum": [
+                              "element_exists"
+                            ],
+                            "type": "string"
+                          },
+                          "selector": {
+                            "additionalProperties": false,
+                            "description": "Exact-match selector. Provide at least one field.",
+                            "properties": {
+                              "identifier": {
+                                "description": "Exact AXIdentifier.",
+                                "type": "string"
+                              },
+                              "label": {
+                                "description": "Exact accessibility label.",
+                                "type": "string"
+                              },
+                              "role": {
+                                "description": "Exact AX role or Peekaboo element type.",
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "selector",
+                          "expected"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "expected_value": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "element_value"
+                            ],
+                            "type": "string"
+                          },
+                          "selector": {
+                            "additionalProperties": false,
+                            "description": "Exact-match selector. Provide at least one field.",
+                            "properties": {
+                              "identifier": {
+                                "description": "Exact AXIdentifier.",
+                                "type": "string"
+                              },
+                              "label": {
+                                "description": "Exact accessibility label.",
+                                "type": "string"
+                              },
+                              "role": {
+                                "description": "Exact AX role or Peekaboo element type.",
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "selector",
+                          "expected_value"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "expected": {
+                            "type": "boolean"
+                          },
+                          "kind": {
+                            "enum": [
+                              "element_enabled"
+                            ],
+                            "type": "string"
+                          },
+                          "selector": {
+                            "additionalProperties": false,
+                            "description": "Exact-match selector. Provide at least one field.",
+                            "properties": {
+                              "identifier": {
+                                "description": "Exact AXIdentifier.",
+                                "type": "string"
+                              },
+                              "label": {
+                                "description": "Exact accessibility label.",
+                                "type": "string"
+                              },
+                              "role": {
+                                "description": "Exact AX role or Peekaboo element type.",
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "selector",
+                          "expected"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "expected": {
+                            "type": "boolean"
+                          },
+                          "kind": {
+                            "enum": [
+                              "element_selected"
+                            ],
+                            "type": "string"
+                          },
+                          "selector": {
+                            "additionalProperties": false,
+                            "description": "Exact-match selector. Provide at least one field.",
+                            "properties": {
+                              "identifier": {
+                                "description": "Exact AXIdentifier.",
+                                "type": "string"
+                              },
+                              "label": {
+                                "description": "Exact accessibility label.",
+                                "type": "string"
+                              },
+                              "role": {
+                                "description": "Exact AX role or Peekaboo element type.",
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "selector",
+                          "expected"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "maxItems": 8,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "stable_samples": {
+                  "default": 2,
+                  "description": "Consecutive identical satisfied samples required.",
+                  "maximum": 10,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "timeout_ms": {
+                  "default": 5000,
+                  "description": "Polling timeout in milliseconds; hard-capped at 10000.",
+                  "maximum": 10000,
+                  "minimum": 100,
+                  "type": "integer"
+                },
+                "window_id": {
+                  "description": "Optional exact CoreGraphics window ID. Its live PID/process ownership is verified.",
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "window_index": {
+                  "description": "Optional window index resolved on every poll. Exclusive with other window selectors.",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "window_title": {
+                  "description": "Optional window-title substring resolved on every poll. Exclusive with other window selectors.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "predicates"
+              ],
+              "type": "object"
+            },
+            "name": "verify_state"
+          },
+          {
+            "description": "Lock-free wait for human interaction (e.g. password sheet, toggle, login) on this Mac. Polls cheap local signals (~1 Hz, no screenshots, no peekaboo.lock) and returns once the user interacts and goes idle, or once an optional `until` condition becomes true. Caps a single call at 300s and returns status='still_waiting' so you can call again.",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "app": {
+                  "description": "Optional app display name to watch (e.g. 'System Settings').",
+                  "type": "string"
+                },
+                "idle_seconds": {
+                  "description": "Seconds of HID idle after interaction before returning (default 8).",
+                  "type": "number"
+                },
+                "timeout_seconds": {
+                  "description": "Overall wait budget in seconds (default 600; single call capped at 300).",
+                  "type": "number"
+                },
+                "until": {
+                  "description": "Optional completion condition: 'window_closed', 'app_frontmost', 'helper_trusted', 'peekaboo_trusted', or 'file_exists:<path>'.",
+                  "type": "string"
+                },
+                "window_title": {
+                  "description": "Optional window title substring to watch with `until: 'window_closed'`.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "name": "wait_for_user"
+          },
+          {
+            "description": "List and manipulate application windows.\n\nActions:\n- list: List windows with IDs, bounds, off-screen state, and combined-observation eligibility\n- close: Close a window\n- minimize: Minimize a window\n- restore: Restore a minimized window without activating or focusing its application\n- maximize: Maximize a window\n- move: Move a window to specific coordinates (requires x, y)\n- resize: Resize a window to specific dimensions (requires width, height)\n- set-bounds: Set both position and size (requires x, y, width, height)\n- focus: Bring a window to the foreground using the session's explicit foreground authority\n\nBackground-only close uses Accessibility and fails rather than focusing the app for a global fallback.\nA focused/global close fallback is available only to a foreground-capable session with `foreground=true`.\n\nTarget windows by application name and optionally by window title or index.\nFor deterministic targeting, prefer `window_id` (from `peekaboo window list`).\nSupports partial title matching for convenience.\n\nJSON Examples (ALWAYS include `action`):\n- { \"action\": \"list\", \"app\": \"Safari\" }\n- { \"action\": \"move\", \"app\": \"TextEdit\", \"x\": 100, \"y\": 100 }\n- { \"action\": \"restore\", \"app\": \"PID:1234\", \"window_id\": 5678 }\n- { \"action\": \"set-bounds\", \"app\": \"Terminal\", \"x\": 0, \"y\": 0, \"width\": 1280, \"height\": 720 }\n- { \"action\": \"close\", \"app\": \"Safari\", \"title\": \"Document\" }\n- { \"action\": \"focus\", \"app\": \"Google Chrome\" }\nPeekaboo MCP 4.9.10 using openai/gpt-5.6, anthropic/claude-opus-5",
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "description": "The action to perform; focus uses the session's explicit foreground authority",
+                  "enum": [
+                    "list",
+                    "close",
+                    "minimize",
+                    "restore",
+                    "maximize",
+                    "move",
+                    "resize",
+                    "set-bounds",
+                    "focus"
+                  ],
+                  "type": "string"
+                },
+                "app": {
+                  "description": "Target application name, bundle ID, or process ID",
+                  "type": "string"
+                },
+                "foreground": {
+                  "default": false,
+                  "description": "For close only: allow focused/global fallback after AX close fails.",
+                  "type": "boolean"
+                },
+                "height": {
+                  "description": "Height for resize or set-bounds action",
+                  "type": "number"
+                },
+                "include_window_details": {
+                  "description": "Details for list results. Defaults to ids, bounds, and off_screen.",
+                  "items": {
+                    "enum": [
+                      "ids",
+                      "bounds",
+                      "off_screen"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": false
+                },
+                "index": {
+                  "description": "Window index (0-based) for multi-window applications",
+                  "type": "integer"
+                },
+                "title": {
+                  "description": "Window title to target (partial matching supported)",
+                  "type": "string"
+                },
+                "width": {
+                  "description": "Width for resize or set-bounds action",
+                  "type": "number"
+                },
+                "window_id": {
+                  "description": "Window ID (from window list); preferred stable selector",
+                  "type": "integer"
+                },
+                "x": {
+                  "description": "X coordinate for move or set-bounds action",
+                  "type": "number"
+                },
+                "y": {
+                  "description": "Y coordinate for move or set-bounds action",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            "name": "window"
+          }
+        ]
+      },
+      "source_raw_sha256": "2a0ba159c56aad017bb07c152bc0550baf38dab86019c9c03553a1a0162e2885",
+      "source_raw_utf8_bytes": 68223
+    },
+    "unified": {
+      "derived_from": [
+        "desktop",
+        "chrome"
+      ],
+      "metrics": {
+        "cl100k_base": 20674,
+        "o200k_base": 21282,
+        "sha256": "535bedceeaedd205afb3638ebed7461aa6c5cad6388adfff903198496f462ae9",
+        "tools": 74,
+        "utf8_bytes": 97039
+      }
+    }
+  },
+  "source": {
+    "audit_checkout": "62a3b46",
+    "contains_host_profile_metadata": false,
+    "kind": "Antigravity v1 MCP tool cache",
+    "tool_schema_key_normalization": "parameters → inputSchema"
+  },
+  "tokenizer": {
+    "name": "tiktoken",
+    "version": "0.12.0"
+  },
+  "version": 1
+}

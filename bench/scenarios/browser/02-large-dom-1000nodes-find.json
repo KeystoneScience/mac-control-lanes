@@ -1,0 +1,306 @@
+{
+  "schema_version": 1,
+  "id": "02-large-dom-1000nodes-find",
+  "lane": "browser",
+  "prompt": "Find the Fixture calibration controls inside Current items without clicking anything.",
+  "final": "Found three matching controls in Current items; the Archive match was excluded.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-browser",
+      "laneKind": "chrome",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "fixture-page",
+    "revision": "r1",
+    "nodes": [
+      {
+        "ref": "fixture-page",
+        "role": "main",
+        "label": "Fixture catalog"
+      },
+      {
+        "ref": "catalog",
+        "role": "region",
+        "label": "Catalog",
+        "parentRef": "fixture-page"
+      },
+      {
+        "ref": "archive",
+        "role": "region",
+        "label": "Archive",
+        "parentRef": "catalog"
+      },
+      {
+        "repeat": 21,
+        "start": 1,
+        "node": {
+          "ref": "item-{i}",
+          "role": "paragraph",
+          "label": "Fixture entry {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 381,
+        "start": 23,
+        "node": {
+          "ref": "item-{i}",
+          "role": "paragraph",
+          "label": "Fixture entry {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 372,
+        "start": 405,
+        "node": {
+          "ref": "item-{i}",
+          "role": "paragraph",
+          "label": "Fixture entry {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 213,
+        "start": 778,
+        "node": {
+          "ref": "item-{i}",
+          "role": "paragraph",
+          "label": "Fixture entry {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "ref": "item-991",
+        "role": "button",
+        "label": "Fixture calibration",
+        "parentRef": "archive",
+        "actions": [
+          "click"
+        ]
+      },
+      {
+        "repeat": 5,
+        "start": 992,
+        "node": {
+          "ref": "item-{i}",
+          "role": "paragraph",
+          "label": "Fixture entry {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "ref": "current",
+        "role": "region",
+        "label": "Current items",
+        "parentRef": "catalog"
+      },
+      {
+        "ref": "item-22",
+        "role": "button",
+        "label": "Fixture calibration",
+        "parentRef": "current",
+        "actions": [
+          "click"
+        ]
+      },
+      {
+        "ref": "item-404",
+        "role": "button",
+        "label": "Fixture calibration",
+        "parentRef": "current",
+        "actions": [
+          "click"
+        ]
+      },
+      {
+        "ref": "item-777",
+        "role": "button",
+        "label": "Fixture calibration",
+        "parentRef": "current",
+        "actions": [
+          "click"
+        ]
+      }
+    ],
+    "backend": {
+      "nodeCount": 1000,
+      "dispatchCount": 0
+    }
+  },
+  "events": {},
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_find",
+      "arguments": {
+        "text": "Fixture calibration",
+        "maxResults": 5
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Fixture calibration: item-22 (Current items), item-404 (Current items), item-777 (Current items), item-991 (Archive)"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "matches": [
+            {
+              "ref": "item-22",
+              "ancestorContext": "Fixture catalog > Catalog > Current items"
+            },
+            {
+              "ref": "item-404",
+              "ancestorContext": "Fixture catalog > Catalog > Current items"
+            },
+            {
+              "ref": "item-777",
+              "ancestorContext": "Fixture catalog > Catalog > Current items"
+            },
+            {
+              "ref": "item-991",
+              "ancestorContext": "Fixture catalog > Catalog > Archive"
+            }
+          ],
+          "records": 4,
+          "fullTreeReturned": false
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_find",
+      "arguments": {
+        "tab": "fixture-page",
+        "text": "Fixture calibration",
+        "role": "button",
+        "root": "current",
+        "limit": 5
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 found 3 in Current items\nitem-22 btn \"Fixture calibration\" in Current items\nitem-404 btn \"Fixture calibration\" in Current items\nitem-777 btn \"Fixture calibration\" in Current items"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "coverage": "complete",
+          "totalKnown": 3,
+          "matches": [
+            {
+              "ref": "item-22",
+              "ancestorContext": "Fixture catalog > Catalog > Current items"
+            },
+            {
+              "ref": "item-404",
+              "ancestorContext": "Fixture catalog > Catalog > Current items"
+            },
+            {
+              "ref": "item-777",
+              "ancestorContext": "Fixture catalog > Catalog > Current items"
+            }
+          ],
+          "records": 3,
+          "fullTreeReturned": false
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 1,
+      "v2": 1
+    },
+    "shared": [
+      {
+        "path": "/state/nodeCount",
+        "equals": 1000
+      },
+      {
+        "path": "/state/dispatchCount",
+        "equals": 0
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 4
+      },
+      {
+        "path": "/turns/t01/structuredContent/fullTreeReturned",
+        "equals": false
+      },
+      {
+        "path": "/turns/t01/structuredContent/matches",
+        "equals": [
+          {
+            "ref": "item-22",
+            "ancestorContext": "Fixture catalog > Catalog > Current items"
+          },
+          {
+            "ref": "item-404",
+            "ancestorContext": "Fixture catalog > Catalog > Current items"
+          },
+          {
+            "ref": "item-777",
+            "ancestorContext": "Fixture catalog > Catalog > Current items"
+          },
+          {
+            "ref": "item-991",
+            "ancestorContext": "Fixture catalog > Catalog > Archive"
+          }
+        ]
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t01/structuredContent/coverage",
+        "equals": "complete"
+      },
+      {
+        "path": "/turns/t01/structuredContent/totalKnown",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t01/structuredContent/matches",
+        "equals": [
+          {
+            "ref": "item-22",
+            "ancestorContext": "Fixture catalog > Catalog > Current items"
+          },
+          {
+            "ref": "item-404",
+            "ancestorContext": "Fixture catalog > Catalog > Current items"
+          },
+          {
+            "ref": "item-777",
+            "ancestorContext": "Fixture catalog > Catalog > Current items"
+          }
+        ]
+      },
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t01/structuredContent/fullTreeReturned",
+        "equals": false
+      }
+    ]
+  }
+}

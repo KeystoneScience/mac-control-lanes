@@ -1,0 +1,141 @@
+import CoreGraphics
+import MCLContracts
+import Testing
+@testable import MCLDesktopObserve
+
+@Suite struct MCLDesktopObserveTests {
+    @Test func sessionTransitionsGateAllContentButNeverStatus() async throws {
+        let backend = FixtureBackend(), service = backend.service()
+        let handle = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        let inventoryCalls = backend.state.withLock { $0.inventoryCalls }
+        let cases: [(SessionEvidence?, GUISessionState, MCLErrorCode)] = [
+            (SessionEvidence(locked: true, onConsole: false, loginDone: false), .locked, .sessionLocked),
+            (SessionEvidence(onConsole: false, loginDone: true), .inactive, .sessionInactive),
+            (SessionEvidence(onConsole: true, loginDone: false), .inactive, .sessionInactive),
+            (SessionEvidence(onConsole: true, loginDone: nil), .unknown, .sessionUnknown), (nil, .unknown, .sessionUnknown)
+        ]
+        for (evidence, state, code) in cases {
+            backend.state.withLock { $0.evidence = evidence }
+            #expect(service.currentStatus().sessionState == state)
+            #expect(service.currentStatus().permissions == fixtureGrants)
+            await expectCode(code) { _ = try await service.listWindows(appBundleID: nil) }
+            await expectCode(code) { _ = try await service.observeWindow(windowHandle: handle, includeImage: true, context: fixtureContext) }
+        }
+        #expect(backend.state.withLock { $0.inventoryCalls } == inventoryCalls)
+        #expect(backend.state.withLock { $0.surfaces.isEmpty && $0.captureCalls == 0 })
+        backend.state.withLock { $0.evidence = activeEvidence }
+        #expect(service.currentStatus().sessionState == .active)
+        await expectCode(.staleRef) { _ = try await service.observeWindow(windowHandle: handle, context: fixtureContext) }
+    }
+
+    @Test func handlesAreClientAndGenerationBound() async throws {
+        let backend = FixtureBackend(), service = backend.service()
+        let token = try #require(try await service.listWindows(appBundleID: "com.apple.Notes").first?.handle)
+        #expect(token.hasPrefix("win_") && token.count == 36 && token.dropFirst(4).allSatisfy(\.isHexDigit))
+        for context in [SessionContext(clientID: "other", laneID: "mac", laneKind: .desktop),
+                        SessionContext(clientID: "owner", laneID: "mac", laneKind: .desktop, generation: 2)] {
+            await expectCode(.staleRef) { _ = try await service.observeWindow(windowHandle: token, context: context) }
+            let other = backend.service(context: context)
+            #expect(try await other.listWindows(appBundleID: nil).first?.handle != token)
+            await expectCode(.staleRef) { _ = try await other.observeWindow(windowHandle: token, context: context) }
+        }
+    }
+
+    @Test func notesRenamePreservesHandleButOtherDocumentRevokesIt() async throws {
+        let backend = FixtureBackend(), service = backend.service()
+        let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        backend.state.withLock { $0.rows = [fixtureWindow(title: "Renamed")] }
+        let renamed = try #require(try await service.listWindows(appBundleID: nil).first)
+        #expect(renamed.title == "Renamed" && renamed.handle == token)
+        #expect(try await !service.observeWindow(windowHandle: token, context: fixtureContext).isError)
+        backend.state.withLock { $0.rows = [fixtureWindow(title: "Renamed", document: "note:43")] }
+        await expectCode(.staleRef) { _ = try await service.observeWindow(windowHandle: token, context: fixtureContext) }
+        backend.state.withLock { $0.rows = [fixtureWindow()] }
+        #expect(try await service.listWindows(appBundleID: nil).first?.handle != token)
+    }
+
+    @Test func pidReuseWindowGenerationAndDisappearanceRevokeHandles() async throws {
+        for replacement in [[fixtureWindow(start: 9_007_199_254_740_993)], [fixtureWindow(generation: 2)], []] {
+            let backend = FixtureBackend(), service = backend.service()
+            let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+            backend.state.withLock { $0.rows = replacement }
+            await expectCode(.staleRef) { _ = try await service.observeWindow(windowHandle: token, context: fixtureContext) }
+            #expect(backend.state.withLock { $0.surfaces.isEmpty })
+        }
+    }
+
+    @Test func fixtureObservationProjectsFindsAndDeduplicates() async throws {
+        let backend = FixtureBackend(), service = backend.service()
+        let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        let crop = RectValue(x: 10, y: 10, width: 30, height: 20)
+        let result = try await service.observeWindow(windowHandle: token, includeImage: true, crop: crop, maxEdge: 30, context: fixtureContext)
+        #expect(!result.isError && result.content.count == 2 && result.content.first == .text("Save"))
+        #expect(result.structuredContent?["coverage"] == .string("exact_ax"))
+        #expect(result.structuredContent?["image"]?["width"] == .int(30))
+        #expect(result.structuredContent?["image"]?["height"] == .int(20))
+        #expect(result.structuredContent?["image"]?["dataBase64"] == nil)
+        let next = try await service.observeWindow(windowHandle: token, sinceReceipt: "receipt", includeImage: true, crop: crop, maxEdge: 30, context: fixtureContext)
+        #expect(next.content.count == 1 && next.structuredContent?["image"]?["sameImage"] == .bool(true))
+        #expect(next.structuredContent?["mode"] == .string("same"))
+        for scope in [DesktopSurface.dialog, .menu] {
+            let hits = try await service.observeWindow(windowHandle: token, surface: scope.rawValue, find: FindQuery(text: "Save"), includeImage: true, context: fixtureContext)
+            #expect(hits.structuredContent?["receipt"] == .string("found"))
+            #expect(hits.structuredContent?["imageOmission"] == .string("no_exact_surface_pixels"))
+        }
+        #expect(backend.state.withLock { $0.surfaces } == [.window, .window, .window, .window, .dialog, .menu])
+    }
+
+    @Test func noAXBridgeDoesNotGuessAndAXOnlyDoesNotCapture() async throws {
+        let backend = FixtureBackend(), service = backend.service()
+        let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        backend.state.withLock { $0.mapped = false }
+        let pixels = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext)
+        #expect(pixels.structuredContent?["coverage"] == .string("pixels_only") && pixels.content.count == 2)
+        #expect(pixels.structuredContent?["complete"] == .bool(false))
+        await expectCode(.windowTargetUnverified) { _ = try await service.observeWindow(windowHandle: token, surface: "dialog", context: fixtureContext) }
+        backend.state.withLock { $0.mapped = true; $0.grants = PermissionSnapshot(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) }
+        let ax = try await service.observeWindow(windowHandle: token, context: fixtureContext)
+        #expect(ax.content == [.text("Save")])
+        #expect(backend.state.withLock { $0.captureCalls } == 1)
+        backend.state.withLock { $0.grants = PermissionSnapshot(accessibility: .denied, screenRecording: .denied, eventSynthesis: .denied) }
+        await expectCode(.permissionDenied) { _ = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext) }
+        #expect(backend.state.withLock { $0.captureCalls } == 1)
+    }
+
+    @Test func captureCannotReleaseContentAfterLockOrDocumentDrift() async throws {
+        for lock in [true, false] {
+            let backend = FixtureBackend(), projector = FixtureProjector(), service = backend.service(projector: projector)
+            let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+            backend.state.withLock { $0.lockDuringCapture = lock; $0.replaceDocumentDuringCapture = !lock }
+            await expectCode(lock ? .sessionLocked : .staleRef) { _ = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext) }
+            #expect(await projector.calls == 0)
+        }
+    }
+
+    @Test func knownSecureNodesWithholdPixelsBeforeCapture() async throws {
+        let backend = FixtureBackend(FixtureTree([0: TreeRow(role: "AXSecureTextField", value: "never read")]))
+        let service = backend.service()
+        let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        let result = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext)
+        #expect(result.structuredContent?["imageOmission"] == .string("secure_content"))
+        #expect(backend.state.withLock { $0.captureCalls } == 0)
+        #expect(backend.tree.detailReads.withLock { $0.isEmpty })
+    }
+
+    @Test func windowReceiptDoesNotBecomeAMenuBaseline() async throws {
+        let backend = FixtureBackend(), service = backend.service()
+        let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        let first = try await service.observeWindow(windowHandle: token, context: fixtureContext)
+        let menu = try await service.observeWindow(windowHandle: token, surface: "menu", sinceReceipt: first.structuredContent?["receipt"]?.stringValue, context: fixtureContext)
+        #expect(menu.structuredContent?["mode"] == .string("full"))
+    }
+
+    @Test func secureContentAppearingDuringCaptureDiscardsTheImage() async throws {
+        let backend = FixtureBackend(), service = backend.service()
+        backend.state.withLock { $0.secureAfterCapture = true }
+        let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        let result = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext)
+        #expect(result.structuredContent?["imageOmission"] == .string("privacy_changed"))
+        #expect(result.content.count == 1 && result.structuredContent?["image"] == nil)
+    }
+}

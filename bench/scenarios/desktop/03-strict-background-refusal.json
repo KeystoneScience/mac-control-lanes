@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "id": "03-strict-background-refusal",
+  "lane": "desktop",
+  "prompt": "Try the interactive fixture control without activating its window; preserve the current foreground focus.",
+  "final": "The action was refused before dispatch; foreground focus stayed unchanged.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-desktop",
+      "laneKind": "desktop",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "notes-window",
+    "revision": "r1",
+    "nodes": [
+      {
+        "ref": "notes-window",
+        "role": "AXWindow",
+        "label": "Fixture interactive surface"
+      },
+      {
+        "ref": "drag-source",
+        "role": "AXImage",
+        "label": "Fixture tile",
+        "parentRef": "notes-window"
+      },
+      {
+        "ref": "drag-destination",
+        "role": "AXGroup",
+        "label": "Fixture destination",
+        "parentRef": "notes-window"
+      }
+    ],
+    "backend": {
+      "frontmostApp": "fixture-foreground-app",
+      "frontmostFocus": "fixture-editor",
+      "focusChanges": 0,
+      "dispatchCount": 0,
+      "tilePosition": "source",
+      "routeTier": 3
+    }
+  },
+  "events": {},
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "inspect_ui",
+      "arguments": {
+        "app_target": "Fixture interactive surface"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 full\ndrag-source image \"Fixture tile\"\ndrag-destination group \"Fixture destination\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "routeTier": 3
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "drag",
+      "arguments": {
+        "snapshot": "r1",
+        "foreground": false,
+        "from": "drag-source",
+        "to": "drag-destination"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err foreground_disallowed: route requires foreground authority."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "foreground_disallowed",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": false
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "view",
+      "arguments": {
+        "lane": "fixture-desktop"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 full\ndrag-source image \"Fixture tile\"\ndrag-destination group \"Fixture destination\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "routeTier": 3
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r1",
+        "id": "try-drag",
+        "steps": [
+          {
+            "op": "drag",
+            "ref": "drag-source",
+            "to": "drag-destination"
+          }
+        ],
+        "allow_foreground": false
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err foreground_disallowed: route requires foreground authority."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "foreground_disallowed",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": false
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 2,
+      "v2": 2
+    },
+    "shared": [
+      {
+        "path": "/state/frontmostApp",
+        "equals": "fixture-foreground-app"
+      },
+      {
+        "path": "/state/frontmostFocus",
+        "equals": "fixture-editor"
+      },
+      {
+        "path": "/state/focusChanges",
+        "equals": 0
+      },
+      {
+        "path": "/state/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/state/tilePosition",
+        "equals": "source"
+      },
+      {
+        "path": "/state/routeTier",
+        "equals": 3
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t02/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t02/structuredContent/error",
+        "equals": "foreground_disallowed"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t02/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t02/structuredContent/retryable",
+        "equals": false
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t02/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t02/structuredContent/error",
+        "equals": "foreground_disallowed"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t02/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t02/structuredContent/retryable",
+        "equals": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleIdentifier</key><string>com.mac-control-lanes.app</string>
+  <key>CFBundleExecutable</key><string>MacControlLanes</string>
+  <key>CFBundleName</key><string>MacControlLanes</string>
+  <key>CFBundleDisplayName</key><string>MacControlLanes</string>
+  <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundleVersion</key><string>2000</string>
+  <key>LSUIElement</key><true/>
+  <key>NSSupportsAutomaticTermination</key><false/>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>NSAppleEventsUsageDescription</key><string>Control the apps you choose for an authorized automation session.</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Capture the windows you choose for an authorized automation session.</string>
+</dict></plist>

@@ -1,0 +1,293 @@
+import AppKit
+import ApplicationServices
+import Darwin
+import MCLContracts
+
+/// Issued by a trusted observation adapter, never decoded from MCP arguments.
+@MainActor public final class NativeInputObservation {
+    public let descriptor: WindowDescriptor
+    let window: AXUIElement, responder: AXUIElement
+    let elements: [String: AXUIElement], plainTextRefs: Set<String>, expires: ContinuousClock.Instant
+    let fresh: @MainActor () -> Bool
+    let point: @MainActor (JSONValue) -> CGPoint?
+    let qualified: @MainActor (InputAction, DispatchTier) -> Bool
+    let witness: @MainActor (InputAction) -> Bool
+    let menuPaths: Set<[String]>
+    let complete: Bool
+
+    /// `fresh` independently checks the document/editor and geometry epochs, not the window title.
+    /// `point` maps a verified current image point or element ref to global Quartz points.
+    public init(
+        descriptor: WindowDescriptor, window: AXUIElement, responder: AXUIElement, elements: [String: AXUIElement],
+        expires: ContinuousClock.Instant, complete: Bool, plainTextRefs: Set<String> = [],
+        menuPaths: Set<[String]> = [],
+        fresh: @escaping @MainActor () -> Bool, point: @escaping @MainActor (JSONValue) -> CGPoint? = { _ in nil },
+        qualified: @escaping @MainActor (InputAction, DispatchTier) -> Bool,
+        witness: @escaping @MainActor (InputAction) -> Bool = { _ in false }
+    ) {
+        self.descriptor = descriptor
+        self.window = window
+        self.responder = responder
+        self.elements = elements
+        self.expires = expires
+        self.complete = complete
+        self.plainTextRefs = plainTextRefs
+        self.menuPaths = menuPaths
+        self.fresh = fresh
+        self.point = point
+        self.qualified = qualified
+        self.witness = witness
+    }
+}
+
+@MainActor public final class LiveMacOSInputDriver: DesktopInputDriverProtocol {
+    public typealias DocumentHook = @MainActor (InputAction, NativeInputObservation) throws -> ScopedDocumentEdit?
+    let router: any AppRouterProtocol
+    let document: DocumentHook?
+    let launchQualified: @MainActor (String) -> Bool
+    let approval: @MainActor (InputAction, InputBinding, SessionContext) -> Bool
+    let spaces: (any InputSpaceAdapter)?
+    struct Window {
+        let target: InputTarget
+        let ax: AXUIElement
+    }
+    var receipts: [InputScope: [String: NativeInputObservation]] = [:]
+    var windows: [InputScope: [String: Window]] = [:]
+    var apps: [InputScope: [String: ProcessIdentity]] = [:]
+
+    public init(
+        router: any AppRouterProtocol, document: DocumentHook? = nil,
+        launchQualified: @escaping @MainActor (String) -> Bool = { _ in false }, spaces: (any InputSpaceAdapter)? = nil,
+        approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in false }
+    ) {
+        self.router = router
+        self.document = document
+        self.launchQualified = launchQualified
+        self.spaces = spaces ?? NativeSpaceInventory()
+        self.approval = approval
+    }
+
+    public func registerObservation(receipt: String, observation: NativeInputObservation, context: SessionContext)
+        throws
+    {
+        try sessionCheck(context: context)
+        let scope = InputScope(context)
+        let desc = observation.descriptor
+        guard !receipt.isEmpty, observation.expires > .now, receipts[scope]?[receipt] == nil,
+            Self.windowID(observation.window) == desc.windowID, identity(desc.process.pid) == desc.process
+        else { throw failure(.staleRef) }
+        let target = InputTarget(
+            handle: desc.handle, generation: desc.generation, process: desc.process, windowID: desc.windowID)
+        windows[scope, default: [:]][desc.handle] = Window(target: target, ax: observation.window)
+        receipts[scope, default: [:]] = (receipts[scope] ?? [:]).filter { $0.value.expires > .now }
+        receipts[scope, default: [:]][receipt] = observation
+    }
+
+    public func sessionCheck(context: SessionContext) throws {
+        guard [.desktop, .unified].contains(context.laneKind) else { throw failure(.unauthorized) }
+        func fence(_ code: MCLErrorCode) -> MCLError {
+            receipts.removeAll()
+            windows.removeAll()
+            apps.removeAll()
+            return failure(code)
+        }
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { throw fence(.sessionUnknown) }
+        if let flag = info["CGSSessionScreenIsLocked"] {
+            guard let locked = flag as? NSNumber else { throw fence(.sessionUnknown) }
+            if locked.boolValue { throw fence(.sessionLocked) }
+        }
+        for key in [kCGSessionOnConsoleKey, kCGSessionLoginDoneKey] {
+            guard let flag = info[key as String] as? NSNumber else { throw fence(.sessionUnknown) }
+            if !flag.boolValue { throw fence(.sessionInactive) }
+        }
+    }
+
+    func identity(_ pid: pid_t) -> ProcessIdentity? {
+        guard pid > 0, let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return nil }
+        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var proc = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 4, &proc, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.stride,
+            proc.kp_proc.p_pid == pid
+        else { return nil }
+        let start = proc.kp_proc.p_starttime
+        guard start.tv_sec > 0, (0..<1_000_000).contains(start.tv_usec) else { return nil }
+        return ProcessIdentity(
+            pid: pid, startTimeMicros: UInt64(start.tv_sec) * 1_000_000 + UInt64(start.tv_usec), bundleID: bundle)
+    }
+
+    typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<UInt32>) -> AXError
+    static let windowFunction: GetWindow? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow").map
+    { unsafeBitCast($0, to: GetWindow.self) }
+    static func windowID(_ element: AXUIElement) -> UInt32? {
+        var id: UInt32 = 0
+        guard windowFunction?(element, &id) == .success, id > 0 else { return nil }
+        return id
+    }
+    func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
+        return result
+    }
+    func element(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+        guard let raw = read(element, name), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        return (raw as! AXUIElement)
+    }
+    func canSet(_ element: AXUIElement, _ name: String) throws -> Bool {
+        var settable = DarwinBoolean(false)
+        let status = AXUIElementIsAttributeSettable(element, name as CFString, &settable)
+        if status == .attributeUnsupported { return false }
+        guard status == .success else { throw failure(.securityUnverified) }
+        return settable.boolValue
+    }
+    func write(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) throws {
+        guard AXUIElementSetAttributeValue(element, name as CFString, value) == .success else {
+            throw failure(.outcomeUnknown)
+        }
+    }
+    func advertises(_ element: AXUIElement, _ action: String) throws -> Bool {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success else { throw failure(.securityUnverified) }
+        return (names as? [String])?.contains(action) == true
+    }
+    func rows() throws -> [[String: Any]] {
+        guard let rows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { throw failure(.visibilityUnverified) }
+        return rows
+    }
+    func row(_ target: InputTarget) throws -> [String: Any]? {
+        try rows().first {
+            $0[kCGWindowNumber as String] as? UInt32 == target.windowID
+                && $0[kCGWindowOwnerPID as String] as? Int32 == target.process?.pid
+        }
+    }
+    func bounds(_ row: [String: Any]) -> CGRect? {
+        guard let dict = row[kCGWindowBounds as String] as? [String: Any] else { return nil }
+        return CGRect(dictionaryRepresentation: dict as CFDictionary)
+    }
+    func secureCheck(_ element: AXUIElement, bundle: String, title: String?) throws {
+        guard let role = read(element, kAXRoleAttribute) as? String else { throw failure(.securityUnverified) }
+        var sub: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &sub)
+        guard [.success, .noValue, .attributeUnsupported].contains(status) else { throw failure(.securityUnverified) }
+        let subrole = sub as? String
+        if subrole == "AXSecureTextField" || role == "AXSecureTextField" { throw failure(.secureTextField) }
+        guard !router.isProtectedSurface(bundleID: bundle, role: role, subrole: subrole, windowTitle: title) else {
+            throw failure(.protectedSurface)
+        }
+    }
+    public func resolve(receipt: String, context: SessionContext) throws -> InputBinding {
+        try sessionCheck(context: context)
+        let scope = InputScope(context)
+        guard let observed = receipts[scope]?[receipt], observed.expires > .now,
+            let window = windows[scope]?[observed.descriptor.handle],
+            CFEqual(window.ax, observed.window), observed.fresh()
+        else { throw failure(.staleRef) }
+        return InputBinding(target: window.target, receipt: receipt, complete: observed.complete)
+    }
+    public func validate(_ action: InputAction, binding: InputBinding, context: SessionContext) throws {
+        let rebound = try resolve(receipt: binding.receipt, context: context)
+        guard AXIsProcessTrusted() else { throw failure(.permissionDenied) }
+        guard rebound.target == binding.target, let observed = receipts[InputScope(context)]?[binding.receipt],
+            let proc = binding.target.process,
+            identity(proc.pid) == proc, Self.windowID(observed.window) == binding.target.windowID
+        else { throw failure(.staleRef) }
+        try checkWindow(Window(target: binding.target, ax: observed.window), context: context)
+        guard let info = try row(binding.target), info[kCGWindowIsOnscreen as String] as? Bool == true,
+            read(observed.window, kAXMinimizedAttribute) as? Bool == false, !observed.descriptor.isShelved,
+            let box = bounds(info), box.width >= 50, box.height >= 50
+        else { throw failure(.windowShelved) }
+        let original = observed.descriptor.bounds
+        guard box == CGRect(x: original.x, y: original.y, width: original.width, height: original.height) else {
+            throw failure(.staleRef)
+        }
+        let app = AXUIElementCreateApplication(proc.pid)
+        guard let key = element(app, kAXFocusedWindowAttribute), CFEqual(key, observed.window) else {
+            throw failure(.wrongWindowFocused)
+        }
+        guard let responder = element(app, kAXFocusedUIElementAttribute), CFEqual(responder, observed.responder),
+            let owner = element(responder, kAXWindowAttribute), CFEqual(owner, key)
+        else { throw failure(.wrongElementFocused) }
+        let title = read(key, kAXTitleAttribute) as? String
+        try secureCheck(key, bundle: proc.bundleID, title: title)
+        try secureCheck(responder, bundle: proc.bundleID, title: title)
+        if let ref = action.ref {
+            guard let node = observed.elements[ref] else { throw failure(.staleRef) }
+            if action.intent == .menu {
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(node, &pid) == .success, pid == proc.pid,
+                    observed.menuPaths.contains(action.fields["path"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+                else { throw failure(.staleRef) }
+            } else {
+                guard let nodeWindow = element(node, kAXWindowAttribute), CFEqual(nodeWindow, key) else {
+                    throw failure(.windowTargetUnverified)
+                }
+            }
+            try secureCheck(node, bundle: proc.bundleID, title: title)
+            if action.intent == .type && !CFEqual(node, responder) { throw failure(.wrongElementFocused) }
+        }
+        for field in ["at", "from", "to"] where action.fields[field]?.arrayValue != nil {
+            guard let token = action.fields[field], let point = observed.point(token), box.contains(point) else {
+                throw failure(.staleRef)
+            }
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success, let hit,
+                let hitWindow = element(hit, kAXWindowAttribute), CFEqual(hitWindow, key)
+            else { throw failure(.windowTargetUnverified) }
+            try secureCheck(hit, bundle: proc.bundleID, title: title)
+        }
+        if proc.bundleID == "com.apple.Notes", [.type, .setValue, .selectText].contains(action.intent),
+            observed.descriptor.documentID?.isEmpty != false
+        {
+            throw failure(.windowTargetUnverified, "note identity unavailable")
+        }
+    }
+    public func approvedSensitiveAction(_ action: InputAction, binding: InputBinding, context: SessionContext) -> Bool {
+        approval(action, binding, context)
+    }
+
+    public func prepare(_ action: InputAction, tier: DispatchTier, binding: InputBinding, context: SessionContext)
+        throws -> PreparedInput?
+    {
+        try validate(action, binding: binding, context: context)
+        guard let observed = receipts[InputScope(context)]?[binding.receipt],
+            let bundle = binding.target.process?.bundleID,
+            router.route(bundleID: bundle, intent: action.intent).preferredTiers.contains(tier),
+            observed.qualified(action, tier)
+        else { return nil }
+        let check: PreparedInput.Check = {
+            try self.validate(action, binding: binding, context: context)
+            guard observed.qualified(action, tier) else { throw failure(.unauthorized) }
+        }
+        let plan: PreparedInput?
+        switch tier {
+        case .documentCommand:
+            guard let edit = try document?(action, observed) else { return nil }
+            plan = try edit.plan(observed: observed, action: action, check: check)
+        case .accessibility: plan = try axPlan(action, observed: observed, check: check)
+        case .pidQuartz, .controlledForeground:
+            plan = try eventPlan(action, observed: observed, tier: tier, check: check)
+        }
+        guard let plan, tier != .controlledForeground else { return plan }
+        return backgroundMonitor(plan, context: context)
+    }
+    func backgroundMonitor(_ plan: PreparedInput, context: SessionContext) -> PreparedInput {
+        PreparedInput(check: plan.check) { fence in
+            let before = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let effect: InputEffect
+            do {
+                try fence.check()
+                effect = try await plan.write(fence)
+            } catch { effect = InputEffect(false, reason: inputReason(error)) }
+            try self.sessionCheck(context: context)
+            let after = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if let before, let after, before != after {
+                return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected)
+            }
+            return InputEffect(
+                effect.verified, reason: effect.reason,
+                interference: effect.interference != .unknown
+                    ? effect.interference : before != nil && after != nil ? .noneObserved : .unknown)
+        }
+    }
+}

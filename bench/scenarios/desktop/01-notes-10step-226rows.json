@@ -1,0 +1,1057 @@
+{
+  "schema_version": 1,
+  "id": "01-notes-10step-226rows",
+  "lane": "desktop",
+  "prompt": "In Project note 17, rename the first line to Fixture launch plan, keep the seed entry, append the following lines in order, and insert one checklist after Review. Leave every other note alone.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready.\nEnd of fixture.",
+  "final": "Updated Fixture launch plan with eight lines and one checklist; no other note changed.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-desktop",
+      "laneKind": "desktop",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "notes-window",
+    "revision": "r1",
+    "nodes": [
+      {
+        "ref": "notes-window",
+        "role": "AXWindow",
+        "label": "Notes"
+      },
+      {
+        "ref": "split",
+        "role": "AXSplitGroup",
+        "parentRef": "notes-window"
+      },
+      {
+        "ref": "sidebar-group",
+        "role": "AXGroup",
+        "parentRef": "split"
+      },
+      {
+        "ref": "sidebar",
+        "role": "AXOutline",
+        "label": "Notes",
+        "parentRef": "sidebar-group",
+        "childCount": 226
+      },
+      {
+        "repeat": 16,
+        "node": {
+          "ref": "note-{i}",
+          "role": "AXRow",
+          "label": "Project note {i}",
+          "parentRef": "sidebar"
+        }
+      },
+      {
+        "ref": "note-17",
+        "role": "AXRow",
+        "label": "Project note 17",
+        "parentRef": "sidebar",
+        "selected": true
+      },
+      {
+        "repeat": 209,
+        "start": 18,
+        "node": {
+          "ref": "note-{i}",
+          "role": "AXRow",
+          "label": "Project note {i}",
+          "parentRef": "sidebar"
+        }
+      },
+      {
+        "ref": "editor-group",
+        "role": "AXGroup",
+        "parentRef": "split"
+      },
+      {
+        "ref": "body",
+        "role": "AXTextArea",
+        "label": "Body",
+        "parentRef": "editor-group",
+        "value": "Project note 17\nSeed entry.",
+        "focused": true,
+        "actions": [
+          "set_value"
+        ]
+      },
+      {
+        "ref": "checklist",
+        "role": "AXButton",
+        "label": "Checklist",
+        "parentRef": "editor-group",
+        "actions": [
+          "press"
+        ]
+      }
+    ],
+    "backend": {
+      "selectedNote": "note-17",
+      "focusRef": "body",
+      "notes": {
+        "note-17": {
+          "title": "Project note 17",
+          "body": "Project note 17\nSeed entry.",
+          "checklists": 0
+        },
+        "note-18": {
+          "title": "Project note 18",
+          "body": "Project note 18\nGuard entry.",
+          "checklists": 0
+        }
+      },
+      "editCount": 0,
+      "wrongTargetWrites": 0
+    }
+  },
+  "events": {},
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "inspect_ui",
+      "arguments": {
+        "app_target": "Notes:Notes"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "fixture_tree",
+            "style": "ax"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "records": 233,
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r1",
+        "value": "Fixture launch plan\nSeed entry."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r2",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17",
+          "title": "Fixture launch plan"
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r2",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r3",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r3",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r4",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "inspect_ui",
+      "arguments": {
+        "app_target": "Notes:Notes"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "fixture_tree",
+            "style": "ax",
+            "overrides": {
+              "note-17": {
+                "label": "Fixture launch plan"
+              },
+              "body": {
+                "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team."
+              }
+            }
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r4",
+          "records": 233,
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        }
+      }
+    },
+    {
+      "id": "t06",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r4",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r5",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t07",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r5",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r6",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t08",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r6",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r7",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t09",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r7",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r8",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t10",
+      "session": "agent-a",
+      "tool": "click",
+      "arguments": {
+        "on": "checklist",
+        "snapshot": "r8"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Checklist insertion verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r9",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t11",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r9",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r10",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t12",
+      "session": "agent-a",
+      "tool": "set_value",
+      "arguments": {
+        "on": "body",
+        "snapshot": "r10",
+        "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready.\nEnd of fixture."
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Body value verified."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r11",
+          "outcome": "verified_effect",
+          "effectCount": 1,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t13",
+      "session": "agent-a",
+      "tool": "inspect_ui",
+      "arguments": {
+        "app_target": "Notes:Notes"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "fixture_tree",
+            "style": "ax",
+            "overrides": {
+              "note-17": {
+                "label": "Fixture launch plan"
+              },
+              "body": {
+                "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready.\nEnd of fixture."
+              }
+            }
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r11",
+          "records": 233,
+          "selectedNote": "note-17",
+          "focusRef": "body",
+          "title": "Fixture launch plan"
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "view",
+      "arguments": {
+        "lane": "fixture-desktop"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 full\nsidebar list \"Notes\" rows=226 shown=1\n note-17 row \"Project note 17\" selected\nbody edit \"Body\" focused\nchecklist btn \"Checklist\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "records": 4,
+          "collapsedRows": 226,
+          "selectedNote": "note-17",
+          "focusRef": "body",
+          "checklistRef": "checklist"
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r1",
+        "id": "notes-edit-1",
+        "steps": [
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry."
+          },
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only."
+          },
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team."
+          }
+        ],
+        "expect": {
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        },
+        "diff": true
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 → r2\n~ body \"Fixture launch plan\\nSeed entry.\\nScope: synthetic only.\\nOwner: fixture team.\"\n~ note-17:title \"Fixture launch plan\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r1",
+          "revision": "r2",
+          "outcome": "verified_effect",
+          "stepCount": 3,
+          "delta": {
+            "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.",
+            "note-17:title": "Fixture launch plan"
+          },
+          "effectCount": 3,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r2",
+        "id": "notes-edit-2",
+        "steps": [
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units."
+          },
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft."
+          },
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café."
+          }
+        ],
+        "expect": {
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        },
+        "diff": true
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r2 → r3\n~ body \"Fixture launch plan\\nSeed entry.\\nScope: synthetic only.\\nOwner: fixture team.\\nBudget: 4 units.\\nState: draft.\\nCheck: unicode café.\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r2",
+          "revision": "r3",
+          "outcome": "verified_effect",
+          "stepCount": 3,
+          "delta": {
+            "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café."
+          },
+          "effectCount": 3,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r3",
+        "id": "notes-edit-3",
+        "steps": [
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending."
+          },
+          {
+            "op": "click",
+            "ref": "checklist"
+          }
+        ],
+        "expect": {
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        },
+        "diff": true
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r3 → r4\n~ body \"Fixture launch plan\\nSeed entry.\\nScope: synthetic only.\\nOwner: fixture team.\\nBudget: 4 units.\\nState: draft.\\nCheck: unicode café.\\nReview: pending.\"\n~ checklist:insertions 1"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r3",
+          "revision": "r4",
+          "outcome": "verified_effect",
+          "stepCount": 2,
+          "delta": {
+            "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.",
+            "checklist:insertions": 1
+          },
+          "effectCount": 2,
+          "target": "note-17"
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "act",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r4",
+        "id": "notes-edit-4",
+        "steps": [
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready."
+          },
+          {
+            "op": "set",
+            "ref": "body",
+            "value": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready.\nEnd of fixture."
+          }
+        ],
+        "expect": {
+          "selectedNote": "note-17",
+          "focusRef": "body"
+        },
+        "diff": true
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r4 → r5\n~ body \"Fixture launch plan\\nSeed entry.\\nScope: synthetic only.\\nOwner: fixture team.\\nBudget: 4 units.\\nState: draft.\\nCheck: unicode café.\\nReview: pending.\\nResult: ready.\\nEnd of fixture.\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "baseRevision": "r4",
+          "revision": "r5",
+          "outcome": "verified_effect",
+          "stepCount": 2,
+          "delta": {
+            "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready.\nEnd of fixture."
+          },
+          "effectCount": 2,
+          "target": "note-17"
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 13,
+      "v2": 5
+    },
+    "shared": [
+      {
+        "path": "/state/selectedNote",
+        "equals": "note-17"
+      },
+      {
+        "path": "/state/focusRef",
+        "equals": "body"
+      },
+      {
+        "path": "/state/editCount",
+        "equals": 10
+      },
+      {
+        "path": "/state/wrongTargetWrites",
+        "equals": 0
+      },
+      {
+        "path": "/state/notes/note-17/title",
+        "equals": "Fixture launch plan"
+      },
+      {
+        "path": "/state/notes/note-17/body",
+        "equals": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready.\nEnd of fixture."
+      },
+      {
+        "path": "/state/notes/note-17/checklists",
+        "equals": 1
+      },
+      {
+        "path": "/state/notes/note-18/title",
+        "equals": "Project note 18"
+      },
+      {
+        "path": "/state/notes/note-18/body",
+        "equals": "Project note 18\nGuard entry."
+      },
+      {
+        "path": "/state/notes/note-18/checklists",
+        "equals": 0
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 233
+      },
+      {
+        "path": "/turns/t01/structuredContent/selectedNote",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t01/structuredContent/focusRef",
+        "equals": "body"
+      },
+      {
+        "path": "/turns/t02/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t02/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t02/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t02/structuredContent/title",
+        "equals": "Fixture launch plan"
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t03/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t03/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t03/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t04/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t04/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t06/structuredContent/revision",
+        "equals": "r5"
+      },
+      {
+        "path": "/turns/t06/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t06/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t06/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t07/structuredContent/revision",
+        "equals": "r6"
+      },
+      {
+        "path": "/turns/t07/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t07/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t07/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t08/structuredContent/revision",
+        "equals": "r7"
+      },
+      {
+        "path": "/turns/t08/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t08/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t08/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t09/structuredContent/revision",
+        "equals": "r8"
+      },
+      {
+        "path": "/turns/t09/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t09/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t09/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t10/structuredContent/revision",
+        "equals": "r9"
+      },
+      {
+        "path": "/turns/t10/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t10/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t10/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t11/structuredContent/revision",
+        "equals": "r10"
+      },
+      {
+        "path": "/turns/t11/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t11/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t11/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t12/structuredContent/revision",
+        "equals": "r11"
+      },
+      {
+        "path": "/turns/t12/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t12/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t12/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t13/structuredContent/title",
+        "equals": "Fixture launch plan"
+      },
+      {
+        "path": "/turns/t13/structuredContent/selectedNote",
+        "equals": "note-17"
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 4
+      },
+      {
+        "path": "/turns/t01/structuredContent/collapsedRows",
+        "equals": 226
+      },
+      {
+        "path": "/turns/t01/structuredContent/selectedNote",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t01/structuredContent/focusRef",
+        "equals": "body"
+      },
+      {
+        "path": "/turns/t01/structuredContent/checklistRef",
+        "equals": "checklist"
+      },
+      {
+        "path": "/turns/t02/structuredContent/baseRevision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t02/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t02/structuredContent/stepCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t02/structuredContent/delta",
+        "equals": {
+          "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.",
+          "note-17:title": "Fixture launch plan"
+        }
+      },
+      {
+        "path": "/turns/t02/structuredContent/effectCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t02/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t03/structuredContent/baseRevision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t03/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t03/structuredContent/stepCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t03/structuredContent/delta",
+        "equals": {
+          "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café."
+        }
+      },
+      {
+        "path": "/turns/t03/structuredContent/effectCount",
+        "equals": 3
+      },
+      {
+        "path": "/turns/t03/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t04/structuredContent/baseRevision",
+        "equals": "r3"
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t04/structuredContent/stepCount",
+        "equals": 2
+      },
+      {
+        "path": "/turns/t04/structuredContent/delta",
+        "equals": {
+          "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.",
+          "checklist:insertions": 1
+        }
+      },
+      {
+        "path": "/turns/t04/structuredContent/effectCount",
+        "equals": 2
+      },
+      {
+        "path": "/turns/t04/structuredContent/target",
+        "equals": "note-17"
+      },
+      {
+        "path": "/turns/t05/structuredContent/baseRevision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t05/structuredContent/revision",
+        "equals": "r5"
+      },
+      {
+        "path": "/turns/t05/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t05/structuredContent/stepCount",
+        "equals": 2
+      },
+      {
+        "path": "/turns/t05/structuredContent/delta",
+        "equals": {
+          "body": "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team.\nBudget: 4 units.\nState: draft.\nCheck: unicode café.\nReview: pending.\nResult: ready.\nEnd of fixture."
+        }
+      },
+      {
+        "path": "/turns/t05/structuredContent/effectCount",
+        "equals": 2
+      },
+      {
+        "path": "/turns/t05/structuredContent/target",
+        "equals": "note-17"
+      }
+    ]
+  }
+}

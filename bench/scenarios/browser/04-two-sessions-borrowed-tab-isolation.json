@@ -1,0 +1,435 @@
+{
+  "schema_version": 1,
+  "id": "04-two-sessions-borrowed-tab-isolation",
+  "lane": "browser",
+  "prompt": "With both sessions open in the same test profile, explicitly close Agent A. Verify A’s two created tabs close, its borrowed tab is released untouched, and B stays connected.",
+  "final": "Closed A’s two created tabs. The user’s borrowed tab and B’s session were left intact.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-browser",
+      "laneKind": "chrome",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    },
+    "agent-b": {
+      "clientID": "fixture-client-b",
+      "laneID": "fixture-browser",
+      "laneKind": "chrome",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "fixture-page",
+    "revision": "r1",
+    "nodes": [],
+    "backend": {
+      "profile": "fixture-shared-profile",
+      "sessions": {
+        "agent-a": "connected",
+        "agent-b": "connected"
+      },
+      "tabs": {
+        "tab-a-one": {
+          "open": true,
+          "owner": "agent-a",
+          "provenance": "created",
+          "url": "https://tabs.example.test/a-one",
+          "revision": "r1"
+        },
+        "tab-a-two": {
+          "open": true,
+          "owner": "agent-a",
+          "provenance": "created",
+          "url": "https://tabs.example.test/a-two",
+          "revision": "r1"
+        },
+        "tab-user": {
+          "open": true,
+          "owner": "agent-a",
+          "provenance": "borrowed",
+          "url": "https://tabs.example.test/borrowed",
+          "revision": "r1"
+        },
+        "tab-b": {
+          "open": true,
+          "owner": "agent-b",
+          "provenance": "created",
+          "url": "https://tabs.example.test/b-owned",
+          "revision": "r1"
+        }
+      },
+      "closeCount": 0,
+      "releasedTabs": []
+    }
+  },
+  "events": {},
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_tabs",
+      "arguments": {
+        "op": "list"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Agent A: tab-a-one (created), tab-a-two (created), tab-user (borrowed)."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "tabs": [
+            "tab-a-one",
+            "tab-a-two",
+            "tab-user"
+          ]
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-b",
+      "tool": "browser_tabs",
+      "arguments": {
+        "op": "list"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Agent B: tab-b (created)."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "tabs": [
+            "tab-b"
+          ]
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "browser_close",
+      "arguments": {},
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Closed 2 created tabs; released 1 borrowed tab."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "closed": [
+            "tab-a-one",
+            "tab-a-two"
+          ],
+          "released": [
+            "tab-user"
+          ],
+          "disconnected": "agent-a"
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-b",
+      "tool": "browser_tabs",
+      "arguments": {
+        "op": "list"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Agent B: tab-b (created), unchanged."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "tabs": [
+            "tab-b"
+          ],
+          "revision": "r1",
+          "url": "https://tabs.example.test/b-owned"
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_tabs",
+      "arguments": {
+        "action": "list"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Agent A: tab-a-one (created), tab-a-two (created), tab-user (borrowed)."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "tabs": [
+            "tab-a-one",
+            "tab-a-two",
+            "tab-user"
+          ]
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-b",
+      "tool": "browser_tabs",
+      "arguments": {
+        "action": "list"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Agent B: tab-b (created)."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "tabs": [
+            "tab-b"
+          ]
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "browser_close",
+      "arguments": {},
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Closed 2 created tabs; released 1 borrowed tab."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "closed": [
+            "tab-a-one",
+            "tab-a-two"
+          ],
+          "released": [
+            "tab-user"
+          ],
+          "disconnected": "agent-a"
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-b",
+      "tool": "browser_tabs",
+      "arguments": {
+        "action": "list"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Agent B: tab-b (created), unchanged."
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "tabs": [
+            "tab-b"
+          ],
+          "revision": "r1",
+          "url": "https://tabs.example.test/b-owned"
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 4,
+      "v2": 4
+    },
+    "shared": [
+      {
+        "path": "/state/profile",
+        "equals": "fixture-shared-profile"
+      },
+      {
+        "path": "/state/closeCount",
+        "equals": 2
+      },
+      {
+        "path": "/state/releasedTabs",
+        "equals": [
+          "tab-user"
+        ]
+      },
+      {
+        "path": "/state/sessions",
+        "equals": {
+          "agent-a": "disconnected",
+          "agent-b": "connected"
+        }
+      },
+      {
+        "path": "/state/tabs/tab-a-one/open",
+        "equals": false
+      },
+      {
+        "path": "/state/tabs/tab-a-two/open",
+        "equals": false
+      },
+      {
+        "path": "/state/tabs/tab-user/open",
+        "equals": true
+      },
+      {
+        "path": "/state/tabs/tab-user/owner",
+        "equals": null
+      },
+      {
+        "path": "/state/tabs/tab-user/provenance",
+        "equals": "borrowed"
+      },
+      {
+        "path": "/state/tabs/tab-user/url",
+        "equals": "https://tabs.example.test/borrowed"
+      },
+      {
+        "path": "/state/tabs/tab-user/revision",
+        "equals": "r1"
+      },
+      {
+        "path": "/state/tabs/tab-b/open",
+        "equals": true
+      },
+      {
+        "path": "/state/tabs/tab-b/owner",
+        "equals": "agent-b"
+      },
+      {
+        "path": "/state/tabs/tab-b/provenance",
+        "equals": "created"
+      },
+      {
+        "path": "/state/tabs/tab-b/url",
+        "equals": "https://tabs.example.test/b-owned"
+      },
+      {
+        "path": "/state/tabs/tab-b/revision",
+        "equals": "r1"
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t01/structuredContent/tabs",
+        "equals": [
+          "tab-a-one",
+          "tab-a-two",
+          "tab-user"
+        ]
+      },
+      {
+        "path": "/turns/t02/structuredContent/tabs",
+        "equals": [
+          "tab-b"
+        ]
+      },
+      {
+        "path": "/turns/t03/structuredContent/closed",
+        "equals": [
+          "tab-a-one",
+          "tab-a-two"
+        ]
+      },
+      {
+        "path": "/turns/t03/structuredContent/released",
+        "equals": [
+          "tab-user"
+        ]
+      },
+      {
+        "path": "/turns/t03/structuredContent/disconnected",
+        "equals": "agent-a"
+      },
+      {
+        "path": "/turns/t04/structuredContent/tabs",
+        "equals": [
+          "tab-b"
+        ]
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t04/structuredContent/url",
+        "equals": "https://tabs.example.test/b-owned"
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t01/structuredContent/tabs",
+        "equals": [
+          "tab-a-one",
+          "tab-a-two",
+          "tab-user"
+        ]
+      },
+      {
+        "path": "/turns/t02/structuredContent/tabs",
+        "equals": [
+          "tab-b"
+        ]
+      },
+      {
+        "path": "/turns/t03/structuredContent/closed",
+        "equals": [
+          "tab-a-one",
+          "tab-a-two"
+        ]
+      },
+      {
+        "path": "/turns/t03/structuredContent/released",
+        "equals": [
+          "tab-user"
+        ]
+      },
+      {
+        "path": "/turns/t03/structuredContent/disconnected",
+        "equals": "agent-a"
+      },
+      {
+        "path": "/turns/t04/structuredContent/tabs",
+        "equals": [
+          "tab-b"
+        ]
+      },
+      {
+        "path": "/turns/t04/structuredContent/revision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t04/structuredContent/url",
+        "equals": "https://tabs.example.test/b-owned"
+      }
+    ]
+  }
+}

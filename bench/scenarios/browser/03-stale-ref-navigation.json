@@ -1,0 +1,707 @@
+{
+  "schema_version": 1,
+  "id": "03-stale-ref-navigation",
+  "lane": "browser",
+  "prompt": "After each fixture navigation, update only the newly visible Fixture setting. Use ‘Hash verified’ at the advanced anchor and ‘Next verified’ on the next page. Never apply a stale ref.",
+  "final": "Updated the current setting after each navigation; the original field stayed unchanged.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-browser",
+      "laneKind": "chrome",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "fixture-page",
+    "revision": "r1",
+    "nodes": [
+      {
+        "ref": "fixture-page",
+        "role": "main",
+        "label": "Fixture settings"
+      },
+      {
+        "ref": "old-field",
+        "role": "textbox",
+        "label": "Fixture setting",
+        "parentRef": "fixture-page",
+        "value": "Original seed",
+        "actions": [
+          "fill"
+        ]
+      }
+    ],
+    "backend": {
+      "url": "https://settings.example.test/settings",
+      "document": "doc-first",
+      "field": "old-field",
+      "documents": {
+        "doc-first": {
+          "old-field": "Original seed",
+          "hash-field": "Hash seed"
+        },
+        "doc-next": {
+          "next-field": "Next seed"
+        }
+      },
+      "writeCount": 0,
+      "wrongTargetWrites": 0
+    }
+  },
+  "events": {
+    "hash-navigation": {
+      "kind": "navigate",
+      "arguments": {
+        "navigation": "same_document",
+        "url": "https://settings.example.test/settings#advanced",
+        "document": "doc-first",
+        "field": "hash-field",
+        "revision": "r2"
+      }
+    },
+    "page-navigation": {
+      "kind": "navigate",
+      "arguments": {
+        "navigation": "cross_document",
+        "url": "https://settings.example.test/other",
+        "document": "doc-next",
+        "field": "next-field",
+        "revision": "r4"
+      }
+    }
+  },
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_find",
+      "arguments": {
+        "text": "Fixture setting",
+        "maxResults": 1
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1\nold-field textbox \"Fixture setting\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "document": "doc-first",
+          "field": "old-field",
+          "records": 1
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "old-field",
+        "text": "Hash verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err stale_ref: same-document navigation invalidated refs."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "stale_ref",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": true
+        }
+      },
+      "before": [
+        "hash-navigation"
+      ]
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "browser_find",
+      "arguments": {
+        "text": "Fixture setting",
+        "maxResults": 1
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r2\nhash-field textbox \"Fixture setting\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r2",
+          "document": "doc-first",
+          "field": "hash-field",
+          "records": 1
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "hash-field",
+        "text": "Hash verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r3\n~ hash-field \"Hash verified\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r3",
+          "field": "hash-field",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "hash-field",
+        "text": "Next verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err stale_ref: cross-document navigation invalidated refs."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "stale_ref",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": true
+        }
+      },
+      "before": [
+        "page-navigation"
+      ]
+    },
+    {
+      "id": "t06",
+      "session": "agent-a",
+      "tool": "browser_find",
+      "arguments": {
+        "text": "Fixture setting",
+        "maxResults": 1
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r4\nnext-field textbox \"Fixture setting\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r4",
+          "document": "doc-next",
+          "field": "next-field",
+          "records": 1
+        }
+      }
+    },
+    {
+      "id": "t07",
+      "session": "agent-a",
+      "tool": "browser_type",
+      "arguments": {
+        "target": "next-field",
+        "text": "Next verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r5\n~ next-field \"Next verified\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r5",
+          "field": "next-field",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "browser_snapshot",
+      "arguments": {
+        "tab": "fixture-page",
+        "root": "fixture-page",
+        "depth": 1
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1\nold-field textbox \"Fixture setting\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "document": "doc-first",
+          "field": "old-field",
+          "records": 1
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "type",
+        "ref": "old-field",
+        "text": "Hash verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err stale_ref: same-document navigation invalidated refs."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "stale_ref",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": true
+        }
+      },
+      "before": [
+        "hash-navigation"
+      ]
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "browser_snapshot",
+      "arguments": {
+        "tab": "fixture-page",
+        "root": "fixture-page",
+        "depth": 1
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r2\nhash-field textbox \"Fixture setting\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r2",
+          "document": "doc-first",
+          "field": "hash-field",
+          "records": 1
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "type",
+        "ref": "hash-field",
+        "text": "Hash verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r3\n~ hash-field \"Hash verified\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r3",
+          "field": "hash-field",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "type",
+        "ref": "hash-field",
+        "text": "Next verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "err stale_ref: cross-document navigation invalidated refs."
+          }
+        ],
+        "isError": true,
+        "structuredContent": {
+          "error": "stale_ref",
+          "outcome": "refused_before_dispatch",
+          "dispatchCount": 0,
+          "retryable": true
+        }
+      },
+      "before": [
+        "page-navigation"
+      ]
+    },
+    {
+      "id": "t06",
+      "session": "agent-a",
+      "tool": "browser_snapshot",
+      "arguments": {
+        "tab": "fixture-page",
+        "root": "fixture-page",
+        "depth": 1
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r4\nnext-field textbox \"Fixture setting\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r4",
+          "document": "doc-next",
+          "field": "next-field",
+          "records": 1
+        }
+      }
+    },
+    {
+      "id": "t07",
+      "session": "agent-a",
+      "tool": "browser_act",
+      "arguments": {
+        "tab": "fixture-page",
+        "op": "type",
+        "ref": "next-field",
+        "text": "Next verified"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r5\n~ next-field \"Next verified\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r5",
+          "field": "next-field",
+          "outcome": "verified_effect",
+          "effectCount": 1
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 7,
+      "v2": 7
+    },
+    "shared": [
+      {
+        "path": "/state/url",
+        "equals": "https://settings.example.test/other"
+      },
+      {
+        "path": "/state/document",
+        "equals": "doc-next"
+      },
+      {
+        "path": "/state/field",
+        "equals": "next-field"
+      },
+      {
+        "path": "/state/documents",
+        "equals": {
+          "doc-first": {
+            "old-field": "Original seed",
+            "hash-field": "Hash verified"
+          },
+          "doc-next": {
+            "next-field": "Next verified"
+          }
+        }
+      },
+      {
+        "path": "/state/writeCount",
+        "equals": 2
+      },
+      {
+        "path": "/state/wrongTargetWrites",
+        "equals": 0
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t01/structuredContent/revision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t01/structuredContent/document",
+        "equals": "doc-first"
+      },
+      {
+        "path": "/turns/t01/structuredContent/field",
+        "equals": "old-field"
+      },
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t02/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t02/structuredContent/error",
+        "equals": "stale_ref"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t02/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t02/structuredContent/retryable",
+        "equals": true
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t03/structuredContent/document",
+        "equals": "doc-first"
+      },
+      {
+        "path": "/turns/t03/structuredContent/field",
+        "equals": "hash-field"
+      },
+      {
+        "path": "/turns/t03/structuredContent/records",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t04/structuredContent/field",
+        "equals": "hash-field"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t04/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t05/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t05/structuredContent/error",
+        "equals": "stale_ref"
+      },
+      {
+        "path": "/turns/t05/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t05/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t05/structuredContent/retryable",
+        "equals": true
+      },
+      {
+        "path": "/turns/t06/structuredContent/revision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t06/structuredContent/document",
+        "equals": "doc-next"
+      },
+      {
+        "path": "/turns/t06/structuredContent/field",
+        "equals": "next-field"
+      },
+      {
+        "path": "/turns/t06/structuredContent/records",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t07/structuredContent/field",
+        "equals": "next-field"
+      },
+      {
+        "path": "/turns/t07/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t07/structuredContent/effectCount",
+        "equals": 1
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t01/structuredContent/revision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t01/structuredContent/document",
+        "equals": "doc-first"
+      },
+      {
+        "path": "/turns/t01/structuredContent/field",
+        "equals": "old-field"
+      },
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t02/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t02/structuredContent/error",
+        "equals": "stale_ref"
+      },
+      {
+        "path": "/turns/t02/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t02/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t02/structuredContent/retryable",
+        "equals": true
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r2"
+      },
+      {
+        "path": "/turns/t03/structuredContent/document",
+        "equals": "doc-first"
+      },
+      {
+        "path": "/turns/t03/structuredContent/field",
+        "equals": "hash-field"
+      },
+      {
+        "path": "/turns/t03/structuredContent/records",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t04/structuredContent/field",
+        "equals": "hash-field"
+      },
+      {
+        "path": "/turns/t04/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t04/structuredContent/effectCount",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t05/isError",
+        "equals": true
+      },
+      {
+        "path": "/turns/t05/structuredContent/error",
+        "equals": "stale_ref"
+      },
+      {
+        "path": "/turns/t05/structuredContent/outcome",
+        "equals": "refused_before_dispatch"
+      },
+      {
+        "path": "/turns/t05/structuredContent/dispatchCount",
+        "equals": 0
+      },
+      {
+        "path": "/turns/t05/structuredContent/retryable",
+        "equals": true
+      },
+      {
+        "path": "/turns/t06/structuredContent/revision",
+        "equals": "r4"
+      },
+      {
+        "path": "/turns/t06/structuredContent/document",
+        "equals": "doc-next"
+      },
+      {
+        "path": "/turns/t06/structuredContent/field",
+        "equals": "next-field"
+      },
+      {
+        "path": "/turns/t06/structuredContent/records",
+        "equals": 1
+      },
+      {
+        "path": "/turns/t07/structuredContent/field",
+        "equals": "next-field"
+      },
+      {
+        "path": "/turns/t07/structuredContent/outcome",
+        "equals": "verified_effect"
+      },
+      {
+        "path": "/turns/t07/structuredContent/effectCount",
+        "equals": 1
+      }
+    ]
+  }
+}

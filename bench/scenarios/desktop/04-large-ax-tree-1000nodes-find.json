@@ -1,0 +1,449 @@
+{
+  "schema_version": 1,
+  "id": "04-large-ax-tree-1000nodes-find",
+  "lane": "desktop",
+  "prompt": "Find all Calibration target rows under Active, including any continuation; exclude Archive.",
+  "final": "Found seven Calibration target rows under Active, with their parent groups.",
+  "sessions": {
+    "agent-a": {
+      "clientID": "fixture-client-a",
+      "laneID": "fixture-desktop",
+      "laneKind": "desktop",
+      "allowForeground": false,
+      "allowClipboard": false,
+      "generation": 1
+    }
+  },
+  "initial_state": {
+    "target": "notes-window",
+    "revision": "r1",
+    "nodes": [
+      {
+        "ref": "notes-window",
+        "role": "AXWindow",
+        "label": "Synthetic catalog"
+      },
+      {
+        "ref": "workspace",
+        "role": "AXGroup",
+        "label": "Workspace",
+        "parentRef": "notes-window"
+      },
+      {
+        "ref": "archive",
+        "role": "AXGroup",
+        "label": "Archive",
+        "parentRef": "workspace"
+      },
+      {
+        "repeat": 11,
+        "start": 1,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "ref": "row-12",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "archive"
+      },
+      {
+        "repeat": 4,
+        "start": 13,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 111,
+        "start": 18,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 153,
+        "start": 130,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 127,
+        "start": 284,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 95,
+        "start": 412,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 174,
+        "start": 508,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 217,
+        "start": 683,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "repeat": 94,
+        "start": 901,
+        "node": {
+          "ref": "row-{i}",
+          "role": "AXRow",
+          "label": "Fixture row {i}",
+          "parentRef": "archive"
+        }
+      },
+      {
+        "ref": "active",
+        "role": "AXGroup",
+        "label": "Active",
+        "parentRef": "workspace"
+      },
+      {
+        "ref": "alpha",
+        "role": "AXGroup",
+        "label": "Alpha",
+        "parentRef": "active"
+      },
+      {
+        "ref": "row-17",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "alpha"
+      },
+      {
+        "ref": "row-129",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "alpha"
+      },
+      {
+        "ref": "row-283",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "alpha"
+      },
+      {
+        "ref": "row-411",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "alpha"
+      },
+      {
+        "ref": "row-507",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "alpha"
+      },
+      {
+        "ref": "beta",
+        "role": "AXGroup",
+        "label": "Beta",
+        "parentRef": "active"
+      },
+      {
+        "ref": "row-682",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "beta"
+      },
+      {
+        "ref": "row-900",
+        "role": "AXRow",
+        "label": "Calibration target",
+        "parentRef": "beta"
+      }
+    ],
+    "backend": {
+      "nodeCount": 1000,
+      "dispatchCount": 0
+    }
+  },
+  "events": {},
+  "v1": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "inspect_ui",
+      "arguments": {
+        "app_target": "Synthetic catalog"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "fixture_tree",
+            "style": "ax"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "records": 1000,
+          "revision": "r1"
+        }
+      }
+    }
+  ],
+  "v2": [
+    {
+      "id": "t01",
+      "session": "agent-a",
+      "tool": "view",
+      "arguments": {
+        "lane": "fixture-desktop"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 partial\nworkspace group \"Workspace\"\n archive group \"Archive\" rows=987\n active group \"Active\" rows=7\n  alpha group \"Alpha\"\n  beta group \"Beta\""
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "records": 5,
+          "partial": true,
+          "reason": "collapsed",
+          "cursor": "ax-outline-rest"
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "session": "agent-a",
+      "tool": "find",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r1",
+        "query": "Calibration target",
+        "role": "AXRow",
+        "root": "active",
+        "k": 5
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 found 5 of 7\nrow-17 row \"Calibration target\" in Workspace > Active > Alpha\nrow-129 row \"Calibration target\" in Workspace > Active > Alpha\nrow-283 row \"Calibration target\" in Workspace > Active > Alpha\nrow-411 row \"Calibration target\" in Workspace > Active > Alpha\nrow-507 row \"Calibration target\" in Workspace > Active > Alpha\nnext=ax-active-next"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "coverage": "complete",
+          "totalKnown": 7,
+          "cursor": "ax-active-next",
+          "matches": [
+            {
+              "ref": "row-17",
+              "ancestorContext": "Workspace > Active > Alpha"
+            },
+            {
+              "ref": "row-129",
+              "ancestorContext": "Workspace > Active > Alpha"
+            },
+            {
+              "ref": "row-283",
+              "ancestorContext": "Workspace > Active > Alpha"
+            },
+            {
+              "ref": "row-411",
+              "ancestorContext": "Workspace > Active > Alpha"
+            },
+            {
+              "ref": "row-507",
+              "ancestorContext": "Workspace > Active > Alpha"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "session": "agent-a",
+      "tool": "find",
+      "arguments": {
+        "lane": "fixture-desktop",
+        "at": "r1",
+        "query": "Calibration target",
+        "role": "AXRow",
+        "root": "active",
+        "k": 5,
+        "cursor": "ax-active-next"
+      },
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "r1 found 2 of 7\nrow-682 row \"Calibration target\" in Workspace > Active > Beta\nrow-900 row \"Calibration target\" in Workspace > Active > Beta"
+          }
+        ],
+        "isError": false,
+        "structuredContent": {
+          "revision": "r1",
+          "coverage": "complete",
+          "totalKnown": 7,
+          "cursor": null,
+          "matches": [
+            {
+              "ref": "row-682",
+              "ancestorContext": "Workspace > Active > Beta"
+            },
+            {
+              "ref": "row-900",
+              "ancestorContext": "Workspace > Active > Beta"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "oracle": {
+    "turns": {
+      "v1": 1,
+      "v2": 3
+    },
+    "shared": [
+      {
+        "path": "/state/nodeCount",
+        "equals": 1000
+      },
+      {
+        "path": "/state/dispatchCount",
+        "equals": 0
+      }
+    ],
+    "v1": [
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 1000
+      }
+    ],
+    "v2": [
+      {
+        "path": "/turns/t01/structuredContent/records",
+        "equals": 5
+      },
+      {
+        "path": "/turns/t01/structuredContent/partial",
+        "equals": true
+      },
+      {
+        "path": "/turns/t01/structuredContent/reason",
+        "equals": "collapsed"
+      },
+      {
+        "path": "/turns/t01/structuredContent/cursor",
+        "equals": "ax-outline-rest"
+      },
+      {
+        "path": "/turns/t02/structuredContent/revision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t02/structuredContent/coverage",
+        "equals": "complete"
+      },
+      {
+        "path": "/turns/t02/structuredContent/totalKnown",
+        "equals": 7
+      },
+      {
+        "path": "/turns/t02/structuredContent/cursor",
+        "equals": "ax-active-next"
+      },
+      {
+        "path": "/turns/t02/structuredContent/matches",
+        "equals": [
+          {
+            "ref": "row-17",
+            "ancestorContext": "Workspace > Active > Alpha"
+          },
+          {
+            "ref": "row-129",
+            "ancestorContext": "Workspace > Active > Alpha"
+          },
+          {
+            "ref": "row-283",
+            "ancestorContext": "Workspace > Active > Alpha"
+          },
+          {
+            "ref": "row-411",
+            "ancestorContext": "Workspace > Active > Alpha"
+          },
+          {
+            "ref": "row-507",
+            "ancestorContext": "Workspace > Active > Alpha"
+          }
+        ]
+      },
+      {
+        "path": "/turns/t03/structuredContent/revision",
+        "equals": "r1"
+      },
+      {
+        "path": "/turns/t03/structuredContent/coverage",
+        "equals": "complete"
+      },
+      {
+        "path": "/turns/t03/structuredContent/totalKnown",
+        "equals": 7
+      },
+      {
+        "path": "/turns/t03/structuredContent/cursor",
+        "equals": null
+      },
+      {
+        "path": "/turns/t03/structuredContent/matches",
+        "equals": [
+          {
+            "ref": "row-682",
+            "ancestorContext": "Workspace > Active > Beta"
+          },
+          {
+            "ref": "row-900",
+            "ancestorContext": "Workspace > Active > Beta"
+          }
+        ]
+      }
+    ]
+  }
+}

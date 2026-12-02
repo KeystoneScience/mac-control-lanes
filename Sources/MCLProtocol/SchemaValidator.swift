@@ -1,0 +1,190 @@
+import Foundation
+import MCLContracts
+
+public enum SchemaValidator {
+    private typealias Fields = [String: JSONValue]
+
+    public static func validate(name: String, arguments: [String: JSONValue], lane: LaneKind = .unified) throws {
+        let launch = name == "launch" || (name == "manage" && ["app.launch", "launch"].contains(arguments["op"]?.stringValue))
+        if (name == "observe" || launch) && (arguments["foreground"] != nil || arguments["background"] == .bool(false) || arguments["foregroundGrant"] != nil) {
+            throw MCLError(code: .foregroundDisallowed, message: "Observation and launch never request foreground.")
+        }
+        guard let tool = CompactCatalog.tools(for: lane).first(where: { $0.name == name }) else {
+            throw invalid("Unknown tool for this lane.")
+        }
+        try check(.object(arguments), schema: tool.inputSchema, path: name, definitions: tool.inputSchema["$defs"]?.objectValue ?? [:])
+        switch name {
+        case "act":
+            let steps = arguments["steps"]?.arrayValue ?? arguments["steps"].map { [$0] } ?? []
+            if arguments["foregroundGrant"] != nil, steps.count != 1 { throw invalid("foregroundGrant needs exactly one step.") }
+            for (index, step) in steps.enumerated() { try validateStep(step.objectValue ?? [:], "steps[\(index)]") }
+        case "manage": try manage(arguments)
+        case "wait_for_user": try wait(arguments)
+        case "observe":
+            if let find = arguments["find"]?.objectValue, find.isEmpty || find.values.contains(.string("")) { throw invalid("find needs nonempty search fields.") }
+            try bound(arguments["limit"], 1...200, "limit")
+            try rectangle(arguments["image"]?["crop"], "image.crop")
+            try bound(arguments["image"]?["maxEdge"], 128...1600, "image.maxEdge")
+        case "verify_state": try verify(arguments)
+        case "browser_tabs":
+            try matrix(arguments, rules: ["list": ("", ""), "new": ("", "url"), "select": ("tab", ""), "close": ("tab", "")], tag: "action", common: "action")
+            try webURL(arguments["url"])
+        case "browser_navigate":
+            guard (arguments["action"] == nil) != (arguments["url"] == nil) else { throw invalid("Supply either url or action.") }
+            try webURL(arguments["url"])
+        case "browser_snapshot": try bound(arguments["depth"], 1...32, "depth")
+        case "browser_find":
+            guard ["text", "role", "name"].contains(where: { arguments[$0]?.stringValue?.isEmpty == false }) else {
+                throw invalid("Find needs text, role or name.")
+            }
+            if arguments["text"] != nil && arguments["name"] != nil { throw invalid("Supply text or name, not both.") }
+            try bound(arguments["limit"], 1...20, "limit")
+        case "browser_act":
+            try matrix(arguments, rules: ["click": ("ref", ""), "type": ("ref text", ""), "press": ("ref key", ""),
+                "select": ("ref value", ""), "check": ("ref checked", ""), "hover": ("ref", ""), "fill_form": ("fields", "")], tag: "action", common: "action tab")
+            for (index, item) in (arguments["fields"]?.arrayValue ?? []).enumerated() {
+                var field = item.objectValue ?? [:]; field["action"] = field["action"] ?? .string("type")
+                try matrix(field, rules: ["type": ("ref value", ""), "select": ("ref value", ""), "check": ("ref checked", "")],
+                           tag: "action", common: "action", path: "fields[\(index)]")
+            }
+        case "browser_evaluate": try bound(arguments["timeout_ms"], 1...5000, "timeout_ms")
+        case "chrome_profile_auth_status":
+            if let profiles = arguments["profiles"]?.arrayValue, !(1...64).contains(profiles.count) { throw invalid("profiles needs 1...64 names.") }
+        default: break
+        }
+    }
+
+    private static func validateStep(_ fields: Fields, _ path: String) throws {
+        try matrix(fields, rules: ["click": ("at", "button count"), "type": ("text", "ref mode"), "press": ("chord", ""),
+            "set_value": ("ref value", ""), "scroll": ("at dir", "ticks"), "drag": ("from to", ""), "menu": ("path", ""),
+            "ax": ("ref name", ""), "select_text": ("ref text", "prefix suffix edge"), "hover": ("at", "")], path: path)
+        for key in ["at", "from", "to"] {
+            if let coords = fields[key]?.arrayValue {
+                guard coords.count == 2 else { throw invalid("\(path).\(key) needs [x,y].") }
+                for coord in coords { try bound(coord, 0...Int(Int32.max), "\(path).\(key)") }
+            }
+        }
+        try bound(fields["count"], 1...3, "\(path).count"); try bound(fields["ticks"], 1...20, "\(path).ticks")
+        if let chord = fields["chord"]?.stringValue, chord.utf8.count > 64 { throw invalid("\(path).chord too long.") }
+        if let parts = fields["path"]?.arrayValue, !(1...8).contains(parts.count) { throw invalid("\(path).path needs 1...8 items.") }
+        if let action = fields["name"]?.stringValue, !["AXIncrement", "AXDecrement", "AXConfirm", "AXCancel", "AXShowMenu"].contains(action) {
+            throw invalid("\(path).name is not an allowed AX action.")
+        }
+        if fields["op"] == .string("select_text"), fields["text"] == .string("") { throw invalid("\(path).text is empty.") }
+    }
+
+    private static func manage(_ fields: Fields) throws {
+        try matrix(fields, rules: ["app.list": ("", ""), "app.launch": ("app", ""), "app.quit": ("app", ""),
+            "window.list": ("", "app"), "window.geometry": ("window geometry", ""), "window.close": ("window", ""),
+            "window.minimize": ("window", ""), "window.restore": ("window", ""), "window.zoom": ("window", ""),
+            "window.focus": ("window foregroundGrant", ""), "window.place": ("window space", ""), "space.list": ("", ""),
+            "clipboard.read": ("", ""), "clipboard.write": ("text foregroundGrant", "")], common: "op requestID")
+        if fields["op"] == .string("app.launch"), fields["app"]?.stringValue?.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) == nil {
+            throw invalid("app.launch needs an exact bundle identifier.")
+        }
+        if let geometry = fields["geometry"]?.objectValue {
+            guard !geometry.isEmpty else { throw invalid("geometry cannot be empty.") }
+            for key in ["width", "height"] { try bound(geometry[key], 1...Int(Int32.max), "geometry.\(key)") }
+        }
+    }
+
+    private static func wait(_ fields: Fields) throws {
+        if fields["resume"] != nil, fields.count != 1 { throw invalid("resume must appear alone.") }
+        try bound(fields["timeoutSec"], 1...3600, "timeoutSec")
+        guard let until = fields["until"]?.objectValue else { return }
+        try matrix(until, rules: ["idle": ("", "idleSec"), "window_closed": ("window", ""), "app_frontmost": ("bundleId", ""),
+            "permission_granted": ("permission", "")], tag: "kind", common: "kind", path: "until")
+        try bound(until["idleSec"], 1...60, "until.idleSec")
+    }
+
+    private static func verify(_ fields: Fields) throws {
+        try bound(fields["timeoutMs"], 100...10000, "timeoutMs")
+        guard let expect = fields["expect"]?.objectValue, !expect.isEmpty else { throw invalid("expect needs a predicate.") }
+        if expect["windowExists"] == .bool(false), expect.count != 1 { throw invalid("Absent window cannot have other predicates.") }
+        try rectangle(expect["bounds"], "expect.bounds", signedOrigin: true)
+        if let elements = expect["elements"]?.arrayValue {
+            guard (1...6).contains(elements.count) else { throw invalid("expect.elements needs 1...6 items.") }
+            for element in elements {
+                guard let match = element["match"]?.objectValue, !match.isEmpty, !match.values.contains(.string("")), let predicates = element.objectValue, predicates.count >= 2,
+                      !(element["exists"] == .bool(false) && predicates.count > 2) else { throw invalid("Invalid element predicate.") }
+            }
+        }
+    }
+
+    private static func matrix(_ fields: Fields, rules: [String: (String, String)], tag: String = "op", common: String = "op", path: String = "arguments") throws {
+        guard let operation = fields[tag]?.stringValue, let rule = rules[operation] else { throw invalid("\(path).\(tag) is invalid.") }
+        let required = Set(rule.0.split(separator: " ").map(String.init))
+        let allowed = required.union((rule.1 + " " + common).split(separator: " ").map(String.init))
+        if let missing = required.subtracting(fields.keys).sorted().first { throw invalid("\(path).\(missing) required for \(operation).") }
+        if let extra = Set(fields.keys).subtracting(allowed).sorted().first { throw invalid("\(path).\(extra) not allowed for \(operation).") }
+    }
+
+    private static func invalid(_ message: String) -> MCLError { MCLError(code: .invalidRequest, message: message) }
+
+    private static func webURL(_ value: JSONValue?) throws {
+        guard let string = value?.stringValue else { return }
+        guard let parts = URLComponents(string: string), ["http", "https"].contains(parts.scheme?.lowercased()),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil else { throw invalid("url must be an HTTP(S) web URL.") }
+    }
+
+    private static func rectangle(_ value: JSONValue?, _ path: String, signedOrigin: Bool = false) throws {
+        guard let coords = value?.arrayValue else { return }
+        guard coords.count == 4 else { throw invalid("\(path) needs [x,y,width,height].") }
+        for (index, coord) in coords.enumerated() {
+            try bound(coord, (index > 1 ? 1 : (signedOrigin ? Int(Int32.min) : 0))...Int(Int32.max), path)
+        }
+    }
+
+    private static func bound(_ value: JSONValue?, _ range: ClosedRange<Int>, _ path: String) throws {
+        guard let value else { return }
+        guard let number = exactInteger(value), range.contains(number) else { throw invalid("\(path) outside \(range).") }
+    }
+
+    private static func exactInteger(_ value: JSONValue) -> Int? {
+        switch value { case .int(let number): Int(exactly: number); case .double(let number): Int(exactly: number); default: nil }
+    }
+
+    private static func check(_ value: JSONValue, schema: JSONValue, path: String, key: String = "", definitions: Fields) throws {
+        if let ref = schema["$ref"]?.stringValue, ref.hasPrefix("#/$defs/"), let target = definitions[String(ref.dropFirst(8))] {
+            try check(value, schema: target, path: path, key: key, definitions: definitions); return
+        }
+        if let alternatives = schema["oneOf"]?.arrayValue {
+            guard let branch = alternatives.first(where: { ($0["type"] == .string("array")) == (value.arrayValue != nil) }) else { throw invalid("Invalid \(path).") }
+            try check(value, schema: branch, path: path, key: key, definitions: definitions); return
+        }
+        if let values = schema["enum"]?.arrayValue {
+            guard values.contains(value) else { throw invalid("Invalid \(path).") }; return
+        }
+        let types = schema["type"]?.arrayValue?.compactMap(\.stringValue) ?? [schema["type"]?.stringValue ?? ""]
+        let fits: Bool
+        switch value {
+        case .string(let string):
+            fits = types.contains("string")
+            guard string.utf8.count <= 16_384,
+                  !string.isEmpty || ["text", "value", "prefix", "suffix", "label"].contains(key) else { throw invalid("Invalid length for \(path).") }
+        case .int, .double:
+            fits = (types.contains("integer") && exactInteger(value) != nil) || (types.contains("number") && value.doubleValue?.isFinite == true)
+        case .bool: fits = types.contains("boolean")
+        case .object(let fields):
+            fits = types.contains("object")
+            if fits {
+                let properties = schema["properties"]?.objectValue ?? [:]
+                for field in schema["required"]?.arrayValue?.compactMap(\.stringValue) ?? [] where fields[field] == nil { throw invalid("Missing \(path).\(field).") }
+                for (field, child) in fields {
+                    guard let shape = properties[field] else { throw invalid("Unknown field in \(path): \(field.prefix(80)).") }
+                    try check(child, schema: shape, path: "\(path).\(field)", key: field, definitions: definitions)
+                }
+            }
+        case .array(let items):
+            fits = types.contains("array")
+            if fits, let shape = schema["items"] {
+                let min = schema["minItems"]?.intValue ?? 0, max = schema["maxItems"]?.intValue ?? 64
+                guard (min...max).contains(items.count) else { throw invalid("\(path) needs \(min)...\(max) items.") }
+                for (index, child) in items.enumerated() { try check(child, schema: shape, path: "\(path)[\(index)]", definitions: definitions) }
+            }
+        case .null: fits = false
+        }
+        guard fits else { throw invalid("Wrong type for \(path).") }
+    }
+}
+

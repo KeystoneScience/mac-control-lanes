@@ -1,0 +1,325 @@
+import Foundation
+import MCLContracts
+
+public actor CompactBrowserEngine: BrowserEngineProtocol {
+    public typealias OpenSession = @Sendable (SessionContext) async throws -> any BrowserBackendSessionProtocol
+
+    private struct Scope: Hashable {
+        let client: String, lane: String
+        let generation: UInt64
+        init(_ context: SessionContext) { client = context.clientID; lane = context.laneID; generation = context.generation }
+    }
+
+    private final class Session {
+        let backend: any BrowserBackendSessionProtocol
+        let namespace = UUID().uuidString
+        var views: [String: TabViewState] = [:]
+        var selected: String?
+        init(_ backend: any BrowserBackendSessionProtocol) { self.backend = backend }
+
+        func refresh(isolation: isolated (any Actor)? = #isolation) async throws -> [BrowserBackendTab] {
+            let tabs = try await backend.tabs().filter { webOwned($0.provenance) || $0.provenance == .borrowed }
+            let ids = Set(tabs.map(\.id))
+            guard ids.count == tabs.count else { throw failure(.securityUnverified) }
+            views = views.filter { ids.contains($0.key) }
+            for tab in tabs where views[tab.id]?.generation != tab.documentGeneration {
+                views[tab.id] = TabViewState(generation: tab.documentGeneration, handle: views[tab.id]?.handle ?? "t-" + UUID().uuidString)
+            }
+            if selected == nil || !ids.contains(selected!) { selected = tabs.first?.id }
+            return tabs
+        }
+
+        func tab(_ args: Arguments, isolation: isolated (any Actor)? = #isolation) async throws -> BrowserBackendTab {
+            let tabs = try await refresh()
+            if let handle = args["tab"] {
+                guard let value = handle.stringValue, let match = tabs.first(where: { views[$0.id]?.handle == value }) else { throw failure(.foreignContextDenied) }
+                return match
+            }
+            guard let chosen = tabs.first(where: { $0.id == selected }) else { throw failure(.notApplicable) }
+            return chosen
+        }
+
+        func assertCurrent(_ tab: BrowserBackendTab, isolation: isolated (any Actor)? = #isolation) async throws {
+            guard let current = try await refresh().first(where: { $0.id == tab.id }),
+                  current.documentGeneration == tab.documentGeneration, current.provenance == tab.provenance,
+                  current.url == tab.url, ordinaryURL(current.url) != nil else { throw failure(.staleRef) }
+        }
+    }
+
+    private let projector: any SemanticProjectorProtocol
+    private let open: OpenSession
+    private let authReader: ChromeProfileAuthReader
+    private var sessions: [Scope: Session] = [:]
+    private var busy: Set<String> = []
+
+    public init(projector: any SemanticProjectorProtocol, authReader: ChromeProfileAuthReader = .init(profiles: []), openSession: @escaping OpenSession) {
+        self.projector = projector; self.authReader = authReader; open = openSession
+    }
+
+    public func handleBrowserTool(name: String, arguments args: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
+        guard [.chrome, .chromeHeadless, .unified].contains(context.laneKind) else { return .error(failure(.foreignContextDenied)) }
+        guard busy.insert(context.clientID).inserted else { return .error(failure(.busy)) }
+        defer { busy.remove(context.clientID) }
+        do {
+            if name == "chrome_profile_auth_status" {
+                guard context.laneKind != .chromeHeadless else { throw failure(.permissionDenied) }
+                guard let site = args["site"]?.stringValue else { throw failure(.invalidRequest) }
+                let profiles = try args["profiles"].map { json -> [String] in
+                    guard let list = json.arrayValue, list.allSatisfy({ $0.stringValue != nil }) else { throw failure(.invalidRequest) }
+                    return list.compactMap(\.stringValue)
+                }
+                let reader = authReader
+                return wire(try await Task.detached { try reader.report(site: site, selecting: profiles) }.value)
+            }
+            let scope = Scope(context)
+            if name == "browser_close" { return await close(scopes: [scope], explicit: true) }
+            guard ["browser_tabs", "browser_navigate", "browser_snapshot", "browser_find", "browser_act", "browser_evaluate", "browser_screenshot"].contains(name) else { throw failure(.unknownTool) }
+            let session: Session
+            if let active = sessions[scope] { session = active }
+            else { session = Session(try await open(context)); sessions[scope] = session }
+            if name == "browser_tabs" { return try await tabs(args, session) }
+            let tab = try await session.tab(args)
+            if name == "browser_navigate" {
+                guard ordinaryURL(tab.url) != nil || (webOwned(tab.provenance) && tab.url == "about:blank") else { throw failure(.privilegedFrameDenied) }
+                return try await navigate(args, tab, session)
+            }
+            guard ordinaryURL(tab.url) != nil else { throw failure(.privilegedFrameDenied) }
+            switch name {
+            case "browser_snapshot", "browser_find": return try await observe(name, args, tab, session, context)
+            case "browser_act": return try await act(args, tab, session)
+            case "browser_screenshot":
+                let binding = try args["ref"].map { try resolve($0, tab, session) }
+                if let binding { try await session.backend.validate(binding: binding, action: nil) }
+                let raster = try await session.backend.captureViewport(tab: tab, clip: binding)
+                try await session.assertCurrent(tab)
+                guard !raster.png.isEmpty, raster.png.count <= MCLConstants.maxInlineImageBytes, raster.width > 0, raster.height > 0 else { throw failure(.unsupported) }
+                let hash = raster.pixelSHA256.map { String(format: "%02x", $0) }.joined(), handle = session.views[tab.id]!.handle
+                let receipt = RasterReceipt(hash: hash, width: raster.width, height: raster.height, crop: raster.cropOrigin, imageID: "img-" + String(hash.prefix(20)))
+                let samePixels = session.views[tab.id]?.image == receipt && args["force"] != .bool(true)
+                let payload = ImagePayload(imageID: receipt.imageID, sha256: hash, mimeType: "image/png", width: raster.width, height: raster.height, cropOrigin: raster.cropOrigin, dataBase64: raster.png.base64EncodedString())
+                let reply = await projector.deduplicateImage(clientID: session.namespace + "/\(tab.documentGeneration)", targetHandle: handle, payload: payload, force: args["force"]?.boolValue == true)
+                try await session.assertCurrent(tab)
+                let same = reply.sameImage || samePixels
+                guard same || reply.dataBase64 != nil else { throw failure(.outcomeUnknown) }
+                var blocks: [MCPContentBlock] = [.text(same ? "same_image" : receipt.imageID)]
+                if !same, let bytes = reply.dataBase64 { blocks.append(.image(dataBase64: bytes, mimeType: reply.mimeType)) }
+                session.views[tab.id]?.image = receipt
+                return MCPCallResult(content: blocks, structuredContent: .object(["same_image": .bool(same), "image": .string(receipt.imageID)]))
+            case "browser_evaluate":
+                guard webOwned(tab.provenance), tab.evaluationAllowed else { throw failure(.permissionDenied) }
+                guard let expression = (args["expression"] ?? args["function"])?.stringValue, !expression.isEmpty, expression.utf8.count <= 16384 else { throw failure(.invalidRequest) }
+                let timeout = integer(args["timeout_ms"]) ?? 2000
+                guard (1...5000).contains(timeout) else { throw failure(.invalidRequest) }
+                let backend = session.backend
+                let result = try await EvaluationDeadline().run(timeoutMS: timeout) {
+                    try await backend.evaluateValue(tab: tab, expression: expression, timeoutMS: timeout, maxBytes: 16384)
+                }
+                try await session.assertCurrent(tab)
+                guard try JSONEncoder().encode(result).count <= 16384 else { throw failure(.unsupported) }
+                return wire(["value": result])
+            default: throw failure(.unknownTool)
+            }
+        } catch let error as MCLError { return .error(failure(error.code)) }
+        catch { return .error(failure(.brokerUnavailable)) }
+    }
+
+    private func tabs(_ args: Arguments, _ session: Session) async throws -> MCPCallResult {
+        switch args["action"]?.stringValue ?? "list" {
+        case "list":
+            let tabs = try await session.refresh()
+            return wire(["url_scope": .string("origin_only"), "tabs": .array(tabs.map { tab in .object(["tab": .string(session.views[tab.id]!.handle), "provenance": .string(tab.provenance.rawValue), "title": .string(String(tab.title.prefix(256))), "url": .string(originOnly(tab.url)), "selected": .bool(tab.id == session.selected)]) })])
+        case "new":
+            let url = try args["url"].map { guard let value = $0.stringValue, let url = ordinaryURL(value) else { throw failure(.invalidRequest) }; return url }
+            let tab = try await session.backend.createTab(url: url)
+            guard tab.provenance == .created, try await session.refresh().contains(where: { $0.id == tab.id && $0.provenance == .created }) else { throw failure(.securityUnverified) }
+            session.selected = tab.id
+            return wire(["tab": .string(session.views[tab.id]!.handle)])
+        case "select", "close":
+            guard args["tab"] != nil else { throw failure(.invalidRequest) }
+            let tab = try await session.tab(args)
+            let handle = session.views[tab.id]!.handle
+            if args["action"] == .string("select") { session.selected = tab.id; return wire(["selected": .string(handle)]) }
+            guard webOwned(tab.provenance) else { throw failure(.borrowedTabCloseDenied) }
+            try await session.backend.closeCreatedTab(id: tab.id)
+            session.views.removeValue(forKey: tab.id)
+            return wire(["closed": .string(handle)])
+        default: throw failure(.invalidRequest)
+        }
+    }
+
+    private func navigate(_ args: Arguments, _ tab: BrowserBackendTab, _ session: Session) async throws -> MCPCallResult {
+        let navigation: BrowserNavigation
+        if args["url"] != nil && args["action"] != nil { throw failure(.invalidRequest) }
+        switch args["action"]?.stringValue ?? "url" {
+        case "url", "navigate", "goto": guard let raw = args["url"]?.stringValue, let url = ordinaryURL(raw) else { throw failure(.invalidRequest) }; navigation = .url(url)
+        case "back": navigation = .back
+        case "forward": navigation = .forward
+        case "reload": navigation = .reload
+        default: throw failure(.invalidRequest)
+        }
+        let handle = session.views[tab.id]!.handle
+        defer { session.views[tab.id] = TabViewState(generation: tab.documentGeneration, handle: handle) }
+        let outcome = try await session.backend.navigate(tab: tab, to: navigation)
+        return wire(["status": .string(outcome.rawValue)], error: outcome == .failed || outcome == .timedOut)
+    }
+
+    private func resolve(_ value: JSONValue?, _ tab: BrowserBackendTab, _ session: Session) throws -> BrowserNodeBinding {
+        guard let ref = value?.stringValue, let binding = session.views[tab.id]?.bindings[ref], binding.documentGeneration == tab.documentGeneration else { throw failure(.staleRef) }
+        return binding
+    }
+
+    private func observe(_ name: String, _ args: Arguments, _ tab: BrowserBackendTab, _ session: Session, _ context: SessionContext) async throws -> MCPCallResult {
+        for key in ["root", "within", "cursor", "since"] where args[key] != nil && args[key]?.stringValue == nil { throw failure(.invalidRequest) }
+        if args["depth"] != nil, integer(args["depth"]) == nil { throw failure(.invalidRequest) }
+        let tree = try await session.backend.accessibilityTree(tab: tab)
+        try await session.assertCurrent(tab)
+        var state = session.views[tab.id]!
+        let snapshot = try BrowserAccessibility.convert(tree: tree, tab: tab, lane: context.laneID, state: &state)
+        session.views[tab.id] = state
+        let root = (args["root"] ?? args["within"])?.stringValue, depth = integer(args["depth"])
+        guard depth == nil || (0...128).contains(depth!) else { throw failure(.invalidRequest) }
+        let nodes = try BrowserAccessibility.scoped(snapshot, root: root, depth: depth)
+        let cursor = args["cursor"]?.stringValue
+        if name == "browser_find" {
+            let text = (args["text"] ?? args["name"] ?? args["query"])?.stringValue, role = args["role"]?.stringValue
+            guard text?.isEmpty == false || role?.isEmpty == false, (text?.utf8.count ?? 0) <= 2048 else { throw failure(.invalidRequest) }
+            let limit = integer(args["limit"]) ?? 8
+            guard (1...20).contains(limit) else { throw failure(.invalidRequest) }
+            let previous = cursor.flatMap { state.findCursors[$0] }
+            if cursor != nil { guard let previous, previous.revision == snapshot.revision, previous.root == root, previous.text == text, previous.role == role, previous.limit == limit else { throw failure(.staleRef) } }
+            let query = FindQuery(text: text, role: role, withinRef: root, limit: limit, cursor: previous?.cursor)
+            let scoped = SemanticSnapshot(laneAlias: context.laneID, targetHandle: state.handle, revision: snapshot.revision, generation: state.generation,
+                                          complete: snapshot.complete, truncatedBy: snapshot.truncatedBy, nodes: BrowserAccessibility.page(nodes))
+            let result = await projector.find(snapshot: scoped, query: query)
+            try await session.assertCurrent(tab)
+            var fields: Arguments = ["receipt": .string(result.receipt), "coverage": .string(result.coverage), "matches": .array(result.matches.prefix(limit).map { .object(["ref": .string($0.node.ref), "role": .string($0.node.role), "label": .string($0.node.label ?? ""), "ancestor": .string(String(($0.ancestorContext ?? "").prefix(256)))]) })]
+            if let next = result.cursor {
+                let token = UUID().uuidString
+                if state.findCursors.count >= 64 { state.findCursors.removeAll() }
+                state.findCursors[token] = SearchPosition(revision: snapshot.revision, root: root, text: text, role: role, limit: limit, cursor: next)
+                fields["cursor"] = .string(token)
+            }
+            session.views[tab.id] = state
+            return wire(fields)
+        }
+        var offset = 0
+        if let cursor {
+            guard let page = state.cursors[cursor], page.revision == snapshot.revision, page.root == root, page.depth == depth else { throw failure(.staleRef) }
+            offset = page.offset
+        }
+        var size = cursor == nil ? 80 : 8
+        var page: [SemanticNode], hasMore: Bool, result: ProjectedView
+        while true {
+            page = BrowserAccessibility.page(Array(nodes.dropFirst(offset).prefix(size)))
+            hasMore = offset + page.count < nodes.count
+            let scoped = SemanticSnapshot(laneAlias: context.laneID, targetHandle: state.handle, revision: snapshot.revision, generation: state.generation,
+                                          complete: snapshot.complete && !hasMore, truncatedBy: hasMore ? "page" : snapshot.truncatedBy, nodes: page)
+            let scopeID = "\(session.namespace)/\(state.handle)/\(root ?? "-")/\(depth ?? -1)/\(offset)/\(size)"
+            result = await projector.project(snapshot: scoped, clientID: scopeID, sinceReceipt: args["since"]?.stringValue,
+                        budget: ProjectionBudget(maxRecords: 80, maxEstimatedTokens: 2048, listCollapseThreshold: cursor == nil ? 12 : 81))
+            if cursor == nil || result.omittedCount == 0 { break }
+            guard page.count > 1 else { throw failure(.unsupported) }
+            size = max(1, page.count / 2)
+        }
+        try await session.assertCurrent(tab)
+        var fields: Arguments = ["receipt": .string(result.receipt), "mode": .string(result.mode), "text": .string(result.compactText), "omitted": .int(Int64(result.omittedCount + nodes.count - offset - page.count)), "complete": .bool(result.complete && !hasMore)]
+        if hasMore || (cursor == nil && result.omittedCount > 0 && !page.isEmpty) {
+            let next = cursor == nil && result.omittedCount > 0 ? 0 : offset + page.count
+            let token = UUID().uuidString
+            if state.cursors.count >= 64 { state.cursors.removeAll() }
+            state.cursors[token] = PagePosition(revision: snapshot.revision, root: root, depth: depth, offset: next)
+            fields["cursor"] = .string(token)
+        }
+        session.views[tab.id] = state
+        return wire(fields)
+    }
+
+    public func closeSession(clientID: String, explicit: Bool) async -> MCPCallResult {
+        guard busy.insert(clientID).inserted else { return .error(failure(.busy)) }
+        defer { busy.remove(clientID) }
+        return await close(scopes: sessions.keys.filter { $0.client == clientID }, explicit: explicit)
+    }
+
+    private func close(scopes: [Scope], explicit: Bool) async -> MCPCallResult {
+        var attempted = 0, closed = 0, failed = 0, released = 0
+        for scope in scopes {
+            guard let session = sessions[scope] else { continue }
+            do {
+                for tab in try await session.refresh() {
+                    do {
+                        if explicit && webOwned(tab.provenance) { attempted += 1; try await session.backend.closeCreatedTab(id: tab.id); closed += 1 }
+                        else { try await session.backend.releaseTab(id: tab.id); if tab.provenance == .borrowed { released += 1 } }
+                    } catch { failed += 1 }
+                }
+            } catch { failed += 1 }
+            do { try await session.backend.detachSession() } catch { failed += 1 }
+            sessions.removeValue(forKey: scope)
+        }
+        return wire(["attempted": .int(Int64(attempted)), "closed": .int(Int64(closed)), "failed": .int(Int64(failed)), "sharedReleased": .int(Int64(released))], error: failed > 0)
+    }
+}
+
+extension CompactBrowserEngine {
+    private func nodeAction(_ args: Arguments, fill: Bool) throws -> BrowserNodeAction {
+        let verb = (args["action"] ?? args["kind"] ?? args["type"])?.stringValue ?? (fill ? "type" : "")
+        switch verb {
+        case "click" where !fill: return .click
+        case "hover" where !fill: return .hover
+        case "press" where !fill:
+            guard let key = args["key"]?.stringValue, !key.isEmpty, key.utf8.count <= 128 else { throw failure(.invalidRequest) }
+            return .press(key)
+        case "type", "textbox":
+            guard let text = (args["text"] ?? args["value"])?.stringValue, text.utf8.count <= 65536 else { throw failure(.invalidRequest) }
+            return .type(text)
+        case "check", "checkbox":
+            let value = args["checked"] ?? args["value"] ?? .bool(true)
+            guard let checked = value.boolValue else { throw failure(.invalidRequest) }
+            return .check(checked)
+        case "select", "combobox":
+            let value = args["values"] ?? args["value"]
+            let array = value?.arrayValue ?? value.map { [$0] } ?? []
+            guard !array.isEmpty, array.count <= 64, array.allSatisfy({ ($0.stringValue?.utf8.count ?? Int.max) <= 4096 }) else { throw failure(.invalidRequest) }
+            return .select(array.compactMap(\.stringValue))
+        default: throw failure(.invalidRequest)
+        }
+    }
+
+    private func act(_ args: Arguments, _ tab: BrowserBackendTab, _ session: Session) async throws -> MCPCallResult {
+        let fill = (args["action"] ?? args["kind"]) == .string("fill_form")
+        let fields = fill ? args["fields"]?.arrayValue : [.object(args)]
+        guard let fields, (1...64).contains(fields.count), args["submit"] == nil || args["submit"] == .bool(false) else { throw failure(.invalidRequest) }
+        var statuses = Array(repeating: "not_attempted", count: fields.count)
+        var code: MCLErrorCode?
+        var prepared: [(BrowserNodeBinding, BrowserNodeAction)] = []
+        for (index, field) in fields.enumerated() {
+            do {
+                guard let row = field.objectValue, row["submit"] == nil || row["submit"] == .bool(false) else { throw failure(.invalidRequest) }
+                let binding = try resolve(row["ref"], tab, session), action = try nodeAction(row, fill: fill)
+                try await session.backend.validate(binding: binding, action: action)
+                prepared.append((binding, action))
+            } catch { statuses[index] = "failed"; code = (error as? MCLError)?.code ?? .securityUnverified; break }
+        }
+        if code == nil {
+            for (index, step) in prepared.enumerated() {
+                do {
+                    try await session.assertCurrent(tab)
+                    try await session.backend.validate(binding: step.0, action: step.1)
+                } catch { statuses[index] = "failed"; code = (error as? MCLError)?.code ?? .staleRef; break }
+                let outcome: BrowserWriteOutcome
+                do { outcome = try await session.backend.perform(binding: step.0, action: step.1) }
+                catch let error as MCLError where [.staleRef, .foreignContextDenied, .permissionDenied, .privilegedFrameDenied].contains(error.code) {
+                    statuses[index] = "failed"; code = error.code; break
+                } catch { statuses[index] = "unknown"; code = .outcomeUnknown; break }
+                statuses[index] = outcome.rawValue
+                guard outcome == .ok else { code = outcome == .unknown ? .outcomeUnknown : .notApplicable; break }
+                if fill {
+                    do { try await session.assertCurrent(tab) }
+                    catch { code = .staleRef; break }
+                }
+            }
+        }
+        var result: Arguments = fill ? ["fields": .array(statuses.enumerated().map { .object(["index": .int(Int64($0.offset)), "status": .string($0.element)]) })] : ["status": .string(statuses[0])]
+        if let code { result["error"] = .string(code.rawValue) }
+        return wire(result, error: code != nil)
+    }
+}

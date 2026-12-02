@@ -1,0 +1,147 @@
+name: macOS signed draft
+on:
+  push:
+    tags: ['v*']
+permissions: {}
+concurrency:
+  group: mac-control-lanes-stable-release
+  cancel-in-progress: false
+jobs:
+  tests:
+    permissions: {contents: read}
+    uses: ./.github/workflows/ci-v2.yml
+  candidate:
+    needs: tests
+    runs-on: macos-15
+    timeout-minutes: 100
+    environment: apple-signing
+    permissions: {contents: read}
+    defaults:
+      run: {shell: bash}
+    env:
+      TEAM_ID: ${{ vars.TEAM_ID }}
+      SIGNING_IDENTITY: ${{ vars.DEV_ID_CERT_SHA1 }}
+      DEVELOPER_DIR: ${{ vars.XCODE_DEVELOPER_DIR }}
+      XCODE_BUILD: ${{ vars.XCODE_BUILD }}
+      MANIFEST_PUBLIC_KEY_SHA256: ${{ vars.MANIFEST_PUBLIC_KEY_SHA256 }}
+      RELEASE_ARCH: arm64
+      WITH_VM: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Validate protected source and pinned toolchain
+        env:
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          [[ "$REF_PROTECTED" == true && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $(git rev-parse HEAD) == "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          [[ $(uname -m) == "$RELEASE_ARCH" && -d ${DEVELOPER_DIR:?} ]]
+          [[ $(xcodebuild -version | awk '/^Build version /{print $3}') == "${XCODE_BUILD:?}" ]]
+          [[ $SIGNING_IDENTITY =~ ^[A-Fa-f0-9]{40}$ && $TEAM_ID =~ ^[A-Z0-9]{10}$ ]]
+          ./scripts/v2/verify-metadata.sh --key-only
+      - name: Developer ID sign in disposable runner keychain
+        env:
+          IDENTITY_P12: ${{ secrets.DEV_ID_P12_B64 }}
+          IDENTITY_PASSWORD: ${{ secrets.DEV_ID_P12_PASSWORD }}
+        run: |
+          set -euo pipefail; umask 077
+          [[ ${RUNNER_ENVIRONMENT:?} == github-hosted ]]
+          kc="$RUNNER_TEMP/mcl-signing.keychain-db"; p12="$RUNNER_TEMP/identity.p12"
+          [[ ! -e $kc && ! -e $p12 ]]
+          trap 'rm -f "$p12"; security delete-keychain "$kc" >/dev/null 2>&1 || true' EXIT
+          printf '%s' "${IDENTITY_P12:?}" | /usr/bin/base64 -D > "$p12"
+          pw=$(/usr/bin/openssl rand -hex 32)
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          security import "$p12" -k "$kc" -P "${IDENTITY_PASSWORD:?}" -x -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" >/dev/null
+          rm -f "$p12"; unset pw IDENTITY_P12 IDENTITY_PASSWORD
+          umask 022
+          VERSION="${GITHUB_REF_NAME#v}" SIGNING_KEYCHAIN="$kc" ./build.sh release "$RUNNER_TEMP/mcl-build"
+      - name: Smoke and verify previous shipping identity in both directions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIRST_V2_TAG: ${{ vars.FIRST_V2_TAG }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/mcl-build/code-evidence"; mkdir "$evidence"
+          app="$RUNNER_TEMP/mcl-build/MacControlLanes.app"
+          ./scripts/v2/smoke.sh "$RUNNER_TEMP/mcl-build"
+          ./scripts/v2/check-previous.sh "$app" | tee "$evidence/compatibility.txt"
+          xcodebuild -version > "$evidence/toolchain.txt"
+          cp "$RUNNER_TEMP/mcl-build/manifest.json" "$evidence/manifest.json"
+          for item in "$app" "$app"/Contents/Helpers/*; do
+            /usr/bin/codesign --display --arch "$RELEASE_ARCH" -r "$evidence/${item##*/}.dr" "$item"
+          done
+      - name: Submit, staple, and verify the final archive
+        env:
+          TEAM_KEY: ${{ secrets.ASC_TEAM_KEY_P8_B64 }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail; umask 077
+          key="$RUNNER_TEMP/team-notary.p8"; trap 'rm -f "$key"' EXIT
+          printf '%s' "${TEAM_KEY:?}" | /usr/bin/base64 -D > "$key"; unset TEAM_KEY
+          ASC_KEY_FILE="$key" ./scripts/v2/notarize.sh "$RUNNER_TEMP/mcl-build"
+      - name: Retain public code identity and notary evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-evidence
+          path: |
+            ${{ runner.temp }}/mcl-build/code-evidence/
+            ${{ runner.temp }}/mcl-build/notary-evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Sign exact manifest bytes with separate release metadata key
+        env:
+          MANIFEST_KEY: ${{ secrets.MANIFEST_RSA_KEY_B64 }}
+        run: |
+          set -euo pipefail; umask 077
+          key="$RUNNER_TEMP/metadata-private.pem"; trap 'rm -f "$key"' EXIT
+          printf '%s' "${MANIFEST_KEY:?}" | /usr/bin/base64 -D > "$key"; unset MANIFEST_KEY
+          dist="$RUNNER_TEMP/mcl-build/dist"
+          /usr/bin/openssl dgst -sha256 -sign "$key" -out "$dist/release.json.sig" "$dist/release.json"
+          rm -f "$key"
+          ./scripts/v2/verify-metadata.sh "$dist" "$GITHUB_REF_NAME" "$(git rev-parse HEAD)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signed-release
+          path: ${{ runner.temp }}/mcl-build/dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  draft:
+    needs: candidate
+    runs-on: macos-15
+    timeout-minutes: 20
+    environment: publish-stable
+    permissions: {contents: write}
+    env:
+      TEAM_ID: ${{ vars.TEAM_ID }}
+      MANIFEST_PUBLIC_KEY_SHA256: ${{ vars.MANIFEST_PUBLIC_KEY_SHA256 }}
+      RELEASE_ARCH: arm64
+      WITH_VM: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: signed-release
+          path: ${{ runner.temp }}/signed-release
+      - name: Independently verify exact bytes and create draft only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD); dist="$RUNNER_TEMP/signed-release"
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha) == "$commit" ]]
+          ./scripts/v2/check-archive.sh "$dist" "$GITHUB_REF_NAME" "$commit" "$RUNNER_TEMP/final-unpack"
+          [[ $(jq -er .build "$dist/release.json") == "$(cat packaging/BUILD_NUMBER)" ]]
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<<"$existing"; then echo 'Refusing to overwrite an existing release/draft.' >&2; exit 1; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes "$dist"/*
