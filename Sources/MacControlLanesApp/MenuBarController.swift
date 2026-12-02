@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import MCLContracts
 import Observation
 import ServiceManagement
@@ -97,10 +99,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func showPermissions() {
-        onboarding.showWindow(nil)
-        onboarding.update(runtime.state.snapshot().permissions)
-        onboarding.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        onboarding.present(permissions: runtime.state.snapshot().permissions)
         pollWhileVisible()
     }
 
@@ -254,60 +253,112 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 @MainActor
 private final class PermissionsWindowController: NSWindowController {
     private var statuses: [NSTextField] = []
-    var windowIfLoaded: NSWindow? { isWindowLoaded ? window : nil }
-    init() { super.init(window: nil) }
+    var windowIfLoaded: NSWindow? { window }
+
+    init() {
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 330), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.title = "MacControlLanes — Permissions & Onboarding"
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.moveToActiveSpace]
+        super.init(window: panel)
+        buildContent(in: panel)
+    }
+
     required init?(coder: NSCoder) { nil }
 
-    override func loadWindow() {
-        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 280), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        panel.title = "Permissions & Onboarding"
-        panel.isReleasedWhenClosed = false
+    private func buildContent(in panel: NSWindow) {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let intro = NSTextField(wrappingLabelWithString: "Grant only what your tasks need. These checks do not request access. Automation is authorized separately for each target app.")
-        intro.preferredMaxLayoutWidth = 510
+        let intro = NSTextField(wrappingLabelWithString: "Grant only what your tasks need. Clicking Request registers MacControlLanes in System Settings and opens the matching privacy pane. Automation is authorized separately for each target app.")
+        intro.preferredMaxLayoutWidth = 550
         stack.addArrangedSubview(intro)
-        let rows = [("Accessibility", "Privacy_Accessibility"), ("Event Posting", "Privacy_Accessibility"),
-                    ("Screen Recording", "Privacy_ScreenCapture"), ("Automation", "Privacy_Automation")]
-        for (title, pane) in rows {
+        let rows: [(String, String, String)] = [
+            ("Accessibility", "Privacy_Accessibility", "accessibility"),
+            ("Event Posting", "Privacy_Accessibility", "event"),
+            ("Screen Recording", "Privacy_ScreenCapture", "screen"),
+            ("Input Monitoring", "Privacy_ListenEvent", "listen"),
+            ("Automation", "Privacy_Automation", "automation"),
+        ]
+        for (title, pane, kind) in rows {
             let label = NSTextField(labelWithString: title)
-            label.widthAnchor.constraint(equalToConstant: 125).isActive = true
+            label.widthAnchor.constraint(equalToConstant: 130).isActive = true
             let status = NSTextField(labelWithString: "Not checked")
             status.textColor = .secondaryLabelColor
-            status.widthAnchor.constraint(equalToConstant: 140).isActive = true
+            status.widthAnchor.constraint(equalToConstant: 130).isActive = true
             statuses.append(status)
-            let button = NSButton(title: "Open System Settings", target: self, action: #selector(openSettings(_:)))
-            button.identifier = NSUserInterfaceItemIdentifier(pane)
+            let button = NSButton(title: kind == "automation" ? "Open Settings" : "Request & Open Settings", target: self, action: #selector(openSettings(_:)))
+            button.identifier = NSUserInterfaceItemIdentifier("\(kind)|\(pane)")
             button.setAccessibilityLabel("Open System Settings for \(title)")
             let row = NSStackView(views: [label, status, button]); row.spacing = 10
             stack.addArrangedSubview(row)
         }
         if let content = panel.contentView {
             content.addSubview(stack)
-            NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 22),
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 22),
                 stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
-                stack.centerYAnchor.constraint(equalTo: content.centerYAnchor)])
+                stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            ])
         }
-        panel.center()
-        window = panel
+    }
+
+    func present(permissions: PermissionSnapshot) {
+        update(permissions)
+        guard let panel = window else { return }
+        let pointer = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main ?? NSScreen.screens.first
+        if let frame = screen?.visibleFrame {
+            let origin = NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height / 2)
+            panel.setFrameOrigin(origin)
+        } else {
+            panel.center()
+        }
+        NSApp.activate()
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
     }
 
     func update(_ permissions: PermissionSnapshot) {
-        for (index, grant) in [permissions.accessibility, permissions.eventSynthesis, permissions.screenRecording, permissions.automation].enumerated() where statuses.indices.contains(index) {
+        let listen: PermissionGrant = CGPreflightListenEventAccess() ? .granted : .denied
+        for (index, grant) in [permissions.accessibility, permissions.eventSynthesis, permissions.screenRecording, listen, permissions.automation].enumerated() where statuses.indices.contains(index) {
             switch grant {
-            case .granted: statuses[index].stringValue = "Granted"
-            case .denied: statuses[index].stringValue = "Not granted"
-            case .unsupported: statuses[index].stringValue = "Unsupported"
-            case .unknown: statuses[index].stringValue = index == 3 ? "Per target app" : "Not verified"
+            case .granted:
+                statuses[index].stringValue = "Granted"
+                statuses[index].textColor = .systemGreen
+            case .denied:
+                statuses[index].stringValue = "Not granted"
+                statuses[index].textColor = .secondaryLabelColor
+            case .unsupported:
+                statuses[index].stringValue = "Unsupported"
+                statuses[index].textColor = .secondaryLabelColor
+            case .unknown:
+                statuses[index].stringValue = index == 4 ? "Per target app" : "Not verified"
+                statuses[index].textColor = .secondaryLabelColor
             }
         }
     }
 
     @objc private func openSettings(_ button: NSButton) {
-        guard let pane = button.identifier?.rawValue, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
-        NSWorkspace.shared.open(url)
+        guard let raw = button.identifier?.rawValue else { return }
+        let parts = raw.split(separator: "|", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return }
+        switch parts[0] {
+        case "accessibility":
+            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        case "event":
+            _ = CGRequestPostEventAccess()
+        case "screen":
+            _ = CGRequestScreenCaptureAccess()
+        case "listen":
+            _ = CGRequestListenEventAccess()
+        default: break
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(parts[1])") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }
