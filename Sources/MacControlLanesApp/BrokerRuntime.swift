@@ -93,6 +93,10 @@ final class BrokerState {
     var permissions: PermissionSnapshot { current.permissions }
     var recentActivity: [BrokerActivity] { current.recentActivity }
 
+    var localCLIPaired: Bool {
+        handshakeClients.withLock { $0.local != nil }
+    }
+
     private func update(_ change: (inout BrokerSnapshot) -> Void) {
         withMutation(keyPath: \.current) { storage.withLock { change(&$0) } }
     }

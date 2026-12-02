@@ -84,7 +84,8 @@ import Testing
         #expect(try harness.run(["--self-test"]).json()["ok"] == .bool(true)); #expect(try harness.run(["--help"]).code == 0)
         let long = "/" + String(repeating: "a", count: 109)
         let report = try harness.run(["status", "--json"], env: ["TMPDIR": long]).json(); #expect(report["broker_socket"] == .string("/tmp/mcl-\(geteuid())/broker.sock"))
-        let invalid = try harness.run(["status", "--json"], env: ["TMPDIR": "relative"]).json(); #expect(invalid["state"] == .string("broker_error")); #expect(invalid["broker_socket"] != report["broker_socket"])
+        let relativeTmp = try harness.run(["status", "--json"], env: ["TMPDIR": "relative"]).json(); #expect(relativeTmp["broker_socket"] == report["broker_socket"])
+        let invalid = try harness.run(["status", "--json"], env: ["MCL_STATE_DIR": "relative"]).json(); #expect(invalid["state"] == .string("broker_error")); #expect(invalid["broker_socket"] != report["broker_socket"])
         let tooLong = try harness.run(["mcp", "--lane", "desktop", "--socket", "/" + String(repeating: "é", count: 50)])
         #expect(tooLong.code != 0); #expect(tooLong.out.isEmpty); #expect(tooLong.err.contains("too-long"))
     }

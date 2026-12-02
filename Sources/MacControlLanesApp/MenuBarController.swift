@@ -1,6 +1,4 @@
 import AppKit
-import ApplicationServices
-import CoreGraphics
 import MCLContracts
 import Observation
 import ServiceManagement
@@ -9,43 +7,70 @@ import ServiceManagement
 final class MenuBarController: NSObject, NSMenuDelegate {
     private let runtime: BrokerRuntime
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let menu = NSMenu(title: "MacControlLanes")
+    private let menu = NSMenu(title: "Mac Control Lanes")
+    private let advancedMenu = NSMenu(title: "Advanced")
     private let login: SMAppService
-    private lazy var onboarding = PermissionsWindowController()
-    private let summary = NSMenuItem(), sessions = NSMenuItem(), gui = NSMenuItem(), grants = NSMenuItem(), vm = NSMenuItem()
-    private var pause = NSMenuItem(), pair = NSMenuItem(), pairCLI = NSMenuItem(), revoke = NSMenuItem(), loginItem = NSMenuItem()
+    private let onboarding: PermissionsWindowController
+
+    private let summary = NSMenuItem()
+    private var setupItem = NSMenuItem()
+    private var pause = NSMenuItem()
+    private var loginItem = NSMenuItem()
+
+    // Advanced submenu items (kept out of the main menu so non-technical users see a clean dropdown)
+    private let sessions = NSMenuItem(), gui = NSMenuItem(), grants = NSMenuItem(), vm = NSMenuItem()
+    private var pair = NSMenuItem(), pairCLI = NSMenuItem(), revoke = NSMenuItem()
     private let lockedUseMenu = NSMenu(title: "Locked Use")
     private let lockedUseState = NSMenuItem(), lockedUseToggle = NSMenuItem(), lockedUseRelock = NSMenuItem()
+
     private var loginPending = false
     private var menuOpen = false
     private var refreshTask: Task<Void, Never>?
 
     init(runtime: BrokerRuntime, bundleID: String) {
         self.runtime = runtime
+        self.onboarding = PermissionsWindowController()
         login = SMAppService.agent(plistName: "\(bundleID).login.plist")
         super.init()
         menu.autoenablesItems = false
         menu.delegate = self
-        for line in [summary, sessions, gui, grants, vm] { line.isEnabled = false; menu.addItem(line) }
+        advancedMenu.autoenablesItems = false
+
+        // Clean, non-technical top-level dropdown
+        summary.isEnabled = false
+        menu.addItem(summary)
         menu.addItem(.separator())
-        pause = action("Pause All", #selector(togglePause))
-        _ = action("Permissions & Onboarding…", #selector(showPermissions))
-        pair = action("Pair a Client…", #selector(pairClient))
-        pairCLI = action("Pair Local CLI (lanesctl)…", #selector(pairLocalCLI))
-        revoke = action("Revoke All Paired Clients", #selector(revokeClients))
-        if runtime.lockedUse != nil { installLockedUseMenu() }
+
+        setupItem = action(in: menu, "Setup & Permissions…", #selector(showPermissions), symbol: "checkmark.shield")
+        pause = action(in: menu, "Pause Control", #selector(togglePause), symbol: "pause.circle")
+        loginItem = action(in: menu, "Start at Login", #selector(toggleLogin), symbol: "arrow.clockwise.circle")
+
         menu.addItem(.separator())
-        loginItem = action("Start at Login", #selector(toggleLogin))
-        _ = action("Open Config Folder", #selector(openFolder))
+
+        // Advanced submenu for power users & developers
+        let advancedParent = menu.addItem(withTitle: "Advanced", action: nil, keyEquivalent: "")
+        advancedParent.image = menuImage(symbol: "slider.horizontal.3", description: "Advanced")
+        for line in [sessions, gui, grants, vm] { line.isEnabled = false; advancedMenu.addItem(line) }
+        advancedMenu.addItem(.separator())
+        if runtime.lockedUse != nil { installLockedUseMenu(in: advancedMenu) }
+        pairCLI = action(in: advancedMenu, "Reconnect Local CLI (lanesctl)…", #selector(pairLocalCLI), symbol: "terminal")
+        pair = action(in: advancedMenu, "Pair External Client…", #selector(pairClient), symbol: "person.badge.plus")
+        revoke = action(in: advancedMenu, "Revoke All Paired Clients", #selector(revokeClients), symbol: "person.crop.circle.badge.xmark")
+        advancedMenu.addItem(.separator())
+        _ = action(in: advancedMenu, "Open Config Folder", #selector(openFolder), symbol: "folder")
+        menu.setSubmenu(advancedMenu, for: advancedParent)
+
         menu.addItem(.separator())
-        _ = action("Quit MacControlLanes", #selector(quit), key: "q")
+        _ = action(in: menu, "Quit Mac Control Lanes", #selector(quit), key: "q", symbol: "power")
+
         item.menu = menu
         observeState()
     }
 
-    private func action(_ title: String, _ selector: Selector, key: String = "") -> NSMenuItem {
-        let entry = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
+    private func action(in targetMenu: NSMenu, _ title: String, _ selector: Selector, key: String = "", symbol: String? = nil) -> NSMenuItem {
+        let entry = targetMenu.addItem(withTitle: title, action: selector, keyEquivalent: key)
         entry.target = self
+        if let symbol { entry.image = menuImage(symbol: symbol, description: title) }
         return entry
     }
 
@@ -53,24 +78,66 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let snapshot = withObservationTracking { runtime.state.current } onChange: { [weak self] in
             Task { @MainActor in self?.observeState() }
         }
-        let symbol = snapshot.isPaused ? "pause.circle.fill" : (snapshot.activeSessions > 0 ? "dot.radiowaves.left.and.right" : "rectangle.connected.to.line.below")
-        let description = snapshot.isPaused ? "MacControlLanes paused" : "MacControlLanes active"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
-        image?.isTemplate = true
-        item.button?.image = image
-        item.button?.toolTip = "\(description) · \(snapshot.activeSessions) active sessions"
-        summary.title = description
+        let perms = PermissionRequester.snapshot()
+        let needsSetup = !perms.requiredPermissionsGranted
+        let stateText: String
+        if snapshot.isPaused {
+            stateText = "Paused"
+        } else if needsSetup {
+            let left = perms.requiredRemainingCount
+            stateText = "Setup Needed (\(left) \(left == 1 ? "permission" : "permissions") left)"
+        } else {
+            stateText = "Ready"
+        }
+
+        item.button?.image = statusImage(paused: snapshot.isPaused, needsSetup: needsSetup)
+        item.button?.toolTip = "Mac Control Lanes — \(stateText)"
+
+        summary.title = stateText
+        summary.image = menuImage(
+            symbol: snapshot.isPaused ? "pause.circle.fill" : (needsSetup ? "exclamationmark.triangle" : "checkmark.circle.fill"),
+            description: stateText)
+
+        setupItem.title = needsSetup ? "Finish Setup & Permissions…" : "Permissions…"
+        setupItem.image = menuImage(symbol: needsSetup ? "exclamationmark.shield" : "checkmark.shield", description: setupItem.title)
+
+        pause.title = snapshot.isPaused ? "Resume Control" : "Pause Control"
+        pause.image = menuImage(symbol: snapshot.isPaused ? "play.circle" : "pause.circle", description: pause.title)
+
+        // Advanced diagnostic lines
         sessions.title = "Active sessions: \(snapshot.activeSessions) · Paired clients: \(snapshot.pairedClients)"
-        gui.title = "GUI session: \(snapshot.sessionState.rawValue)"
-        let permissions = snapshot.permissions
-        let count = [permissions.accessibility, permissions.eventSynthesis, permissions.screenRecording].filter { $0 == .granted }.count
-        grants.title = "Permissions: \(count)/3 granted · Automation per app"
-        vm.title = "VM: \(snapshot.vm.rawValue.replacingOccurrences(of: "_", with: " "))"
-        pause.title = snapshot.isPaused ? "Resume" : "Pause All"
+        gui.title = "Desktop session: \(snapshot.sessionState.rawValue)"
+        let count = [snapshot.permissions.accessibility, snapshot.permissions.eventSynthesis, snapshot.permissions.screenRecording].filter { $0 == .granted }.count
+        grants.title = "System grants: \(count)/3"
+        vm.title = "VM lane: \(snapshot.vm.rawValue.replacingOccurrences(of: "_", with: " "))"
+
         pair.isEnabled = !snapshot.isPaused
         pairCLI.isEnabled = !snapshot.isPaused
         revoke.isEnabled = snapshot.pairedClients > 0
-        if onboarding.isWindowLoaded { onboarding.update(permissions) }
+        if onboarding.isWindowLoaded { onboarding.update(snapshot.permissions, localCLIPaired: runtime.state.localCLIPaired) }
+    }
+
+    private func menuImage(symbol: String, description: String) -> NSImage? {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        image?.isTemplate = true
+        return image
+    }
+
+    private func statusImage(paused: Bool, needsSetup: Bool) -> NSImage? {
+        guard let appIcon = NSApp.applicationIconImage?.copy() as? NSImage else {
+            return menuImage(symbol: paused ? "pause.circle.fill" : "cursorarrow.rays", description: "Mac Control Lanes")
+        }
+        let size = NSSize(width: 18, height: 18)
+        let result = NSImage(size: size)
+        result.lockFocus()
+        appIcon.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .sourceOver, fraction: paused ? 0.45 : 1.0)
+        if needsSetup && !paused {
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 12.5, y: 12.5, width: 5, height: 5)).fill()
+        }
+        result.unlockFocus()
+        result.isTemplate = false
+        return result
     }
 
     func menuWillOpen(_ menu: NSMenu) { menuOpen = true; refreshLogin(); refreshLockedUse(); pollWhileVisible() }
@@ -99,15 +166,24 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func showPermissions() {
-        onboarding.present(permissions: runtime.state.snapshot().permissions)
+        onboarding.present(
+            permissions: runtime.state.snapshot().permissions,
+            localCLIPaired: runtime.state.localCLIPaired,
+            onPairCLI: { [weak self] in self?.pairLocalCLI() })
         pollWhileVisible()
+    }
+
+    func presentOnboardingIfNeeded() {
+        guard ProcessInfo.processInfo.environment["MCL_STATE_DIR"] == nil else { return }
+        guard !PermissionRequester.snapshot().requiredPermissionsGranted else { return }
+        showPermissions()
     }
 
     @objc private func pairLocalCLI() {
         let dialog = NSAlert()
-        dialog.messageText = "Authorize lanesctl on this Mac?"
-        dialog.informativeText = "This replaces the local CLI credential and disconnects its previous sessions. Processes running as you can read the credential."
-        dialog.addButton(withTitle: "Cancel"); dialog.addButton(withTitle: "Pair Local CLI")
+        dialog.messageText = "Reconnect local assistant CLI?"
+        dialog.informativeText = "This generates a fresh local credential for lanesctl on this Mac."
+        dialog.addButton(withTitle: "Cancel"); dialog.addButton(withTitle: "Reconnect")
         guard dialog.runModal() == .alertSecondButtonReturn else { return }
         do {
             let path = ProcessInfo.processInfo.environment["MCL_CONFIG_DIR"] ?? NSHomeDirectory() + "/.config/mac-control-lanes"
@@ -118,8 +194,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func pairClient() {
         let confirmation = NSAlert()
-        confirmation.messageText = "Pair a new control client?"
-        confirmation.informativeText = "Anyone with this token can connect as that client. Give it only to a client you trust."
+        confirmation.messageText = "Pair a new external client?"
+        confirmation.informativeText = "Anyone with this token can connect as that client. Share it only with software you trust."
         confirmation.addButton(withTitle: "Cancel")
         confirmation.addButton(withTitle: "Create Token")
         guard confirmation.runModal() == .alertSecondButtonReturn else { return }
@@ -191,6 +267,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             let alert = NSAlert(); alert.messageText = "The config folder could not be opened"; alert.runModal()
         }
     }
+
     @objc private func quit() {
         runtime.lockedUse?.shutdown()
         NSApp.terminate(nil)
@@ -198,8 +275,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     // MARK: Locked Use (opt-in; host broker only)
 
-    private func installLockedUseMenu() {
-        let parent = menu.addItem(withTitle: "Locked Use", action: nil, keyEquivalent: "")
+    private func installLockedUseMenu(in parentMenu: NSMenu) {
+        let parent = parentMenu.addItem(withTitle: "Locked Use", action: nil, keyEquivalent: "")
+        parent.image = menuImage(symbol: "lock.shield", description: "Locked Use")
         lockedUseMenu.autoenablesItems = false
         lockedUseState.isEnabled = false
         lockedUseMenu.addItem(lockedUseState)
@@ -211,7 +289,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             entry.target = self
             lockedUseMenu.addItem(entry)
         }
-        menu.setSubmenu(lockedUseMenu, for: parent)
+        parentMenu.setSubmenu(lockedUseMenu, for: parent)
         refreshLockedUse()
     }
 
@@ -230,15 +308,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let enable = !coordinator.status().enabled
         if enable {
             let alert = NSAlert()
-            alert.messageText = "Allow automation to unlock this Mac while it is locked?"
-            alert.informativeText = "Paired clients will be able to unlock the console briefly behind a privacy curtain. Any keypress or pointer movement relocks immediately and pauses Locked Use until you unlock manually."
+            alert.messageText = "Allow your assistant while your Mac is locked?"
+            alert.informativeText = "Your Mac will stay covered by a privacy screen during automated work. Pressing any key or moving the mouse locks it right away."
             alert.addButton(withTitle: "Cancel"); alert.addButton(withTitle: "Enable Locked Use")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         do { try coordinator.setEnabled(enable) } catch {
             let alert = NSAlert()
             alert.messageText = enable ? "Locked Use could not be enabled" : "Locked Use could not be disabled"
-            alert.informativeText = enable ? "Install it first with sudo lanesctl locked-use install, then try again." : "Check the broker’s Application Support folder, then try again."
+            alert.informativeText = enable ? "Install it first with sudo lanesctl locked-use install, then try again." : "Check the app's Application Support folder, then try again."
             alert.runModal()
         }
         refreshLockedUse()
@@ -247,118 +325,5 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func relockNow() {
         runtime.lockedUse?.relockNow()
         refreshLockedUse()
-    }
-}
-
-@MainActor
-private final class PermissionsWindowController: NSWindowController {
-    private var statuses: [NSTextField] = []
-    var windowIfLoaded: NSWindow? { window }
-
-    init() {
-        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 330), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        panel.title = "MacControlLanes — Permissions & Onboarding"
-        panel.isReleasedWhenClosed = false
-        panel.collectionBehavior = [.moveToActiveSpace]
-        super.init(window: panel)
-        buildContent(in: panel)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    private func buildContent(in panel: NSWindow) {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        let intro = NSTextField(wrappingLabelWithString: "Grant only what your tasks need. Clicking Request registers MacControlLanes in System Settings and opens the matching privacy pane. Automation is authorized separately for each target app.")
-        intro.preferredMaxLayoutWidth = 550
-        stack.addArrangedSubview(intro)
-        let rows: [(String, String, String)] = [
-            ("Accessibility", "Privacy_Accessibility", "accessibility"),
-            ("Event Posting", "Privacy_Accessibility", "event"),
-            ("Screen Recording", "Privacy_ScreenCapture", "screen"),
-            ("Input Monitoring", "Privacy_ListenEvent", "listen"),
-            ("Automation", "Privacy_Automation", "automation"),
-        ]
-        for (title, pane, kind) in rows {
-            let label = NSTextField(labelWithString: title)
-            label.widthAnchor.constraint(equalToConstant: 130).isActive = true
-            let status = NSTextField(labelWithString: "Not checked")
-            status.textColor = .secondaryLabelColor
-            status.widthAnchor.constraint(equalToConstant: 130).isActive = true
-            statuses.append(status)
-            let button = NSButton(title: kind == "automation" ? "Open Settings" : "Request & Open Settings", target: self, action: #selector(openSettings(_:)))
-            button.identifier = NSUserInterfaceItemIdentifier("\(kind)|\(pane)")
-            button.setAccessibilityLabel("Open System Settings for \(title)")
-            let row = NSStackView(views: [label, status, button]); row.spacing = 10
-            stack.addArrangedSubview(row)
-        }
-        if let content = panel.contentView {
-            content.addSubview(stack)
-            NSLayoutConstraint.activate([
-                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 22),
-                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
-                stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
-            ])
-        }
-    }
-
-    func present(permissions: PermissionSnapshot) {
-        update(permissions)
-        guard let panel = window else { return }
-        let pointer = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main ?? NSScreen.screens.first
-        if let frame = screen?.visibleFrame {
-            let origin = NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height / 2)
-            panel.setFrameOrigin(origin)
-        } else {
-            panel.center()
-        }
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
-        panel.orderFrontRegardless()
-    }
-
-    func update(_ permissions: PermissionSnapshot) {
-        let listen: PermissionGrant = CGPreflightListenEventAccess() ? .granted : .denied
-        for (index, grant) in [permissions.accessibility, permissions.eventSynthesis, permissions.screenRecording, listen, permissions.automation].enumerated() where statuses.indices.contains(index) {
-            switch grant {
-            case .granted:
-                statuses[index].stringValue = "Granted"
-                statuses[index].textColor = .systemGreen
-            case .denied:
-                statuses[index].stringValue = "Not granted"
-                statuses[index].textColor = .secondaryLabelColor
-            case .unsupported:
-                statuses[index].stringValue = "Unsupported"
-                statuses[index].textColor = .secondaryLabelColor
-            case .unknown:
-                statuses[index].stringValue = index == 4 ? "Per target app" : "Not verified"
-                statuses[index].textColor = .secondaryLabelColor
-            }
-        }
-    }
-
-    @objc private func openSettings(_ button: NSButton) {
-        guard let raw = button.identifier?.rawValue else { return }
-        let parts = raw.split(separator: "|", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return }
-        switch parts[0] {
-        case "accessibility":
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-        case "event":
-            _ = CGRequestPostEventAccess()
-        case "screen":
-            _ = CGRequestScreenCaptureAccess()
-        case "listen":
-            _ = CGRequestListenEventAccess()
-        default: break
-        }
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(parts[1])") {
-            NSWorkspace.shared.open(url)
-        }
     }
 }

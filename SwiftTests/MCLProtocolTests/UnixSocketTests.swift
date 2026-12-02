@@ -17,6 +17,71 @@ import Testing
         let ok = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, length) } }
         guard ok == 0 else { Darwin.close(fd); throw POSIXError(.ECONNREFUSED) }; return fd
     }
+    private func bindRaw(_ path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0); guard fd >= 0 else { throw POSIXError(.EIO) }
+        var address = sockaddr_un(); address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8); address.sun_len = UInt8(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + bytes.count + 1)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes + [0]) }
+        let length = socklen_t(address.sun_len)
+        let ok = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, length) } }
+        guard ok == 0 else { Darwin.close(fd); throw POSIXError(.EIO) }
+        return fd
+    }
+
+    @Test func staleSocketIsReclaimedAndAuthenticates() async throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(atPath: root) }
+        let path = try UnixSocketIPC.socketPath(temporaryDirectory: root), token = UUID().uuidString
+        let stale = try bindRaw(path); Darwin.close(stale)
+        #expect(FileManager.default.fileExists(atPath: path))
+
+        let server = try UnixSocketServer(path: path, tokens: ["client": token]); defer { server.close() }
+        async let acceptance = server.accept()
+        let client = try await UnixSocketClient.connect(path: path, clientID: "client", token: token)
+        let accepted = try await acceptance
+        #expect(accepted.clientID == "client")
+        client.close(); accepted.close()
+    }
+
+    @Test func liveListeningSocketRetainsOwnershipOnEADDRINUSE() async throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(atPath: root) }
+        let path = try UnixSocketIPC.socketPath(temporaryDirectory: root), token = UUID().uuidString
+        let server = try UnixSocketServer(path: path, tokens: ["client": token]); defer { server.close() }
+
+        do {
+            _ = try UnixSocketServer(path: path, tokens: ["client": token])
+            Issue.record("A live listening socket was replaced")
+        } catch let error as MCLError {
+            #expect(error.message.contains("errno \(EADDRINUSE)"))
+        }
+        #expect(FileManager.default.fileExists(atPath: path))
+        let probe = Task { try await server.accept() }
+        await #expect(throws: MCLError.self) { try await probe.value }
+        async let acceptance = server.accept()
+        let client = try await UnixSocketClient.connect(path: path, clientID: "client", token: token)
+        let accepted = try await acceptance
+        #expect(accepted.clientID == "client")
+        client.close(); accepted.close()
+    }
+
+    @Test func nonSocketEntriesAreNeverUnlinked() throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(atPath: root) }
+        let path = try UnixSocketIPC.socketPath(temporaryDirectory: root)
+        try Data("keep me".utf8).write(to: URL(fileURLWithPath: path))
+        #expect(throws: MCLError.self) { try UnixSocketServer(path: path, tokens: ["client": "token"]) }
+        #expect(String(data: try Data(contentsOf: URL(fileURLWithPath: path)), encoding: .utf8) == "keep me")
+
+        try FileManager.default.removeItem(atPath: path)
+        let target = path + "-target"
+        try Data("symlink target".utf8).write(to: URL(fileURLWithPath: target))
+        #expect(symlink(target, path) == 0)
+        #expect(throws: MCLError.self) { try UnixSocketServer(path: path, tokens: ["client": "token"]) }
+        var info = stat(); #expect(lstat(path, &info) == 0); #expect(info.st_mode & S_IFMT == S_IFLNK)
+        #expect(String(data: try Data(contentsOf: URL(fileURLWithPath: target)), encoding: .utf8) == "symlink target")
+    }
+
+    @Test func defaultSocketPathIsCanonical() throws {
+        #expect(try UnixSocketIPC.socketPath() == "/tmp/mcl-\(geteuid())/broker.sock")
+    }
 
     @Test func privateDirectoryAndLengthGuard() throws {
         let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(atPath: root) }
@@ -41,6 +106,8 @@ import Testing
         let path = try UnixSocketIPC.socketPath(temporaryDirectory: root), token = UUID().uuidString
         let server = try UnixSocketServer(path: path, tokens: ["client": token]); defer { server.close() }
         #expect(throws: MCLError.self) { try UnixSocketServer(path: path, tokens: ["client": token]) }
+        let probe = Task { try await server.accept() }
+        await #expect(throws: MCLError.self) { try await probe.value }
         async let acceptance = server.accept()
         let client = try await UnixSocketClient.connect(path: path, clientID: "client", token: token, lane: "desktop", surface: .compact)
         let accepted = try await acceptance

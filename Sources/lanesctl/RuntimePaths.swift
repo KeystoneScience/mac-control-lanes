@@ -6,11 +6,21 @@ struct RuntimePaths {
     let environment: [String: String]
     let home: String
     let binary: URL
+    private let socketTemporaryDirectory: String
 
-    init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+    init() {
+        self.init(environment: ProcessInfo.processInfo.environment, socketTemporaryDirectory: "/tmp")
+    }
+
+    init(environment: [String: String]) {
+        self.init(environment: environment, socketTemporaryDirectory: environment["TMPDIR"] ?? "/tmp")
+    }
+
+    private init(environment: [String: String], socketTemporaryDirectory: String) {
         self.environment = environment
         home = environment["HOME"] ?? NSHomeDirectory()
         binary = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath()
+        self.socketTemporaryDirectory = socketTemporaryDirectory
     }
 
     var configDir: String { environment["MCL_CONFIG_DIR"] ?? home + "/.config/mac-control-lanes" }
@@ -37,7 +47,7 @@ struct RuntimePaths {
     func socketPath(state: String? = nil) -> String {
         if let state = state ?? environment["MCL_STATE_DIR"] { return (state as NSString).appendingPathComponent("broker.sock") }
         let suffix = "mcl-\(geteuid())/broker.sock"
-        let candidate = ((environment["TMPDIR"] ?? "/tmp") as NSString).appendingPathComponent(suffix)
+        let candidate = (socketTemporaryDirectory as NSString).appendingPathComponent(suffix)
         return candidate.hasPrefix("/") && candidate.utf8.count > MCLConstants.maxSocketPathBytes ? "/tmp/" + suffix : candidate
     }
 

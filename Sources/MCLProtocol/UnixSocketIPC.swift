@@ -6,7 +6,7 @@ public enum UnixSocketIPC {
     public static let maxFrameBytes = MCPStdioServer.maxFrameBytes
     public static let maxHelloBytes = 8192
 
-    public static func socketPath(temporaryDirectory: String = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp", name: String = "broker.sock") throws -> String {
+    public static func socketPath(temporaryDirectory: String = "/tmp", name: String = "broker.sock") throws -> String {
         guard validPart(name) else { throw invalidPath() }
         let base = temporaryDirectory.drop(whileTrailing: "/")
         guard base.hasPrefix("/") else { throw invalidPath() }
@@ -83,9 +83,13 @@ public final class UnixSocketServer: Sendable {
         do {
             try withDirectoryLock(directory) {
                 try fd.use { descriptor in
-                    try withAddress(addr) { pointer, size in
-                        guard Darwin.bind(descriptor, pointer, size) == 0 else { throw systemFailure("bind") }
+                    var bindError = bind(descriptor, to: addr)
+                    if bindError == EADDRINUSE {
+                        if try reclaimDeadSocket(directory: directory, name: name, address: addr) {
+                            bindError = bind(descriptor, to: addr)
+                        }
                     }
+                    guard bindError == 0 else { throw systemFailure("bind", bindError) }
                     guard retryInterrupted({ fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
                           info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() else { throw unauthorized() }
                     guard Darwin.listen(descriptor, 32) == 0 else {
@@ -327,6 +331,45 @@ final class CancellationFlag: @unchecked Sendable {
 
 private func withAddress<T>(_ addr: sockaddr_un, _ body: (UnsafePointer<sockaddr>, socklen_t) throws -> T) rethrows -> T {
     try withUnsafePointer(to: addr) { try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { try body($0, socklen_t(addr.sun_len)) } }
+}
+private func bind(_ descriptor: Int32, to address: sockaddr_un) -> Int32 {
+    var error: Int32 = 0
+    withAddress(address) { pointer, size in
+        if Darwin.bind(descriptor, pointer, size) != 0 { error = errno }
+        return ()
+    }
+    return error
+}
+private func reclaimDeadSocket(directory: Int32, name: String, address: sockaddr_un) throws -> Bool {
+    var existing = stat()
+    guard retryInterrupted({ fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW) }) == 0,
+          existing.st_mode & S_IFMT == S_IFSOCK, existing.st_uid == geteuid() else { return false }
+
+    var descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw systemFailure("socket probe") }
+    defer { if descriptor >= 0 { Darwin.close(descriptor) } }
+    let flags = retryInterrupted { fcntl(descriptor, F_GETFL) }
+    guard flags >= 0,
+          retryInterrupted({ fcntl(descriptor, F_SETFD, FD_CLOEXEC) }) == 0,
+          retryInterrupted({ fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) }) == 0 else {
+        throw systemFailure("configure socket probe")
+    }
+    var result: Int32 = -1
+    var connectError: Int32 = 0
+    repeat {
+        result = withAddress(address) { pointer, size in Darwin.connect(descriptor, pointer, size) }
+        if result != 0 { connectError = errno }
+    } while result != 0 && connectError == EINTR
+    Darwin.close(descriptor); descriptor = -1
+    let dead = result != 0 && connectError == ECONNREFUSED
+    guard dead else { return false }
+
+    var current = stat()
+    guard retryInterrupted({ fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) }) == 0,
+          current.st_dev == existing.st_dev, current.st_ino == existing.st_ino,
+          current.st_mode & S_IFMT == S_IFSOCK, current.st_uid == geteuid() else { return false }
+    guard retryInterrupted({ unlinkat(directory, name, 0) }) == 0 else { throw systemFailure("unlink stale IPC socket") }
+    return true
 }
 private func after(seconds: UInt64) -> UInt64 { DispatchTime.now().uptimeNanoseconds + seconds * 1_000_000_000 }
 private func peerUID(_ fd: Int32) throws -> uid_t {
