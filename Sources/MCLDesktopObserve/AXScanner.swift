@@ -121,7 +121,11 @@ struct NativeAXTree: AXTreeReader {
         return AXKind(role: role, subrole: values[1] as? String)
     }
 
-    func panelTitle(_ element: AXUIElement) throws -> String? { try query.attributes(element, ["AXTitle"])[0] as? String }
+    func panelTitle(_ element: AXUIElement) throws -> String? {
+        guard let raw = try query.attributes(element, ["AXTitle"], verifyNulls: ["AXTitle"])[0] else { return nil }
+        guard let title = raw as? String else { throw AXReadFailure.unavailable }
+        return title
+    }
     func count(_ element: AXUIElement) throws -> Int { try query.count(element, "AXChildren") }
     func children(_ element: AXUIElement, offset: Int, limit: Int) throws -> [AXUIElement] {
         try query.page(element, "AXChildren", offset, limit)
@@ -233,10 +237,12 @@ struct AXScanner {
     }
 
     func native(window: WindowDescriptor, surface: DesktopSurface, lane: String,
+                exactWindow: (AXUIElement) -> Void = { _ in },
                 reference: (AXUIElement) -> String) throws -> SemanticSnapshot? {
         let query = AXQuery()
         let tree = NativeAXTree(query: query, pid: window.process.pid)
         guard let exact = try ExactAX.windows(window.process.pid, query: query)[window.windowID] else { return nil }
+        exactWindow(exact)
         var root = exact
         var traversal = self
         if surface != .window {

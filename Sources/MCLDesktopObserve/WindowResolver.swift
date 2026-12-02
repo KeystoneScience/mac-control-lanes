@@ -43,6 +43,12 @@ struct WindowResolver {
         return identity.windowID
     }
 
+    func sourceGeneration(_ token: String, context: SessionContext) throws -> UInt64 {
+        _ = try windowID(token, context: context)
+        guard let identity = keys[token] else { throw stale() }
+        return identity.windowGeneration
+    }
+
     mutating func validate(_ token: String, rows: [WindowDescriptor], context: SessionContext) throws -> WindowDescriptor {
         let id = try windowID(token, context: context)
         let matches = rows.filter { $0.windowID == id }

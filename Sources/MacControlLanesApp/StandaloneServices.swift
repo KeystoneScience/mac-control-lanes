@@ -57,5 +57,9 @@ private struct StandaloneServices: DesktopObserverProtocol, DesktopInputProtocol
         [MCPToolDefinition(name: "status", description: "Read local broker status without activating UI.",
                            inputSchema: .object(["type": .string("object"), "additionalProperties": .bool(false)]))]
     }
-    func callTool(name: String, arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult { .error(unavailable) }
+    func callTool(name: String, arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
+        guard name == "status", arguments.isEmpty else { return .error(unavailable) }
+        let report = statusProbe()
+        return .text(report.sessionState.rawValue, structured: try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(report)))
+    }
 }

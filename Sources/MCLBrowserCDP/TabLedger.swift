@@ -31,6 +31,7 @@ public actor TabLedger {
         var info: CDPTargetInfo
         var provenance: TabProvenance
         var attachment: String?
+        var authority = PageDocumentAuthority()
     }
     private struct Client {
         let profile: String
@@ -53,6 +54,7 @@ public actor TabLedger {
     private let deliver: @Sendable (ScopedCDPEvent) -> Void
     private var clients: [UUID: Client] = [:]
     private let registeredProfiles: Set<String>?
+    private let endpoint: ChromeEndpoint?
     private var profileContexts: [String: String] = [:]
     private var seen: Set<String>
     private var routes: [String: Route] = [:]
@@ -64,10 +66,11 @@ public actor TabLedger {
     private var reader: Task<Void, Never>?
 
     init(root: URL, transport: any CDPTransportProtocol, initialTargetIDs: Set<String>, worker: HeadlessWorkerLease? = nil,
-         registeredProfiles: Set<String>? = nil,
+         registeredProfiles: Set<String>? = nil, endpoint: ChromeEndpoint? = nil,
          deliver: @escaping @Sendable (ScopedCDPEvent) -> Void = { _ in }) {
         self.root = root; self.transport = transport; self.seen = initialTargetIDs; self.worker = worker; self.deliver = deliver
         self.registeredProfiles = registeredProfiles
+        self.endpoint = endpoint
     }
 
     /// Broker control plane only. Own the upstream event stream once, not once per MCP client.
@@ -95,6 +98,46 @@ public actor TabLedger {
         }
     }
     private func lostConnection() { live = false; routes.removeAll() }
+
+    private func currentDiscovery() throws -> ChromeDiscovery {
+        guard live, let endpoint else { throw fault(.securityUnverified, "No authenticated Chrome endpoint") }
+        let current = try ChromeDiscovery(userDataRoot: root)
+        guard current.endpoint == endpoint else { throw fault(.staleRef, "Chrome endpoint has changed") }
+        return current
+    }
+
+    /// Broker-only: resolve exactly one configured directory without returning a target or profile inventory.
+    public func resolveProfileContext(profileDirectory: String, evidence: ProfileContextBinding.Evidence) async throws -> ProfileContextBinding {
+        let singleDefault: Bool
+        switch evidence { case .explicitDefault: singleDefault = true; case .attestedPage: singleDefault = false }
+        let identity = try currentDiscovery().configuredProfile(profileDirectory, singleDefault: singleDefault)
+        let context: String?
+        switch evidence {
+        case .explicitDefault:
+            let reply = try await transport.send("Target.getBrowserContexts", params: [:], sessionId: nil)
+            context = reply["defaultBrowserContextId"]?.stringValue
+        case let .attestedPage(targetID, approvedURL):
+            guard !targetID.isEmpty, CDPPolicyGuard.permittedChildURL(approvedURL) else { throw fault(.securityUnverified, "Invalid profile witness") }
+            let reply = try await transport.send("Target.getTargetInfo", params: ["targetId": .string(targetID)], sessionId: nil)
+            guard let info = CDPTargetInfo(reply["targetInfo"]), info.type == "page", info.targetID == targetID, info.url == approvedURL else {
+                throw fault(.securityUnverified, "Profile witness no longer matches")
+            }
+            context = info.browserContextID
+        }
+        guard let context, !context.isEmpty, try currentDiscovery().configuredProfile(profileDirectory, singleDefault: singleDefault) == identity else {
+            throw fault(.securityUnverified, "Chrome did not prove a profile context")
+        }
+        return ProfileContextBinding(profileDirectory: profileDirectory, contextID: context, ledgerGeneration: generation,
+                                     directoryIdentity: identity, requiresSingleDefault: singleDefault)
+    }
+
+    public func openSession(binding: ProfileContextBinding, role: CDPClientRole = .operatorClient) throws -> UUID {
+        guard binding.ledgerGeneration == generation,
+              try currentDiscovery().configuredProfile(binding.profileDirectory, singleDefault: binding.requiresSingleDefault) == binding.directoryIdentity else {
+            throw fault(.staleRef, "Profile binding does not belong to this generation")
+        }
+        return try openSession(profileBinding: binding.profileDirectory, browserContextID: binding.contextID, role: role)
+    }
 
     /// The surrounding broker supplies the authenticated profile/context binding; never accept either from a tool argument.
     public func openSession(profileBinding: String, browserContextID: String, role: CDPClientRole = .operatorClient) throws -> UUID {
@@ -183,6 +226,10 @@ public actor TabLedger {
             do {
                 _ = try await transport.send("Target.setAutoAttach", params: ["autoAttach": .bool(true), "flatten": .bool(true),
                                               "waitForDebuggerOnStart": .bool(false)], sessionId: session)
+                guard live, clients[clientID]?.tabs[key.tabHandle]?.attachment == session else { throw fault(.staleRef, "Attachment revoked") }
+                _ = try await transport.send("Page.enable", params: [:], sessionId: session)
+                guard live, clients[clientID]?.tabs[key.tabHandle]?.attachment == session else { throw fault(.staleRef, "Attachment revoked") }
+                _ = try await transport.send("Runtime.enable", params: [:], sessionId: session)
             } catch { revoke(clientID, key.tabHandle); throw error }
             guard clients[clientID]?.tabs[key.tabHandle]?.attachment == session else { throw fault(.staleRef, "Attachment revoked") }
             return key
@@ -192,7 +239,7 @@ public actor TabLedger {
         }
     }
 
-    public func send(clientID: UUID, tabHandle: String?, method: String, params: CDPFields = [:]) async throws -> CDPFields {
+    public func send(clientID: UUID, tabHandle: String?, method: String, params: CDPFields = [:], expectedLoaderID: String? = nil) async throws -> CDPFields {
         guard live, let client = clients[clientID] else { throw fault(.staleRef, "Agent session unavailable") }
         guard params["browserContextId"].map({ $0 == .string(client.context) }) ?? true else { throw fault(.foreignContextDenied, "Foreign or unknown browser context") }
         let tab: Tab?
@@ -202,16 +249,68 @@ public actor TabLedger {
         } else { throw fault(.permissionDenied, "Raw browser-root commands are not available") }
         guard let tab, let session = tab.attachment, !attaching.contains(tab.info.targetID), closes[tab.key.tabHandle] == nil else { throw fault(.unauthorized, "No attached page in this session") }
         if method == "Page.close" {
-            guard params.isEmpty else { throw fault(.invalidRequest, "Unexpected close parameters") }
+            guard params.isEmpty, expectedLoaderID == nil else { throw fault(.invalidRequest, "Unexpected close parameters") }
             try await closeTab(clientID: clientID, tabHandle: tab.key.tabHandle); return [:]
         }
-        let command = try CDPPolicyGuard.command(method, params: params, role: client.role, target: tab.info, context: client.context, worker: worker)
+        let command = try CDPPolicyGuard.command(method, params: params, role: client.role, target: tab.info, provenance: tab.provenance, context: client.context, worker: worker)
+        if CDPPolicyGuard.guardedDocuments.contains(method) || (method == "Page.navigate" && expectedLoaderID != nil) {
+            return try await sendDocumentCommand(command, tab: tab, session: session, expectedLoaderID: expectedLoaderID)
+        }
+        guard expectedLoaderID == nil else { throw fault(.unsupported, "This command does not support a loader precondition") }
         if method == "Page.navigate", tab.provenance == .untouchedInitial { clients[clientID]?.tabs[tab.key.tabHandle]?.provenance = .created }
         let reply = try await transport.send(command.method, params: command.params, sessionId: session)
         guard live, clients[clientID]?.tabs[tab.key.tabHandle]?.attachment == session, closes[tab.key.tabHandle] == nil else {
             throw fault(.outcomeUnknown, "Page authority changed during request")
         }
         return reply
+    }
+
+    private func sendDocumentCommand(_ command: CDPPolicyGuard.Command, tab: Tab, session: String, expectedLoaderID: String?) async throws -> CDPFields {
+        let id = tab.key.sessionGeneration, handle = tab.key.tabHandle, method = command.method
+        func current() throws -> Tab {
+            guard live, let active = clients[id]?.tabs[handle], closes[handle] == nil, active.attachment == session,
+                  routes[session] == Route(client: id, handle: handle, target: tab.info.targetID, parent: nil) else {
+                throw fault(.staleRef, "Page authority has ended")
+            }
+            guard active.authority.childIDs.isEmpty else { throw fault(.privilegedFrameDenied, "Embedded frame coverage is not proven") }
+            return active
+        }
+        _ = try current()
+        let tree = try await transport.send("Page.getFrameTree", params: [:], sessionId: session)
+        let document = try PageDocument(tree)
+        let active = try current()
+        guard active.authority.revision == tab.authority.revision, expectedLoaderID.map({ $0 == document.loaderID }) ?? true else {
+            throw fault(.staleRef, "Document changed before dispatch")
+        }
+        if let previous = active.authority.document, previous != document { clients[id]?.tabs[handle]?.authority.invalidate() }
+        clients[id]?.tabs[handle]?.authority.document = document
+        let authority = try current().authority
+        let fields = try authority.validated(command, document: document)
+        if method == "Page.getFrameTree" { return tree }
+        if method == "Page.navigateToHistoryEntry" {
+            let history = try await transport.send("Page.getNavigationHistory", params: [:], sessionId: session)
+            guard try PageDocumentAuthority.checkedHistory(history).contains(where: { $0["id"] == fields["entryId"] && $0["url"]?.stringValue.map(CDPPolicyGuard.permittedChildURL) == true }) else {
+                throw fault(.privilegedFrameDenied, "Requested history entry is not an ordinary web page")
+            }
+            guard try current().authority.revision == authority.revision else { throw fault(.staleRef, "History authority changed") }
+        }
+        if method == "Page.navigate", tab.provenance == .untouchedInitial { clients[id]?.tabs[handle]?.provenance = .created }
+        let reply = try await transport.send(method, params: fields, sessionId: session)
+        do {
+            _ = try current()
+            if ["Page.navigate", "Page.reload", "Page.navigateToHistoryEntry"].contains(method) { return reply }
+            let after = try await transport.send("Page.getFrameTree", params: [:], sessionId: session)
+            guard try PageDocument(after) == document, try current().authority.revision == authority.revision else { throw fault(.staleRef, "Document changed during request") }
+        } catch {
+            if method.hasPrefix("Input.") || CDPPolicyGuard.runtimeActions.contains(method) || ["DOM.focus", "DOM.scrollIntoViewIfNeeded", "Page.navigate", "Page.reload", "Page.navigateToHistoryEntry"].contains(method) {
+                throw fault(.outcomeUnknown, "Page authority changed after dispatch")
+            }
+            throw error
+        }
+        guard let result = try clients[id]?.tabs[handle]?.authority.recordReply(reply, for: method, params: fields, document: document) else {
+            throw fault(.staleRef, "Page authority has ended")
+        }
+        return result
     }
 
     private func revoke(_ id: UUID, _ handle: String) {
@@ -236,7 +335,7 @@ public actor TabLedger {
             case "Target.targetCreated":
                 guard let info, seen.insert(info.targetID).inserted, let opener = info.openerID,
                       let (id, handle) = owner(of: opener), let client = clients[id], let parent = client.tabs[handle],
-                      client.role == .operatorClient, parent.attachment != nil, closes[handle] == nil, info.browserContextID == client.context,
+                      client.role == .operatorClient, parent.provenance != .borrowed, parent.attachment != nil, closes[handle] == nil, info.browserContextID == client.context,
                       info.type == "page", CDPPolicyGuard.permittedURL(info.url) else { return nil }
                 if parent.provenance == .untouchedInitial { clients[id]?.tabs[handle]?.provenance = .created }
                 return Task { _ = try? await acquire(target: info.targetID, expectedURL: nil, provenance: .createdPopup, clientID: id, opener: parent.key) }
@@ -253,6 +352,7 @@ public actor TabLedger {
         }
         guard let session = event.sessionId, let route = routes[session], let client = clients[route.client],
               let tab = client.tabs[route.handle] else { return nil }
+        if route.parent == nil { clients[route.client]?.tabs[route.handle]?.authority.observe(event, targetID: route.target) }
         switch event.method {
         case "Target.attachedToTarget":
             guard let child = event.params["sessionId"]?.stringValue, !child.isEmpty, child != session, routes[child] == nil else { return nil }
@@ -403,7 +503,7 @@ private actor LedgerRegistry {
                 guard let id = target["targetId"]?.stringValue, !id.isEmpty else { throw fault(.securityUnverified, "Incomplete initial target inventory") }
                 return id
             }
-            let ledger = TabLedger(root: endpoint.root, transport: transport, initialTargetIDs: Set(ids), worker: worker, registeredProfiles: Set(discovery.profiles), deliver: deliver)
+            let ledger = TabLedger(root: endpoint.root, transport: transport, initialTargetIDs: Set(ids), worker: worker, registeredProfiles: Set(discovery.profiles), endpoint: endpoint, deliver: deliver)
             await ledger.observe(endpoint: endpoint, coordinator: coordinator)
             return ledger
         }

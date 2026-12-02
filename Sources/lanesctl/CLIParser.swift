@@ -27,7 +27,7 @@ enum CLIParser {
     lanesctl remote list [--json] | check ID | mcp ID [--lane desktop|PROFILE] [--config PATH]
     Live MCP: set MCL_CLIENT_ID to the paired client UUID. Store its token in the private file
     $MCL_CONFIG_DIR/clients/<id>.token or set MCL_TOKEN_FILE. No automatic pairing.
-    Fixture: JSON object with optional state and calls (tool name -> canned result).
+    lanesctl mcp --fixture PATH [--lane ID] serves a synthetic scenario or a JSON object with optional state and canned calls. No host access.
     Use [v2] engine/surface alongside the v1 root browser engine. To delegate to a
     separately configured legacy install, point MCL_V1_CONFIG_DIR at its config directory.
     """
@@ -44,7 +44,7 @@ enum CLIParser {
             return verb == "doctor" ? .doctor(json: options.json, config: options["--config"], state: options["--state-dir"]) : .status(json: options.json, config: options["--config"])
         case "mcp":
             let options = try Options(tail, values: ["--lane", "--surface", "--engine", "--fixture", "--socket"])
-            guard let lane = options["--lane"], validLane(lane) else { throw CLIError("mcp requires a valid --lane ID") }
+            guard let lane = options["--lane"] ?? (options["--fixture"] == nil ? nil : "fixture"), validLane(lane) else { throw CLIError("mcp requires a valid --lane ID") }
             let engine = try options["--engine"].map { guard let value = Engine(rawValue: $0) else { throw CLIError("Unknown engine") }; return value }
             let surface = try options["--surface"].map { guard let value = MCPSurface(rawValue: $0) else { throw CLIError("Unknown surface") }; return value }
             if options["--fixture"] != nil, options["--socket"] != nil { throw CLIError("--fixture and --socket are mutually exclusive") }

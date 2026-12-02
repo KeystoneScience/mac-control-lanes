@@ -42,7 +42,7 @@ public enum CDPPolicyGuard {
     static let pageEvents: Set<String> = ["Page.loadEventFired", "Page.domContentEventFired", "Page.lifecycleEvent"]
 
     static func command(_ method: String, params: CDPFields, role: CDPClientRole, target: CDPTargetInfo,
-                        context: String, worker: HeadlessWorkerLease?) throws -> Command {
+                        provenance: TabProvenance, context: String, worker: HeadlessWorkerLease?) throws -> Command {
         guard !context.isEmpty, target.browserContextID == context,
               params["browserContextId"].map({ $0 == .string(context) }) ?? true else {
             throw fault(.foreignContextDenied, "Browser context is unknown or does not match")
@@ -61,14 +61,15 @@ public enum CDPPolicyGuard {
             return Command(method: mapped, params: fields)
         }
         switch method {
-        case "Page.getLayoutMetrics", "Page.enable", "Accessibility.enable", "Accessibility.getFullAXTree":
+        case "Page.getLayoutMetrics", "Page.enable", "Accessibility.enable":
             guard fields.isEmpty else { throw fault(.invalidRequest, "Unexpected page parameters") }
         case "Page.navigate":
             guard role == .operatorClient else { throw fault(.permissionDenied, "Observer cannot navigate") }
             guard Set(fields.keys) == ["url"], let url = fields["url"]?.stringValue, permittedURL(url) else {
                 throw fault(.privilegedFrameDenied, "Invalid or privileged navigation")
             }
-        default: throw fault(.permissionDenied, "Command is not in the page allowlist")
+        default:
+            try pageCommand(method, fields: &fields, role: role, provenance: provenance, url: target.url)
         }
         return Command(method: method, params: fields)
     }

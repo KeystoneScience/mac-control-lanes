@@ -16,10 +16,10 @@ enum BrokerMain {
                 let result = try await BrokerSelfTest.run(identity: identity)
                 print(String(decoding: try JSONEncoder().encode(result), as: UTF8.self))
             case .guest(let port):
-                let runtime = try BrokerRuntime(directory: identity.configDirectory(), role: .guest, dependencies: .standalone)
+                let runtime = try makeRuntime(identity, role: .guest)
                 try await GuestService.installed.run(port: port, runtime: runtime)
             case .host:
-                let runtime = try BrokerRuntime(directory: identity.configDirectory(), role: .host, dependencies: .standalone)
+                let runtime = try makeRuntime(identity, role: .host)
                 try runMenu(runtime: runtime, identity: identity)
             }
         } catch {
@@ -31,6 +31,16 @@ enum BrokerMain {
             FileHandle.standardError.write(Data("\(failure.code.rawValue): \(failure.message)\n".utf8))
             exit(failure.code == .invalidRequest ? EX_USAGE : EXIT_FAILURE)
         }
+    }
+
+    @MainActor private static func makeRuntime(_ identity: BrokerIdentity, role: BrokerRole) throws -> BrokerRuntime {
+        let directory = try identity.configDirectory()
+        #if MCL_INTEGRATED_TRANSPORTS
+        let dependencies = try BrokerDependencies.integrated(directory: directory, role: role)
+        #else
+        let dependencies = BrokerDependencies.standalone
+        #endif
+        return try BrokerRuntime(directory: directory, role: role, dependencies: dependencies)
     }
 
     @MainActor private static func runMenu(runtime: BrokerRuntime, identity: BrokerIdentity) throws {

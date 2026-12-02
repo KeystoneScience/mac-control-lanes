@@ -70,6 +70,20 @@ import Testing
             ["op": .string("app.launch"), "app": .string("/Applications/X.app")]] { Self.reject("manage", fields) }
     }
 
+    @Test func fillFormFieldLimitMatchesCatalogAndValidation() throws {
+        let tool = try #require(CompactCatalog.browserTools().first { $0.name == "browser_act" })
+        #expect(tool.inputSchema["properties"]?["fields"]?["maxItems"] == .int(16))
+        func arguments(_ count: Int) -> Fields {
+            ["action": .string("fill_form"), "fields": .array((0..<count).map { index in
+                .object(["ref": .string("field-\(index)"), "value": .string("value")])
+            })]
+        }
+        for lane in [LaneKind.chrome, .chromeHeadless, .unified] {
+            for count in [10, 16] { try SchemaValidator.validate(name: "browser_act", arguments: arguments(count), lane: lane) }
+            #expect(throws: MCLError.self) { try SchemaValidator.validate(name: "browser_act", arguments: arguments(17), lane: lane) }
+        }
+    }
+
     @Test func browserAndWaitMatrices() throws {
         try SchemaValidator.validate(name: "browser_tabs", arguments: ["action": .string("new"), "url": .string("https://example.org")])
         Self.reject("browser_tabs", ["action": .string("close")]); Self.reject("browser_tabs", ["action": .string("list"), "tab": .string("t")])

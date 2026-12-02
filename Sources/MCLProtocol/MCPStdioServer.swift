@@ -7,19 +7,23 @@ public struct MCPStdioServer: Sendable {
     public typealias Read = @Sendable () async throws -> Data?
     public typealias Write = @Sendable (Data) async throws -> Void
     public typealias Handler = @Sendable (String, [String: JSONValue], SessionContext) async -> MCPCallResult
+    public typealias MethodHandler = @Sendable ([String: JSONValue], SessionContext) async throws -> JSONValue
 
     private let context: SessionContext
     private let handler: Handler
+    private let methods: [String: MethodHandler]
     private let available: @Sendable () async -> Set<String>
 
-    public init(context: SessionContext, executor: any MCPToolExecutorProtocol) {
+    public init(context: SessionContext, executor: any MCPToolExecutorProtocol, methods: [String: MethodHandler] = [:]) {
         self.context = context
+        self.methods = methods
         handler = { await executor.callTool(name: $0, arguments: $1, context: $2) }
         available = { Set(await executor.listTools(context: context).map(\.name)) }
     }
 
-    public init(context: SessionContext, handler: @escaping Handler) {
+    public init(context: SessionContext, methods: [String: MethodHandler] = [:], handler: @escaping Handler) {
         self.context = context
+        self.methods = methods
         self.handler = handler
         available = { Set(CompactCatalog.tools(for: context.laneKind).map(\.name)) }
     }
@@ -27,7 +31,7 @@ public struct MCPStdioServer: Sendable {
     public func run(read: Read, write: @escaping Write) async throws {
         guard context.surface == .compact else { throw MCLError(code: .unsupported, message: "Use the compatibility endpoint for this surface.") }
         let names = await available()
-        let session = RPCSession(context: context, tools: CompactCatalog.tools(for: context.laneKind).filter { names.contains($0.name) }, handler: handler, output: RPCOutput(write: write))
+        let session = RPCSession(context: context, tools: CompactCatalog.tools(for: context.laneKind).filter { names.contains($0.name) }, handler: handler, methods: methods, output: RPCOutput(write: write))
         var frame = Data(), dropping = false
         do {
             while let chunk = try await read() {
@@ -144,12 +148,13 @@ private actor RPCSession {
     typealias Fields = [String: JSONValue]
     enum Phase { case new, negotiated, ready }
     private let context: SessionContext, tools: [MCPToolDefinition], handler: MCPStdioServer.Handler, output: RPCOutput
+    private let methods: [String: MCPStdioServer.MethodHandler]
     private var phase = Phase.new
     private var pending: [JSONValue: (UUID, Task<Void, Never>)] = [:]
     private var writeError: Error?
 
-    init(context: SessionContext, tools: [MCPToolDefinition], handler: @escaping MCPStdioServer.Handler, output: RPCOutput) {
-        self.context = context; self.tools = tools; self.handler = handler; self.output = output
+    init(context: SessionContext, tools: [MCPToolDefinition], handler: @escaping MCPStdioServer.Handler, methods: [String: MCPStdioServer.MethodHandler], output: RPCOutput) {
+        self.context = context; self.tools = tools; self.handler = handler; self.methods = methods; self.output = output
     }
 
     func fault(_ code: Int, _ message: String) async throws { try await output.fault(code, message) }
@@ -203,21 +208,33 @@ private actor RPCSession {
             } catch let error as MCLError {
                 try await output.result(MCPCallResult.error(error), id: id); return
             }
-            guard pending.count < 32 else { try await output.fault(-32000, "Too many outstanding calls", id: id); return }
-            let ticket = UUID()
-            pending[id] = (ticket, Task {
-                guard !Task.isCancelled else { pending.removeValue(forKey: id); return }
-                let result = await handler(name, arguments, context)
-                await complete(id: id, ticket: ticket, result: result)
-            })
-        default: try await output.fault(-32601, "Method not found", id: id)
+            try await dispatch(id: id) { [handler, context] in await handler(name, arguments, context) }
+        default:
+            guard let methodHandler = methods[method] else { try await output.fault(-32601, "Method not found", id: id); return }
+            guard phase == .ready else { try await output.fault(-32600, "Initialization incomplete", id: id); return }
+            try await dispatch(id: id) { [context] in try await methodHandler(params, context) }
         }
     }
 
-    private func complete(id: JSONValue, ticket: UUID, result: MCPCallResult) async {
-        guard pending[id]?.0 == ticket else { return }
-        if !Task.isCancelled { do { try await output.result(result, id: id) } catch { writeError = error } }
-        if pending[id]?.0 == ticket { pending.removeValue(forKey: id) }
+    private func dispatch<Body: Encodable & Sendable>(id: JSONValue, operation: @escaping @Sendable () async throws -> Body) async throws {
+        guard pending.count < 32 else { try await output.fault(-32000, "Too many outstanding calls", id: id); return }
+        let ticket = UUID()
+        pending[id] = (ticket, Task {
+            defer { if pending[id]?.0 == ticket { pending.removeValue(forKey: id) } }
+            guard !Task.isCancelled else { return }
+            do {
+                let result: Body
+                do { result = try await operation() } catch {
+                    guard !Task.isCancelled else { return }
+                    if let error = error as? MCLError, error.code == .invalidRequest {
+                        try await output.fault(-32602, error.message, id: id)
+                    } else { try await output.fault(-32603, "Method failed", id: id) }
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                try await output.result(result, id: id)
+            } catch { writeError = error }
+        })
     }
     func finish() async throws {
         for (_, task) in pending.values where !task.isCancelled { await task.value }

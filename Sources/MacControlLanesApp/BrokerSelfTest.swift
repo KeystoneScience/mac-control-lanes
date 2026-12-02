@@ -89,16 +89,14 @@ import MCLContracts
         try check((try? BrokerRuntime(directory: directory, role: .host, dependencies: dependencies)) == nil, "unsafe_file_rejected")
         var checks = ["bundleIdentity", "directory0700", "file0600", "sha256Only", "pauseResume", "revocation",
                       "durableRevocation", "guestIsolation", "boundedActivity", "unsafeStorageRejected"]
+        var report: [String: JSONValue] = [:]
         #if MCL_INTEGRATED_TRANSPORTS
-        let guest = try BrokerRuntime(directory: scratch.appendingPathComponent("synthetic-guest"), role: .guest, dependencies: base)
-        try await GuestService.probeSocketPair(runtime: guest)
-        let host = try BrokerRuntime(directory: scratch.appendingPathComponent("synthetic-host"), role: .host, dependencies: base)
-        try await HostSocketService.probeIsolatedSocket(runtime: host)
-        checks += ["encryptedGuestMCP", "pairedHostMCP"]
+        report["integratedSocket"] = .object(try await IntegratedSocketSelfTest.run())
+        checks += ["encryptedGuestMCP", "pairedHostMCP", "integratedSocket"]
         #endif
-        return ["ok": .bool(true), "component": .string("MacControlLanesApp"),
+        return report.merging(["ok": .bool(true), "component": .string("MacControlLanesApp"),
                 "bundleMode": .string(identity.packaged ? "app" : "swiftpm"), "bundleID": .string(identity.bundleID),
-                "contractVersion": .string(MCLConstants.contractVersion), "checks": .array(checks.map { .string($0) })]
+                "contractVersion": .string(MCLConstants.contractVersion), "checks": .array(checks.map { .string($0) })]) { _, new in new }
     }
 
     private static func mode(_ url: URL) -> mode_t {

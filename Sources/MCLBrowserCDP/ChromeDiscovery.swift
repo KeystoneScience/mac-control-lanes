@@ -98,9 +98,36 @@ public struct ChromeEndpoint: Sendable, Hashable, CustomStringConvertible, Custo
     public var debugDescription: String { description }
 }
 
+public struct ProfileContextBinding: Sendable {
+    public enum Evidence: Sendable {
+        case explicitDefault
+        /// Target and URL independently attested by a trusted, profile-specific share/launch channel.
+        /// Never construct from an MCP argument or a browser-wide inventory match.
+        case attestedPage(targetID: String, approvedURL: String)
+    }
+
+    public let profileDirectory: String
+    let contextID: String
+    let ledgerGeneration: UUID
+    let directoryIdentity: DirectoryIdentity
+    let requiresSingleDefault: Bool
+}
+
 public struct ChromeDiscovery: Sendable {
     public let endpoint: ChromeEndpoint
     public let profiles: [String]
+
+    func configuredProfile(_ name: String, singleDefault: Bool) throws -> DirectoryIdentity {
+        guard TrustedDirectory.component(name), profiles.contains(name),
+              !singleDefault || (name == "Default" && profiles == [name]) else {
+            throw fault(.securityUnverified, "Configured profile is absent or ambiguous")
+        }
+        let directory = try TrustedDirectory(endpoint.root.appendingPathComponent(name, isDirectory: true))
+        guard directory.url.lastPathComponent == name, directory.url.deletingLastPathComponent().path == endpoint.root.path else {
+            throw fault(.securityUnverified, "Profile is not the configured canonical directory")
+        }
+        return directory.identity
+    }
 
     public init(userDataRoot: URL) throws {
         let directory = try TrustedDirectory(userDataRoot)

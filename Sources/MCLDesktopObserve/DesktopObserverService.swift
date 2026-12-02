@@ -10,7 +10,7 @@ public protocol DesktopObservationBackend: Sendable {
     func capture(window: WindowDescriptor, crop: RectValue?, maxEdge: Int?, preflight: @Sendable () throws -> Void) async throws -> ImagePayload
 }
 
-public struct NativeDesktopObservationBackend: DesktopObservationBackend {
+public struct NativeDesktopObservationBackend: DesktopObservationBackend, BoundAXScanning {
     private let references = OSAllocatedUnfairLock(uncheckedState: [String: [AXUIElement: String]]())
     public init() {}
 
@@ -19,18 +19,24 @@ public struct NativeDesktopObservationBackend: DesktopObservationBackend {
     }
 
     public func scan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> SemanticSnapshot? {
+        try boundScan(window: window, surface: surface, lane: lane)?.snapshot
+    }
+
+    func boundScan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> BoundAXScan? {
         let key = window.handle + ":" + surface.rawValue
         return try references.withLockUnchecked { cache in
             let previous = cache[key] ?? [:]
             var next: [AXUIElement: String] = [:]
-            let result = try AXScanner().native(window: window, surface: surface, lane: lane) { element in
+            var exact: AXUIElement?
+            let snapshot = try AXScanner().native(window: window, surface: surface, lane: lane, exactWindow: { exact = $0 }) { element in
                 let ref = previous[element] ?? "ax_" + UUID().uuidString
                 next[element] = ref
                 return ref
             }
             if cache.count >= 32, cache[key] == nil { cache.removeAll() }
             cache[key] = next
-            return result
+            guard let exact, let snapshot else { return nil }
+            return BoundAXScan.native(snapshot: snapshot, window: window, exact: exact, surface: surface, references: next)
         }
     }
 
@@ -45,18 +51,23 @@ public actor DesktopObserverService: DesktopObserverProtocol {
     private let oracle: SessionOracle
     private let permissions: PermissionProbe
     private let backend: any DesktopObservationBackend
+    private let now: @Sendable () -> ContinuousClock.Instant
     private var resolver = WindowResolver()
     private let sessionEpoch = Atomic<UInt64>(0)
     private var resolverEpoch: UInt64 = 0
-    private var deliveredViews: [(receipt: String, target: String, surface: DesktopSurface)] = []
+    private var deliveredViews: [(receipt: String, projection: String, target: String, surface: DesktopSurface)] = []
+    private var latestLease: ObservationLease?
+    private var latestEvidence: ObservationEvidence?
 
     public init(context: SessionContext, projector: any SemanticProjectorProtocol, oracle: SessionOracle = SessionOracle(),
-                permissions: PermissionProbe = PermissionProbe(), backend: any DesktopObservationBackend = NativeDesktopObservationBackend()) {
+                permissions: PermissionProbe = PermissionProbe(), backend: any DesktopObservationBackend = NativeDesktopObservationBackend(),
+                now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.owner = context
         self.projector = projector
         self.oracle = oracle
         self.permissions = permissions
         self.backend = backend
+        self.now = now
     }
 
     private nonisolated func sampleState() -> GUISessionState {
@@ -82,7 +93,10 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         try Task.checkCancellation()
         let state = sampleState()
         let epoch = sessionEpoch.load(ordering: .relaxed)
-        if resolverEpoch != epoch { resolver = WindowResolver(); deliveredViews.removeAll(); resolverEpoch = epoch }
+        if resolverEpoch != epoch {
+            latestLease?.revoke(); latestEvidence = nil
+            resolver = WindowResolver(); deliveredViews.removeAll(); resolverEpoch = epoch
+        }
         try Self.requireActive(state)
     }
 
@@ -90,7 +104,9 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         try gate()
         let rows = try backend.inventory(bundleID: appBundleID, windowID: nil, accessibility: permissions.currentPermissions().accessibility == .granted)
         try gate()
-        return try resolver.list(rows.filter { appBundleID == nil || $0.process.bundleID == appBundleID }, bundleID: appBundleID, context: owner)
+        let windows = try resolver.list(rows.filter { appBundleID == nil || $0.process.bundleID == appBundleID }, bundleID: appBundleID, context: owner)
+        if let latestEvidence, (try? resolver.windowID(latestEvidence.window.handle, context: owner)) == nil { latestLease?.revoke() }
+        return windows
     }
 
     private func resolve(_ token: String) throws -> WindowDescriptor {
@@ -98,14 +114,43 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         let id = try resolver.windowID(token, context: owner)
         let rows = try backend.inventory(bundleID: nil, windowID: id, accessibility: permissions.currentPermissions().accessibility == .granted)
         try gate()
-        return try resolver.validate(token, rows: rows, context: owner)
+        do { return try resolver.validate(token, rows: rows, context: owner) }
+        catch {
+            if latestEvidence?.window.handle == token { latestLease?.revoke() }
+            throw error
+        }
     }
 
-    private func protected(_ window: WindowDescriptor) -> Bool {
+    private nonisolated func protected(_ window: WindowDescriptor) -> Bool {
         let bundle = window.process.bundleID.lowercased()
         return ["com.apple.securityagent", "com.apple.security.keychain-circle-notification", "com.apple.keychainaccess",
                 "com.apple.passwords", "com.apple.coreautha", "com.apple.localAuthentication.uiagent".lowercased()].contains(bundle)
             || AXKind.sensitive(window.title)
+    }
+
+    public func lastObservationEvidence(for receipt: String, context: SessionContext) throws -> ObservationEvidence {
+        try gate()
+        guard let latestEvidence else { throw staleEvidence() }
+        try latestEvidence.validate(receipt: receipt, context: context)
+        return latestEvidence
+    }
+
+    private nonisolated func validateEvidenceWindow(_ window: WindowDescriptor, sourceGeneration: UInt64, epoch: UInt64, image: Bool) throws {
+        func check() throws {
+            try Self.requireActive(sampleState())
+            guard sessionEpoch.load(ordering: .relaxed) == epoch else { throw staleEvidence() }
+            let grants = permissions.currentPermissions()
+            guard grants.accessibility == .granted, !image || grants.screenRecording == .granted else {
+                throw MCLError(code: .permissionDenied, message: "Observation permission changed.")
+            }
+        }
+        try check()
+        let rows = try backend.inventory(bundleID: nil, windowID: window.windowID, accessibility: true)
+        guard rows.count == 1, let row = rows.first, row.windowID == window.windowID, row.generation == sourceGeneration,
+              row.process == window.process, row.documentID == window.documentID, row.bounds == window.bounds,
+              row.isMinimized == window.isMinimized, row.isShelved == window.isShelved, row.isOnScreen == window.isOnScreen else { throw staleEvidence() }
+        guard !protected(row) else { throw MCLError(code: .protectedSurface, message: "Window became protected.") }
+        try check()
     }
 
     public func observeWindow(windowHandle: String, surface: String = "window", sinceReceipt: String? = nil, find: FindQuery? = nil,
@@ -117,6 +162,10 @@ public actor DesktopObserverService: DesktopObserverProtocol {
             throw MCLError(code: .invalidRequest, message: "Unknown surface or image options without an image request.")
         }
         let window = try resolve(windowHandle)
+        latestLease?.revoke(); latestEvidence = nil
+        let lease = ObservationLease(now: now), epoch = resolverEpoch
+        let sourceGeneration = try resolver.sourceGeneration(windowHandle, context: owner)
+        latestLease = lease
         guard !protected(window) else { throw MCLError(code: .protectedSurface, message: "Protected window.") }
         if includeImage { _ = try WindowCapturer.geometry(bounds: window.bounds, crop: crop, maxEdge: maxEdge) }
         let grants = permissions.currentPermissions()
@@ -124,7 +173,16 @@ public actor DesktopObserverService: DesktopObserverProtocol {
             throw MCLError(code: .permissionDenied, message: "Accessibility permission is not granted.")
         }
         let snapshot: SemanticSnapshot?
-        do { snapshot = grants.accessibility == .granted ? try backend.scan(window: window, surface: scope, lane: owner.laneID) : nil }
+        let bound: BoundAXScan?
+        do {
+            if grants.accessibility == .granted, let scanner = backend as? any BoundAXScanning {
+                bound = try scanner.boundScan(window: window, surface: scope, lane: owner.laneID)
+                snapshot = bound?.snapshot
+            } else {
+                bound = nil
+                snapshot = grants.accessibility == .granted ? try backend.scan(window: window, surface: scope, lane: owner.laneID) : nil
+            }
+        }
         catch let error as MCLError { try gate(); throw error }
         catch { try gate(); throw MCLError(code: .windowTargetUnverified, message: "Scoped accessibility query failed.") }
         try gate()
@@ -174,6 +232,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                                              "coverage": .string(snapshot == nil ? "pixels_only" : "exact_ax"),
                                              "complete": .bool(snapshot?.complete ?? false)]
         let text: String
+        var projectionReceipt: String?
         if let snapshot {
             if let why = snapshot.truncatedBy { metadata["truncatedBy"] = .string(why) }
             if let find {
@@ -184,9 +243,10 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                 if let cursor = hits.cursor { metadata["cursor"] = .string(cursor) }
             } else {
                 let baseline = deliveredViews.last { $0.receipt == sinceReceipt && $0.target == windowHandle && $0.surface == scope }
-                let view = await projector.project(snapshot: snapshot, clientID: context.clientID, sinceReceipt: baseline?.receipt, budget: ProjectionBudget())
+                let view = await projector.project(snapshot: snapshot, clientID: context.clientID, sinceReceipt: baseline?.projection, budget: ProjectionBudget())
                 text = view.compactText
                 metadata["receipt"] = .string(view.receipt)
+                projectionReceipt = view.receipt
                 metadata["mode"] = .string(view.mode)
                 metadata["complete"] = .bool(view.complete && snapshot.complete)
                 if let cursor = view.cursor { metadata["cursor"] = .string(cursor) }
@@ -196,10 +256,12 @@ public actor DesktopObserverService: DesktopObserverProtocol {
             metadata["truncatedBy"] = .string("exact_ax_unavailable")
         }
         var content: [MCPContentBlock] = [.text(text + (imageOmission.map { "\nimage withheld: " + $0 } ?? ""))]
+        var imageGeometry: ObservationImageGeometry?
         if let why = imageOmission { metadata["imageOmission"] = .string(why) }
         if let image {
             try gate()
             let payload = await projector.deduplicateImage(clientID: context.clientID, targetHandle: windowHandle, payload: image, force: false)
+            if payload.dataBase64 != nil || payload.sameImage { imageGeometry = ObservationImageGeometry(payload) }
             var info: [String: JSONValue] = ["imageID": .string(payload.imageID), "mimeType": .string(payload.mimeType), "sha256": .string(payload.sha256),
                                              "width": .int(Int64(payload.width)), "height": .int(Int64(payload.height)), "scale": .double(payload.scale), "sameImage": .bool(payload.sameImage)]
             if let origin = payload.cropOrigin { info["cropOrigin"] = .array([origin.x, origin.y, origin.width, origin.height].map(JSONValue.double)) }
@@ -212,10 +274,25 @@ public actor DesktopObserverService: DesktopObserverProtocol {
             throw MCLError(code: .permissionDenied, message: "Observation permission changed.")
         }
         try gate()
-        if find == nil, let receipt = metadata["receipt"]?.stringValue {
+        if let bound {
+            guard bound.snapshot.targetHandle == window.handle, bound.snapshot.generation == window.generation,
+                  bound.snapshot.laneAlias == context.laneID else { throw staleEvidence() }
+            let receipt = "obs_" + UUID().uuidString
+            metadata["receipt"] = .string(receipt)
+            if latestLease === lease, imageOmission != "privacy_changed" {
+                let hasImage = imageGeometry != nil
+                latestEvidence = ObservationEvidence(receipt: receipt, window: window, nodes: bound.snapshot.nodes, surface: scope,
+                    complete: metadata["complete"]?.boolValue == true, imageGeometry: imageGeometry,
+                    owner: context, lease: lease, validateWindow: { [weak self] in
+                        guard let self else { throw staleEvidence() }
+                        try self.validateEvidenceWindow(window, sourceGeneration: sourceGeneration, epoch: epoch, image: hasImage)
+                    }, element: bound.element)
+            }
+        }
+        if let projectionReceipt, let receipt = metadata["receipt"]?.stringValue {
             deliveredViews.removeAll { $0.receipt == receipt }
             if deliveredViews.count == 64 { deliveredViews.removeFirst() }
-            deliveredViews.append((receipt, windowHandle, scope))
+            deliveredViews.append((receipt, projectionReceipt, windowHandle, scope))
         }
         return MCPCallResult(content: content, structuredContent: .object(metadata))
     }

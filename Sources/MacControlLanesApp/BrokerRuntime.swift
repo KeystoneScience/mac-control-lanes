@@ -10,6 +10,7 @@ struct BrokerDependencies: Sendable {
     let vm: any VMSupervisorProtocol
     let router: any AppRouterProtocol
     let toolExecutor: any MCPToolExecutorProtocol
+    var retire: @MainActor @Sendable (SessionContext) async -> Void = { _ in }
 }
 
 enum BrokerRole: String, Sendable { case host, guest }
@@ -63,12 +64,14 @@ final class BrokerState {
     private let store: PairingStore
     private var ledger: PairingLedger
     private var sessions: [UUID: SessionContext] = [:]
+    @ObservationIgnored fileprivate var onDisconnect: (UUID, SessionContext) -> Void = { _, _ in }
+    @ObservationIgnored fileprivate var onPause: () -> Void = {}
 
     init(role: BrokerRole, store: PairingStore) throws {
         self.store = store
         let ledger = try store.load()
         self.ledger = ledger
-        storage = Mutex(BrokerSnapshot(isPaused: ledger.paused, pairedClients: ledger.pairedCount, role: role))
+        storage = Mutex(BrokerSnapshot(isPaused: ledger.paused, pairedClients: ledger.pairedCount, allowForegroundDefault: role == .host, role: role))
         publish(.started)
     }
 
@@ -117,7 +120,7 @@ final class BrokerState {
     func setPaused(_ paused: Bool) throws {
         var next = ledger
         next.paused = paused
-        if paused { ledger = next; publish(.paused) }
+        if paused { ledger = next; onPause(); publish(.paused) }
         try store.save(next)
         if !paused { ledger = next; publish(.resumed) }
     }
@@ -139,7 +142,7 @@ final class BrokerState {
     func revoke(_ id: UUID? = nil) throws {
         ledger.clients = ledger.clients.filter { id != nil && $0.value != id }
         if id == nil || ledger.guestHost?.id == id { ledger.guestHost?.revoked = true }
-        sessions = sessions.filter { id != nil && $0.value.clientID != id?.uuidString }
+        for (key, context) in sessions where id == nil || context.clientID == id?.uuidString { disconnect(key) }
         publish(id == nil ? .revokedAll : .revoked)
         do { try store.save(ledger) } catch {
             try? setPaused(true)
@@ -172,7 +175,9 @@ final class BrokerState {
             var next = ledger
             next.guestHost = .init(digest: digest, id: UUID(), revoked: false)
             try store.save(next)
-            if let previous = ledger.guestHost { sessions = sessions.filter { $0.value.clientID != previous.id.uuidString } }
+            if let previous = ledger.guestHost {
+                for (key, context) in sessions where context.clientID == previous.id.uuidString { disconnect(key) }
+            }
             ledger = next
             publish(.paired)
         }
@@ -192,7 +197,7 @@ final class BrokerState {
     }
 
     func disconnect(_ session: UUID) {
-        if sessions.removeValue(forKey: session) != nil { publish(.disconnected) }
+        if let context = sessions.removeValue(forKey: session) { onDisconnect(session, context); publish(.disconnected) }
     }
 
     func authorize(_ session: UUID, mutation: Bool) throws -> SessionContext {
@@ -203,7 +208,7 @@ final class BrokerState {
         return context
     }
 
-    static var denied: MCLError { MCLError(code: .unauthorized, message: "Client or operation is not authorized.") }
+    nonisolated static var denied: MCLError { MCLError(code: .unauthorized, message: "Client or operation is not authorized.") }
 }
 
 @MainActor
@@ -212,11 +217,24 @@ final class BrokerRuntime {
     let directory: URL
     private let dependencies: BrokerDependencies
     private var refreshing = false
+    private struct Pending {
+        let session: UUID, mutation: Bool, task: Task<MCPCallResult, Never>
+    }
+    private var pending: [UUID: Pending] = [:]
 
     init(directory: URL, role: BrokerRole, dependencies: BrokerDependencies) throws {
         self.directory = directory
         self.dependencies = dependencies
         state = try BrokerState(role: role, store: PairingStore(directory: directory))
+        state.onPause = { [weak self] in self?.pending.values.filter(\.mutation).forEach { $0.task.cancel() } }
+        state.onDisconnect = { [weak self] session, context in
+            let calls = self?.pending.values.filter { $0.session == session } ?? []
+            calls.forEach { $0.task.cancel() }
+            Task {
+                for call in calls { _ = await call.task.value }
+                await dependencies.retire(context)
+            }
+        }
     }
 
     func refreshStatus() async {
@@ -251,64 +269,36 @@ final class BrokerRuntime {
 
     fileprivate func call(_ name: String, arguments: [String: JSONValue], session: UUID) async -> MCPCallResult {
         do {
-            let context = try state.authorize(session, mutation: !Self.passiveTools.contains(name))
+            let mutation = !Self.passiveTools.contains(name)
+            let context = try state.authorize(session, mutation: mutation)
             if state.snapshot().role == .guest {
                 guard Self.guestTools.contains(name), context.laneKind == .desktop, context.laneID == "desktop" else { throw BrokerState.denied }
-                return await callGuest(name, arguments: arguments, context: context)
             }
-            if name == "status", arguments.isEmpty, context.laneKind == .desktop {
-                await refreshStatus()
-                return Self.statusResult(state.snapshot())
+            let key = UUID()
+            let task = Task { [dependencies] in
+                guard !Task.isCancelled else { return MCPCallResult.error(BrokerState.denied) }
+                return await dependencies.toolExecutor.callTool(name: name, arguments: arguments, context: context)
             }
-            return await dependencies.toolExecutor.callTool(name: name, arguments: arguments, context: context)
+            pending[key] = Pending(session: session, mutation: mutation, task: task)
+            defer { pending.removeValue(forKey: key) }
+            let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            _ = try state.authorize(session, mutation: mutation)
+            if name == "status", [.desktop, .unified].contains(context.laneKind), !result.isError,
+               let structured = result.structuredContent,
+               let report = try? JSONDecoder().decode(SystemStatusReport.self, from: JSONEncoder().encode(structured)) {
+                state.report(report, vmState: report.vm.state)
+                return Self.statusResult(state.snapshot(), allowForeground: context.allowForeground)
+            }
+            return result
         } catch let error as MCLError { return .error(error) } catch { return .error(BrokerState.denied) }
     }
 
     private static let passiveTools: Set<String> = ["status", "observe", "verify_state", "wait_for_user"]
     private static let guestTools = passiveTools.union(["act", "manage"])
 
-    private func callGuest(_ name: String, arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
-        switch name {
-        case "status":
-            await refreshStatus()
-            return Self.statusResult(state.snapshot())
-        case "act": return await dependencies.input.executeAct(arguments: arguments, context: context)
-        case "manage": return await dependencies.input.executeManage(arguments: arguments, context: context)
-        case "verify_state": return await dependencies.input.executeVerifyState(arguments: arguments, context: context)
-        case "wait_for_user": return await dependencies.input.executeWaitForUser(arguments: arguments, context: context)
-        case "observe":
-            do {
-                let request = try JSONDecoder().decode(ObservationRequest.self, from: JSONEncoder().encode(arguments))
-                return try await dependencies.observer.observeWindow(windowHandle: request.window, surface: request.surface ?? "window",
-                    sinceReceipt: request.since, find: request.find.map { FindQuery(text: $0.text, role: $0.role, withinRef: $0.within) },
-                    includeImage: request.image != nil, crop: try request.image?.rect(), maxEdge: request.image?.maxEdge, context: context)
-            } catch let error as MCLError { return .error(error) } catch {
-                return .error(MCLError(code: .invalidRequest, message: "Invalid guest observation."))
-            }
-        default: return .error(BrokerState.denied)
-        }
-    }
-
-    private struct ObservationRequest: Decodable {
-        let window: String
-        let surface, since: String?
-        let find: Find?, image: Image?
-        struct Find: Decodable { let text, role, within: String? }
-        struct Image: Decodable {
-            let crop: [Int]?, maxEdge: Int?
-            func rect() throws -> RectValue? {
-                guard let crop else { return nil }
-                guard crop.count == 4, crop[0] >= 0, crop[1] >= 0, crop[2] > 0, crop[3] > 0 else {
-                    throw MCLError(code: .invalidRequest, message: "Invalid window crop.")
-                }
-                return RectValue(x: Double(crop[0]), y: Double(crop[1]), width: Double(crop[2]), height: Double(crop[3]))
-            }
-        }
-    }
-
-    static func statusResult(_ snapshot: BrokerSnapshot) -> MCPCallResult {
+    static func statusResult(_ snapshot: BrokerSnapshot, allowForeground: Bool) -> MCPCallResult {
         let report = SystemStatusReport(sessionState: snapshot.sessionState, permissions: snapshot.permissions,
-            allowForegroundDefault: snapshot.allowForegroundDefault, vm: VMStatusSnapshot(state: snapshot.vm), activeSessions: snapshot.activeSessions)
+            allowForegroundDefault: allowForeground && snapshot.allowForegroundDefault, vm: VMStatusSnapshot(state: snapshot.vm), activeSessions: snapshot.activeSessions)
         let structured = try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(report))
         return .text("\(snapshot.role.rawValue) · \(snapshot.sessionState.rawValue)", structured: structured)
     }

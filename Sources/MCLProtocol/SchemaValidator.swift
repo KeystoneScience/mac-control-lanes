@@ -2,6 +2,7 @@ import Foundation
 import MCLContracts
 
 public enum SchemaValidator {
+    static let browserFormFieldCount = 1...16
     private typealias Fields = [String: JSONValue]
 
     public static func validate(name: String, arguments: [String: JSONValue], lane: LaneKind = .unified) throws {

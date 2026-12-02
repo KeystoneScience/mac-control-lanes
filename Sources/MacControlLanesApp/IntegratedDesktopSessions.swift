@@ -1,0 +1,90 @@
+#if MCL_INTEGRATED_TRANSPORTS
+import Foundation
+import MCLContracts
+import MCLDesktopInput
+import MCLDesktopObserve
+
+@MainActor final class IntegratedDesktopSessions: DesktopInputProtocol {
+    private struct Session {
+        let observer: DesktopObserverService, driver: ObservationInputBridge, input: DesktopInputService
+    }
+    private let projector: any SemanticProjectorProtocol, router: any AppRouterProtocol
+    private let journal: RequestLedger, oracle: SessionOracle, permissions: PermissionProbe
+    private var sessions: [InputScope: Session] = [:]
+
+    init(projector: any SemanticProjectorProtocol, router: any AppRouterProtocol, journal: RequestLedger,
+         oracle: SessionOracle, permissions: PermissionProbe) {
+        self.projector = projector; self.router = router; self.journal = journal; self.oracle = oracle; self.permissions = permissions
+    }
+
+    private func session(_ context: SessionContext) -> Session {
+        let key = InputScope(context)
+        if let existing = sessions[key] { return existing }
+        let driver = ObservationInputBridge(router: router)
+        let session = Session(observer: DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions),
+                              driver: driver, input: DesktopInputService(driver: driver, router: router, ledger: journal))
+        sessions[key] = session
+        return session
+    }
+
+    func retire(_ context: SessionContext) { sessions.removeValue(forKey: InputScope(context)) }
+
+    func observe(_ args: [String: JSONValue], context: SessionContext) async throws -> MCPCallResult {
+        guard let window = args["window"]?.stringValue else { throw MCLError(code: .invalidRequest, message: "Missing window.") }
+        let service = session(context), image = args["image"]
+        let find = args["find"].map { FindQuery(text: $0["text"]?.stringValue, role: $0["role"]?.stringValue,
+            withinRef: $0["within"]?.stringValue, limit: args["limit"]?.intValue ?? 5) }
+        var crop: RectValue?
+        if let box = image?["crop"]?.arrayValue?.compactMap(\.doubleValue), box.count == 4 {
+            crop = RectValue(x: box[0], y: box[1], width: box[2], height: box[3])
+        }
+        let result = try await service.observer.observeWindow(windowHandle: window, surface: args["surface"]?.stringValue ?? "window",
+            sinceReceipt: args["since"]?.stringValue, find: find, includeImage: image != nil, crop: crop,
+            maxEdge: image?["maxEdge"]?.intValue, context: context)
+        guard var metadata = result.structuredContent?.objectValue else { return result }
+        if metadata["complete"] != .bool(true) { await service.input.recordIncompleteObservation(window: window, context: context) }
+        if find == nil, let receipt = metadata["receipt"]?.stringValue {
+            do {
+                let evidence = try await service.observer.lastObservationEvidence(for: receipt, context: context)
+                try service.driver.register(evidence, context: context)
+                metadata["inputReceipt"] = .bool(true)
+            } catch { metadata["inputReceipt"] = .bool(false) }
+        }
+        return MCPCallResult(content: result.content, isError: result.isError, structuredContent: .object(metadata))
+    }
+
+    func executeAct(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
+        await session(context).input.executeAct(arguments: arguments, context: context)
+    }
+    func executeManage(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
+        let service = session(context)
+        guard arguments["op"] == .string("window.list") else { return await service.input.executeManage(arguments: arguments, context: context) }
+        do {
+            let app = arguments["app"]?.stringValue
+            func bundle(for token: String) throws -> String {
+                let apps = try service.driver.readManagement(["op": .string("app.list")], context: context).arrayValue ?? []
+                guard let bundle = apps.first(where: { $0["app"] == .string(token) })?["bundleId"]?.stringValue,
+                      apps.filter({ $0["bundleId"] == .string(bundle) }).count == 1 else {
+                    throw MCLError(code: .staleRef, message: "App token has no unique current process.")
+                }
+                return bundle
+            }
+            let scope = try app.map(bundle(for:))
+            let rows = try await service.observer.listWindows(appBundleID: scope)
+            guard try app.map(bundle(for:)) == scope else { throw MCLError(code: .staleRef, message: "App identity changed.") }
+            return .text("window.list", structured: .object(["result": .array(rows.map { row in
+                var fields: [String: JSONValue] = ["window": .string(row.handle), "bundleId": .string(row.process.bundleID)]
+                if let app { fields["app"] = .string(app) }
+                return .object(fields)
+            })]))
+        } catch let error as MCLError { return .error(error) }
+        catch { return .error(MCLError(code: .windowTargetUnverified, message: "Could not verify windows.")) }
+    }
+    func executeVerifyState(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
+        await session(context).input.executeVerifyState(arguments: arguments, context: context)
+    }
+    func executeWaitForUser(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
+        await session(context).input.executeWaitForUser(arguments: arguments, context: context)
+    }
+}
+#endif

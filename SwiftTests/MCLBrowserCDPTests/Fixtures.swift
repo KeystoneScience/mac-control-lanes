@@ -26,13 +26,16 @@ actor FakeCDP: CDPTransportProtocol {
     private(set) var calls: [WireCall] = []
     private var inventory: [String: CDPTargetInfo] = [:]
     private var replies: [String: Result<CDPFields, MCLError>] = [:]
+    private var pause: (method: String, entered: Counter, resume: Counter)?
     init() { (events, sink) = AsyncStream.makeStream() }
 
     func publish(_ info: CDPTargetInfo) { inventory[info.targetID] = info }
     func emit(_ event: CDPEvent) { sink.yield(event) }
     func reply(_ method: String, _ result: Result<CDPFields, MCLError>) { replies[method] = result }
+    func pauseNext(_ method: String, entered: Counter, resume: Counter) { pause = (method, entered, resume) }
     func send(_ method: String, params: CDPFields, sessionId: String?) async throws -> CDPFields {
         calls.append(WireCall(method: method, params: params, session: sessionId))
+        if let gate = pause, gate.method == method { pause = nil; await gate.entered.increment(); await gate.resume.wait(for: 1) }
         if let reply = replies[method] { return try reply.get() }
         let id = params["targetId"]?.stringValue ?? sessionId.map { String($0.dropFirst(2)) } ?? ""
         switch method {

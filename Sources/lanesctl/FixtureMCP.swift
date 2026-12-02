@@ -1,12 +1,14 @@
 import Darwin
 import Foundation
 import MCLContracts
+import MCLProtocol
 
 enum WireJSON {
     static func data<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]; return try encoder.encode(value)
     }
     static func value<T: Encodable>(_ item: T) throws -> JSONValue { try JSONDecoder().decode(JSONValue.self, from: data(item)) }
+    static func decode<T: Decodable>(_ type: T.Type, _ value: JSONValue) throws -> T { try JSONDecoder().decode(type, from: data(value)) }
     static func text(_ value: JSONValue) -> String { (try? String(decoding: data(value), as: UTF8.self)) ?? "null" }
 }
 
@@ -23,10 +25,11 @@ enum StandaloneProviderFactory {
         let kind: LaneKind
         if lane == "unified" { kind = .unified }
         else if lane.hasPrefix("worker:") || lane.contains("chrome-headless") { kind = .chromeHeadless }
-        else if lane == "browser" || lane.hasPrefix("chrome") || lane.hasPrefix("profile:") || definition["lane"] == .string("browser") { kind = .chrome }
+        else if lane == "browser" || lane.hasPrefix("chrome") || lane.hasPrefix("profile:") || (lane == "fixture" && definition["lane"] == .string("browser")) { kind = .chrome }
         else { kind = .desktop }
         let context = SessionContext(clientID: "fixture", laneID: lane, laneKind: kind, allowForeground: false)
-        return FixtureSession(provider: try makeProvider(definition), context: context)
+        let scenario = try definition["schema_version"].map { _ in try ScenarioFixture(definition, lane: kind) }
+        return FixtureSession(provider: try makeProvider(scenario == nil ? definition : .object([:])), context: context, scenario: scenario)
     }
 }
 
@@ -41,7 +44,7 @@ private actor FixtureProvider: MCPToolExecutorProtocol {
         self.state = state; self.calls = calls
     }
 
-    func listTools(context: SessionContext) -> [MCPToolDefinition] { FixtureCatalog.tools(for: context.laneKind) }
+    func listTools(context: SessionContext) -> [MCPToolDefinition] { CompactCatalog.tools(for: context.laneKind) }
 
     func callTool(name: String, arguments: [String: JSONValue], context: SessionContext) -> MCPCallResult {
         func result(_ payload: JSONValue) -> MCPCallResult { .text(WireJSON.text(payload), structured: payload) }
@@ -88,6 +91,7 @@ private actor FixtureProvider: MCPToolExecutorProtocol {
 struct FixtureSession {
     let provider: any MCPToolExecutorProtocol
     let context: SessionContext
+    let scenario: ScenarioFixture?
     private(set) var initialized = false
 
     mutating func response(_ data: Data) async throws -> Data? {
@@ -105,56 +109,57 @@ struct FixtureSession {
         switch method {
         case "initialize":
             guard !initialized else { return try error(id, -32600, "Already initialized") }; initialized = true
-            result = .object(["protocolVersion": .string(MCLConstants.mcpProtocolVersion), "capabilities": .object(["tools": .object([:])]), "serverInfo": .object(["name": .string("lanesctl-fixture"), "version": .string(MCLConstants.contractVersion)]), "instructions": .string("Offline fixture only. Observe before acting; no host access.")])
+            result = .object(["protocolVersion": .string(MCLConstants.mcpProtocolVersion), "capabilities": .object(["tools": .object([:])]), "serverInfo": .object(["name": .string("lanesctl-fixture"), "version": .string(MCLConstants.contractVersion)]), "instructions": .string(CompactCatalog.instructions)])
         case "ping": result = .object([:])
+        case "benchmark/prepareTurn", "benchmark/state":
+            guard let scenario else { return try error(id, -32601, "No benchmark scenario") }
+            guard initialized else { return try error(id, -32002, "Initialize first") }
+            if method == "benchmark/state" {
+                guard params.isEmpty else { return try error(id, -32602, "Expected empty params") }
+                result = .object(["state": await scenario.state])
+            } else {
+                do { try await scenario.prepare(params) } catch let failure { return try error(id, -32602, String(describing: failure)) }
+                result = .object(["ok": .bool(true)])
+            }
         case "tools/list", "tools/call":
             guard initialized else { return try error(id, -32002, "Initialize first") }
-            let tools = await provider.listTools(context: context)
-            if method == "tools/list" { result = .object(["tools": try WireJSON.value(tools)]) }
+            if method == "tools/list" { result = .object(["tools": try WireJSON.value(CompactCatalog.tools(for: context.laneKind))]) }
             else {
-                guard let name = params["name"]?.stringValue, let tool = tools.first(where: { $0.name == name }), let args = (params["arguments"] ?? .object([:])).objectValue,
-                      Self.accepts(.object(args), schema: tool.inputSchema) else { return try error(id, -32602, "Invalid fixture tool or arguments") }
-                result = try await WireJSON.value(provider.callTool(name: name, arguments: args, context: context))
+                guard params.keys.allSatisfy({ ["name", "arguments", "_meta"].contains($0) }), let name = params["name"]?.stringValue,
+                      let args = (params["arguments"] ?? .object([:])).objectValue else { return try error(id, -32602, "Expected tool name and arguments") }
+                do {
+                    if let scenario { result = try await WireJSON.value(scenario.call(name, args)) }
+                    else {
+                        try SchemaValidator.validate(name: name, arguments: args, lane: context.laneKind)
+                        result = try await WireJSON.value(provider.callTool(name: name, arguments: args, context: context))
+                    }
+                } catch let failure as MCLError { return try error(id, -32602, failure.message) }
             }
         default: return try error(id, -32601, "Method not found")
         }
         return try WireJSON.data(JSONValue.object(["jsonrpc": .string("2.0"), "id": id, "result": result]))
     }
 
-    private func parseError() throws -> Data { try WireJSON.data(JSONValue.object(["jsonrpc": .string("2.0"), "id": .null, "error": .object(["code": .int(-32700), "message": .string("Parse error")])])) }
-
-    private static func accepts(_ value: JSONValue, schema: JSONValue, definitions: JSONValue? = nil) -> Bool {
-        let defs = definitions ?? schema["$defs"]
-        if let ref = schema["$ref"]?.stringValue { guard ref.hasPrefix("#/$defs/"), let target = defs?[String(ref.dropFirst(8))] else { return false }; return accepts(value, schema: target, definitions: defs) }
-        if let options = schema["oneOf"]?.arrayValue { return options.filter { accepts(value, schema: $0, definitions: defs) }.count == 1 }
-        if let choices = schema["enum"]?.arrayValue { return choices.contains(value) }
-        let type: String
-        switch value { case .null: type = "null"; case .bool: type = "boolean"; case .string: type = "string"; case .int: type = "integer"; case .double: type = "number"; case .array: type = "array"; case .object: type = "object" }
-        let types = schema["type"]?.arrayValue ?? [schema["type"] ?? .null]
-        guard types.contains(.string(type)) || (type == "integer" && types.contains(.string("number"))) else { return false }
-        if let fields = value.objectValue {
-            let props = schema["properties"]?.objectValue ?? [:]
-            if let required = schema["required"]?.arrayValue, !required.allSatisfy({ fields[$0.stringValue ?? ""] != nil }) { return false }
-            return fields.allSatisfy { key, item in props[key].map { accepts(item, schema: $0, definitions: defs) } ?? (schema["additionalProperties"] != .bool(false)) }
-        }
-        if let array = value.arrayValue {
-            if array.count < (schema["minItems"]?.intValue ?? 0) || array.count > (schema["maxItems"]?.intValue ?? Int.max) { return false }
-            if let item = schema["items"] { return array.allSatisfy { accepts($0, schema: item, definitions: defs) } }
-        }
-        return true
-    }
+    private func parseError(_ message: String = "Parse error") throws -> Data { try WireJSON.data(JSONValue.object(["jsonrpc": .string("2.0"), "id": .null, "error": .object(["code": .int(-32700), "message": .string(message)])])) }
 
     mutating func serve() async throws {
-        var pending = Data()
+        var pending = Data(), dropping = false
+        func emit(_ data: Data) throws { var line = data; line.append(10); try FileHandle.standardOutput.write(contentsOf: line) }
         while true {
             guard let chunk = try SocketRelay.readSome(STDIN_FILENO) else { continue }
-            pending.append(chunk)
-            while let end = pending.firstIndex(of: 10) ?? (chunk.isEmpty && !pending.isEmpty ? pending.endIndex : nil) {
-                let line = pending[..<end]; guard line.count <= SocketRelay.limit else { throw CLIError("Fixture request exceeds 4 MiB") }
-                if var reply = try await response(line) { reply.append(10); try FileHandle.standardOutput.write(contentsOf: reply) }
-                pending.removeFirst(end - pending.startIndex + (end == pending.endIndex ? 0 : 1))
+            if chunk.isEmpty { if !pending.isEmpty { try emit(parseError("Unterminated frame")) }; return }
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                let newline = chunk[start...].firstIndex(of: 10), end = newline ?? chunk.endIndex
+                if !dropping {
+                    if end - start > MCPStdioServer.maxFrameBytes - pending.count {
+                        pending.removeAll(); dropping = true; try emit(parseError("Frame exceeds 4 MiB"))
+                    } else { pending.append(contentsOf: chunk[start..<end]) }
+                }
+                guard let newline else { break }
+                if !dropping, let reply = try await response(pending) { try emit(reply) }
+                pending.removeAll(); dropping = false; start = chunk.index(after: newline)
             }
-            guard pending.count <= SocketRelay.limit else { throw CLIError("Fixture request exceeds 4 MiB") }; if chunk.isEmpty { return }
         }
     }
 }

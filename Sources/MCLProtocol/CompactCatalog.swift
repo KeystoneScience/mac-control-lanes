@@ -89,7 +89,7 @@ public enum CompactCatalog {
         tool("browser_act", "Act on observed page refs.", ["tab": text,
             "action": choices("click type press select check hover fill_form"), "ref": text, "text": text,
             "key": text, "value": text, "checked": flag, "fields": array(object(["ref": text, "value": text,
-                "action": choices("type select check"), "checked": flag], "ref"), 1...8)], "action"),
+                "action": choices("type select check"), "checked": flag], "ref"), SchemaValidator.browserFormFieldCount)], "action"),
         tool("browser_evaluate", "Evaluate in an authorized page.", ["tab": text, "expression": text, "timeout_ms": integer], "expression"),
         tool("browser_screenshot", "Capture viewport or ref.", ["tab": text, "ref": text, "force": flag]),
         tool("browser_close", "Release this browser session.", [:]),

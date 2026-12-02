@@ -4,6 +4,21 @@ import MCLContracts
 import Testing
 
 @Suite("MacControlLanesAppTests") struct MacControlLanesAppTests {
+    #if MCL_INTEGRATED_TRANSPORTS
+    @Test func integratedUnixSocketCatalogsValidationAndLiveRevocation() throws {
+        let execution = try run(binary("MacControlLanes"), ["--self-test"])
+        let report = try #require(execution.json()["integratedSocket"])
+        #expect(execution.status == 0)
+        #expect(report["desktop"]?.arrayValue?.compactMap(\.stringValue) == ["observe", "act", "manage", "status", "verify_state", "wait_for_user"])
+        #expect(report["browser"]?.arrayValue?.compactMap(\.stringValue) == ["browser_tabs", "browser_navigate", "browser_snapshot", "browser_find", "browser_act", "browser_evaluate", "browser_screenshot", "browser_close", "chrome_profile_auth_status"])
+        #expect(report["status"]?["activeSessions"] == .int(2))
+        #expect(report["status"]?["sessionState"] == .string("unknown"))
+        #expect(report["offlineProfileCount"] == .int(1))
+        #expect(report["invalidAct"]?["error"] == .string("invalid_request"))
+        #expect(report["foregroundObserve"]?["error"] == .string("foreground_disallowed"))
+        for key in ["pausedAct", "revokedAct", "pausedBrowser", "revokedBrowser"] { #expect(report[key]?["error"] == .string("unauthorized")) }
+    }
+    #endif
     @Test func pairingLifecycleAndGuestIsolation() throws {
         let result = try run(binary("MacControlLanes"), ["--self-test"])
         #expect(result.status == 0)

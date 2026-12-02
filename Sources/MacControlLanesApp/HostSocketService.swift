@@ -10,9 +10,24 @@ import MCLProtocol
     private let listener: UnixSocketServer
     private let resolveLane: ResolveLane
     private var acceptTask: Task<Void, Never>?
-    private var clients: [UUID: Task<Void, Never>] = [:]
+    private var clients: [UUID: (task: Task<Void, Never>, socket: UnixSocketConnection)] = [:]
 
-    init(runtime: BrokerRuntime, path: String, resolveLane: @escaping ResolveLane = { $0 == "desktop" ? .desktop : nil }) throws {
+    nonisolated static func laneKind(_ lane: String) -> LaneKind? {
+        switch lane {
+        case "desktop": return .desktop
+        case "chrome": return .chrome
+        case "chrome-headless": return .chromeHeadless
+        case "unified": return .unified
+        default:
+            for (prefix, kind): (String, LaneKind) in [("chrome-headless-", .chromeHeadless), ("chrome-", .chrome), ("profile:", .chrome), ("worker:", .chromeHeadless), ("vm:", .vm), ("remote:", .remote)] where lane.hasPrefix(prefix) {
+                let id = lane.dropFirst(prefix.count)
+                return id.wholeMatch(of: /[a-z][a-z0-9-]{0,31}/) == nil ? nil : kind
+            }
+            return nil
+        }
+    }
+
+    init(runtime: BrokerRuntime, path: String, resolveLane: @escaping ResolveLane = HostSocketService.laneKind) throws {
         guard runtime.state.snapshot().role == .host else { throw BrokerState.denied }
         self.runtime = runtime
         self.resolveLane = resolveLane
@@ -36,12 +51,12 @@ import MCLProtocol
                 do {
                     let socket = try await listener.accept()
                     let laneID = socket.requestedLane ?? "desktop"
-                    guard clients.count < 64, let id = UUID(uuidString: socket.clientID), let lane = resolveLane(laneID),
+                    guard !Task.isCancelled, clients.count < 64, let id = UUID(uuidString: socket.clientID), let lane = resolveLane(laneID),
                           let connection = try? runtime.acceptVerifiedClient(id: id, lane: lane, laneID: laneID, surface: socket.requestedSurface ?? .compact) else {
                         socket.close(); continue
                     }
                     let key = UUID()
-                    clients[key] = Task {
+                    let task = Task {
                         let context = SessionContext(clientID: id.uuidString, laneID: laneID, laneKind: lane, surface: socket.requestedSurface ?? .compact)
                         let server = MCPStdioServer(context: context, executor: connection)
                         try? await server.run(read: {
@@ -52,6 +67,7 @@ import MCLProtocol
                         await connection.close()
                         clients.removeValue(forKey: key)
                     }
+                    clients[key] = (task, socket)
                 } catch { if !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)) } }
             }
         }
@@ -60,39 +76,8 @@ import MCLProtocol
     @objc func stop() {
         NotificationCenter.default.removeObserver(self)
         acceptTask?.cancel(); listener.close(); acceptTask = nil
-        for task in clients.values { task.cancel() }
+        for client in clients.values { client.task.cancel(); client.socket.close() }
     }
 
-    static func probeIsolatedSocket(runtime: BrokerRuntime) async throws {
-        let manager = FileManager.default
-        let directory = URL(fileURLWithPath: "/private/tmp/mcl-test-\(UUID().uuidString)", isDirectory: true)
-        try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? manager.removeItem(at: directory) }
-        let credential = try runtime.state.approveClient()
-        let path = directory.appendingPathComponent("test.sock").path
-        let host = try HostSocketService(runtime: runtime, path: path)
-        host.start()
-        defer { host.stop() }
-        let socket = try await UnixSocketClient.connect(path: path, clientID: credential.id.uuidString, token: credential.token)
-        let watchdog = Task { try await Task.sleep(for: .seconds(5)); socket.close() }
-        defer { watchdog.cancel(); socket.close() }
-        func request(_ id: Int64, _ method: String, _ params: [String: JSONValue]) async throws -> JSONValue {
-            try await socket.send(.object(["jsonrpc": .string("2.0"), "id": .int(id), "method": .string(method), "params": .object(params)]))
-            guard let reply = try await socket.receive(), reply["id"] == .int(id), let result = reply["result"] else {
-                throw MCLError(code: .internalError, message: "Synthetic host IPC request failed.")
-            }
-            return result
-        }
-        _ = try await request(1, "initialize", ["protocolVersion": .string(MCLConstants.mcpProtocolVersion), "capabilities": .object([:]),
-            "clientInfo": .object(["name": .string("self-test"), "version": .string("1")])])
-        try await socket.send(.object(["jsonrpc": .string("2.0"), "method": .string("notifications/initialized")]))
-        let params: [String: JSONValue] = ["name": .string("status"), "arguments": .object([:])]
-        let result = try await request(2, "tools/call", params)
-        try runtime.state.revoke()
-        let revoked = try await request(3, "tools/call", params)
-        guard result["structuredContent"]?["activeSessions"] == .int(1), revoked["structuredContent"]?["error"] == .string("unauthorized") else {
-            throw MCLError(code: .internalError, message: "Synthetic host session did not enforce revocation.")
-        }
-    }
 }
 #endif
