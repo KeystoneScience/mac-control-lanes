@@ -386,7 +386,7 @@ public struct InputImageGeometry: Sendable {
             }
             try check()
             let after = frontmost()
-            if let before, let after, before != after {
+            if effect.interference != .expectedForeground, let before, let after, before != after {
                 return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected)
             }
             return InputEffect(

@@ -122,7 +122,7 @@ extension LiveMacOSInputDriver {
 
     private func foregroundTarget(_ observed: NativeInputObservation, action: InputAction, fence: InputFence, pid: pid_t) async throws {
         guard let app = NSRunningApplication(processIdentifier: pid),
-            app.activate(options: [.activateIgnoringOtherApps]) else {
+            app.activate() else {
             throw failure(.outcomeUnknown)
         }
         if read(observed.window, kAXMinimizedAttribute) as? Bool == true, try canSet(observed.window, kAXMinimizedAttribute) {

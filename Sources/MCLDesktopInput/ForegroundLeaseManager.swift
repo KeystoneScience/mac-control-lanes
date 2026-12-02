@@ -34,11 +34,17 @@ public struct ActivitySample: Sendable {
         self.lastHardwareInput = lastHardwareInput
     }
     public static func live() -> Self {
-        let any = CGEventType(rawValue: UInt32.max)!
+        let deliberate: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
         let uptime = ProcessInfo.processInfo.systemUptime
-        return Self(
-            idle: CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any),
-            lastHardwareInput: uptime - CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any))
+        let combined = deliberate
+            .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
+            .filter(\.isFinite)
+            .min() ?? CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: UInt32.max)!)
+        let hid = deliberate
+            .map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
+            .filter(\.isFinite)
+            .min() ?? CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: UInt32.max)!)
+        return Self(idle: combined, lastHardwareInput: uptime - hid)
     }
 }
 
@@ -149,7 +155,7 @@ public actor ForegroundLeaseManager {
                 try validity.check()
                 let sample = probe()
                 guard sample.lastHardwareInput.isFinite,
-                    abs(sample.lastHardwareInput - initial.lastHardwareInput) < 0.002
+                    abs(sample.lastHardwareInput - initial.lastHardwareInput) < 0.08
                 else {
                     throw failure(.busy, "human_intervention")
                 }

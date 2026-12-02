@@ -373,7 +373,7 @@ extension LiveMacOSInputDriver {
                     config.promptsUserIfNeeded = false
                     _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
                 }
-                guard app.activate(options: [.activateIgnoringOtherApps]) else { throw failure(.outcomeUnknown) }
+                guard app.activate() else { throw failure(.outcomeUnknown) }
                 let settled = try await settledInput(fence, timeout: 1.5, maxAttempts: 15) {
                     try self.sessionCheck(context: context)
                     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == proc.pid else { return false }
