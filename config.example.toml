@@ -1,4 +1,5 @@
 engine = "patchright" # or "playwright"
+# headless = false # removes the invisible chrome-headless lane (fresh private profile per session)
 # Repository used for auto-updates and bug-to-PR hints.
 repo = "TheMakerOfWorlds/mac-control-lanes"
 

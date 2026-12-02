@@ -309,6 +309,59 @@ class LanesTest(unittest.TestCase):
         self.assertTrue(new_file.exists())
         self.assertTrue(outside.exists())
 
+    def test_headless_lane_is_optional_and_never_shadows_a_profile(self):
+        cfg = {"profiles": {"main": {"directory": "Default"}}}
+        self.assertEqual(settings.lanes(cfg)["chrome-headless"]["args"], ["--headless"])
+        self.assertNotIn("chrome-headless", settings.lanes({**cfg, "headless": False}))
+        self.assertIn("chrome-mini-headless", settings.lanes({**cfg, "local_prefix": "mini"}))
+        self.assertEqual(settings.lanes({"profiles": {"headless": {"directory": "Default"}}})["chrome-headless"]["args"],
+                         ["headless"])
+        self.assertIn("`chrome-headless`: invisible headless Chrome", client_sync.describe_lanes(cfg))
+        with self.assertRaises(ValueError):
+            settings._validate({"headless": "no"}, True)
+
+    def test_headless_lane_runs_calls_in_parallel_and_notes_idle_restart(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_runtime_robustness import RpcClient
+        backend = (
+            "import json, sys, time\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if 'id' not in req:\n"
+            "        continue\n"
+            "    if req.get('method') == 'initialize':\n"
+            "        result = {'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'f', 'version': '1'}, 'capabilities': {'tools': {}}}\n"
+            "    elif req.get('method') == 'tools/call':\n"
+            "        result = {'content': [{'type': 'text', 'text': 'done'}]}\n"
+            "    else:\n"
+            "        result = {'tools': []}\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)\n"
+        )
+        env = dict(self.env, AGENT_HEADLESS_IDLE_TIMEOUT="0.4", MCL_LOCK_DIR=str(self.home / "locks"),
+                   MCL_MCP_CACHE_DIR=str(self.home / "cache"))
+        lock_dir = self.home / "locks"
+        lock_dir.mkdir()
+        client = RpcClient([sys.executable, "-I", str(SRC / "serialized-mcp.py"), "chrome-headless", "--headless", "--",
+                            sys.executable, "-I", "-c", backend], env)
+        self.addCleanup(client.close)
+        client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
+        self.assertIn("Invisible headless Chrome", client.wait_id(1)["result"]["instructions"])
+
+        def call(req_id):
+            client.send({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                         "params": {"name": "browser_navigate", "arguments": {"url": "https://example.com/"}}})
+            return [item["text"] for item in client.wait_id(req_id)["result"]["content"]]
+
+        # Another session holding the lane lock exclusively must not block this one.
+        with open(lock_dir / "chrome-headless.lock", "a+b") as other:
+            fcntl.flock(other, fcntl.LOCK_SH)
+            self.assertEqual(call(2), ["done"])
+        time.sleep(1.5)  # idle stop
+        first = call(3)
+        self.assertTrue(first[0].startswith("[headless] The browser had closed"), first)
+        self.assertEqual(call(4), ["done"])
+
     def test_pruner_coalesces_launches_without_waiting(self):
         from concurrent.futures import ThreadPoolExecutor
         import importlib

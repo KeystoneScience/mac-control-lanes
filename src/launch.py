@@ -88,6 +88,25 @@ def run(kind, args):
             str(paths["peekaboo_cli"]), "mcp", *pin,
             "--allow-foreground", "--allow-temporary-clipboard",
         ]
+    elif kind == "chrome" and args == ["--headless"]:
+        # Invisible Chrome with a fresh in-memory profile per session: no logins, nothing saved.
+        env = os.environ
+        ensure_short_sockets_dir(env)
+        lock_name = "chrome-headless"
+        output = DATA / "browser-output" / lock_name
+        output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run_pruner("chrome")
+        modules = DEPS / "node_modules"
+        if cfg.get("engine", "patchright") == "patchright":
+            entry, extra = modules / "patchright-core/lib/entry/mcp.js", ["--output-max-size", "209715200"]
+        else:
+            entry, extra = modules / "@playwright/mcp/cli.js", []
+        node = json.loads((DATA / "runtime.json").read_text())["node"]
+        command = python("serialized-mcp.py") + [
+            lock_name, "--headless", "--",
+            node, str(entry), "--browser", "chrome", "--headless", "--isolated",
+            "--caps", "vision,pdf,devtools", "--output-dir", str(output), *extra,
+        ]
     elif kind == "chrome" and len(args) == 1:
         profile = cfg["profiles"][args[0]]
         directory = profile["directory"]

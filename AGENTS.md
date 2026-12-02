@@ -82,7 +82,7 @@ Ask the user whether they have a second Mac to control over SSH. If yes:
 ## 6. Finish with a 5-line summary
 
 Reply with a concise **5-line summary**:
-1. Configured lanes (`peekaboo`, `chrome-<id>`, and any remote lanes) and what each is for.
+1. Configured lanes (`peekaboo`, `chrome-<id>`, `chrome-headless`, and any remote lanes) and what each is for.
 2. Reminder to restart MCP clients (Claude Code, Codex, Gemini CLI, Antigravity, Claude Desktop) to load the registered servers.
 3. Auto-update behavior: `com.mac-control-lanes.autoupdate` checks `origin/main` every 6 hours and at login, runs tests in staging, swaps `current`, verifies with `doctor.sh`, and rolls back on failure (manual update: `~/.local/share/mac-control-lanes/current/update.sh`).
 4. Health check command: `~/.local/share/mac-control-lanes/current/doctor.sh`.

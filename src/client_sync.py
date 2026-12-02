@@ -7,7 +7,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from settings import BIN, CONF, DEFAULT_REPO, HOME, atomic_write, chrome_lane, desktop_lane
+from settings import BIN, CONF, DEFAULT_REPO, HOME, atomic_write, chrome_lane, desktop_lane, headless_lane, lanes
 
 BEGIN = "# BEGIN mac-control-lanes"
 END = "# END mac-control-lanes"
@@ -148,6 +148,8 @@ def describe_lanes(cfg):
         hint = profile["summary"] if "summary" in profile else profile.get("use", "")
         detail = f" ({hint})" if hint else ""
         lines.append(f"- `{lane_name}`: Chrome, {label}{detail}, {profile['directory']} on this Mac")
+    if lanes(cfg).get(headless_lane(cfg), {}).get("args") == ["--headless"]:
+        lines.append(f"- `{headless_lane(cfg)}`: invisible headless Chrome, fresh private profile per session (no logins), on this Mac")
     for key, remote in cfg.get("remotes", {}).items():
         rlabel = remote.get("label") or key
         if remote.get("desktop", True):
