@@ -6,8 +6,9 @@ import sys
 
 DETACHED_PAGE_MESSAGE = (
     "- No page attached: Chrome disconnected the agent from this tab, usually because another extension "
-    "(such as a password manager) showed a popup in it. The tab may still be open in Chrome. "
-    "Navigate again to continue in a fresh tab."
+    "(such as a password manager) showed a popup in it. The tab is still open, and your next browser call "
+    "reconnects to it once the popup is gone. If it stays disconnected, close the popup (for example, press "
+    "Escape in that Chrome window with peekaboo) or navigate again."
 )
 
 
