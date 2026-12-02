@@ -72,9 +72,31 @@ import Testing
         #expect(replies[3]["error"]?["code"] == .int(-32602))
         #expect(replies[5]["result"]?["structuredContent"]?["error"] == .string("stale_ref"))
         #expect(replies[6]["result"]?["state"] == document["initial_state"]?["backend"])
+        let write = try #require(replies[8]["result"])
+        #expect(write["structuredContent"]?["delta"]?["body"] == .string("counterfactual edit"))
+        #expect(write["content"]?.arrayValue?.first?["text"]?.stringValue?.contains("counterfactual edit") == false)
         #expect(replies[9]["result"]?["state"]?["notes"]?["note-17"]?["body"] == .string("counterfactual edit"))
         #expect(replies[9]["result"]?["state"]?["editCount"] == .int(1))
         let patch = try #require(replies[10]["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue)
         #expect(patch.contains("~body")); #expect(patch.contains("counterfactual edit")); #expect(!patch.contains(" reset "))
+    }
+
+    @Test func exactSearchDoesNotEchoRowsButBroaderSearchStillIdentifiesMatches() throws {
+        let document = try fixture("browser/02-large-dom-1000nodes-find")
+        let turn = try #require(document["v2"]?.arrayValue?.first)
+        let exact = try #require(turn["arguments"]?.objectValue)
+        func find(_ args: [String: JSONValue]) -> (String, [String: JSONValue]) {
+            ("tools/call", ["name": .string("browser_find"), "arguments": .object(args)])
+        }
+        var broad = exact; broad["text"] = .string("calib")
+        var invalid = exact; invalid["cursor"] = .string("expired")
+        let replies = try run(document, [find(exact), find(broad), find(invalid)])
+        func text(_ index: Int) throws -> String { try #require(replies[index]["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue) }
+        let matches = try #require(replies[0]["result"]?["structuredContent"]?["matches"]?.arrayValue)
+        let ref = try #require(matches.first?["ref"]?.stringValue)
+        let summary = try text(0)
+        #expect(!summary.contains(ref)); #expect(!summary.contains("\n"))
+        #expect(try text(1).contains("Fixture calibration"))
+        #expect(try text(2).contains("cursor"))
     }
 }

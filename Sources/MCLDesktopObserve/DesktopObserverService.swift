@@ -247,26 +247,31 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                 text = view.compactText
                 metadata["receipt"] = .string(view.receipt)
                 projectionReceipt = view.receipt
-                metadata["mode"] = .string(view.mode)
+                if sinceReceipt != nil || view.mode != "full" { metadata["mode"] = .string(view.mode) }
                 metadata["complete"] = .bool(view.complete && snapshot.complete)
                 if let cursor = view.cursor { metadata["cursor"] = .string(cursor) }
             }
         } else {
-            text = "pixels_only: exact accessibility window unavailable"
+            text = "pixels_only"
             metadata["truncatedBy"] = .string("exact_ax_unavailable")
         }
-        var content: [MCPContentBlock] = [.text(text + (imageOmission.map { "\nimage withheld: " + $0 } ?? ""))]
+        var content: [MCPContentBlock] = [.text(imageOmission == nil ? text : text + "\nno image")]
         var imageGeometry: ObservationImageGeometry?
         if let why = imageOmission { metadata["imageOmission"] = .string(why) }
         if let image {
             try gate()
             let payload = await projector.deduplicateImage(clientID: context.clientID, targetHandle: windowHandle, payload: image, force: false)
             if payload.dataBase64 != nil || payload.sameImage { imageGeometry = ObservationImageGeometry(payload) }
-            var info: [String: JSONValue] = ["imageID": .string(payload.imageID), "mimeType": .string(payload.mimeType), "sha256": .string(payload.sha256),
-                                             "width": .int(Int64(payload.width)), "height": .int(Int64(payload.height)), "scale": .double(payload.scale), "sameImage": .bool(payload.sameImage)]
+            var info: [String: JSONValue] = ["imageID": .string(payload.imageID), "sha256": .string(payload.sha256),
+                                             "width": .int(Int64(payload.width)), "height": .int(Int64(payload.height)), "scale": .double(payload.scale)]
             if let origin = payload.cropOrigin { info["cropOrigin"] = .array([origin.x, origin.y, origin.width, origin.height].map(JSONValue.double)) }
+            if let base64 = payload.dataBase64, !payload.sameImage {
+                content.append(.image(dataBase64: base64, mimeType: payload.mimeType))
+            } else {
+                info["mimeType"] = .string(payload.mimeType)
+                info["sameImage"] = .bool(payload.sameImage)
+            }
             metadata["image"] = .object(info)
-            if let base64 = payload.dataBase64, !payload.sameImage { content.append(.image(dataBase64: base64, mimeType: payload.mimeType)) }
         }
         try revalidate()
         let finalGrants = permissions.currentPermissions()

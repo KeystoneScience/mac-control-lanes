@@ -55,9 +55,9 @@ public struct ChromeProfileAuthReader: Sendable {
     }
 
     private static let epoch: Double = 11_644_473_600
-    private func timestamp(_ ticks: Int64) -> JSONValue {
+    private func timestamp(_ ticks: Int64) -> JSONValue? {
         let unix = Double(ticks) / 1_000_000 - Self.epoch
-        guard (0..<253402300800).contains(unix), unix > 0 else { return .null }
+        guard (0..<253402300800).contains(unix), unix > 0 else { return nil }
         return .string(ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: unix)))
     }
 
@@ -105,10 +105,17 @@ public struct ChromeProfileAuthReader: Sendable {
         else if cookies![3] > 0 && (history?[3] ?? 0) > 0 { status = "likely_signed_in" }
         else if cookies![1] > 0 { status = "possible_session" }
         else { status = "no_recent_signal" }
-        return ["profile": .string(profile.name), "status": .string(status), "metadata_only_not_live_login": .bool(true),
-                "cookie_count": .int(cookies?[0] ?? 0), "active_cookie_count": .int(cookies?[1] ?? 0), "history_match_count": .int(history?[0] ?? 0),
-                "recent_history_match_count": .int(history?[1] ?? 0), "history_unavailable": .bool(history == nil), "last_visited_at": timestamp(history?[2] ?? 0),
-                "last_accessed_at": timestamp(cookies?[2] ?? 0), "last_site_activity_at": timestamp(max(cookies?[2] ?? 0, history?[2] ?? 0))]
+        var row: Arguments = ["profile": .string(profile.name), "status": .string(status), "metadata_only_not_live_login": .bool(true)]
+        if let cookies {
+            row["cookie_count"] = .int(cookies[0]); row["active_cookie_count"] = .int(cookies[1])
+            row["last_accessed_at"] = timestamp(cookies[2])
+        }
+        if let history {
+            row["history_match_count"] = .int(history[0]); row["recent_history_match_count"] = .int(history[1])
+            row["last_visited_at"] = timestamp(history[2])
+        } else { row["history_unavailable"] = .bool(true) }
+        row["last_site_activity_at"] = timestamp(max(cookies?[2] ?? 0, history?[2] ?? 0))
+        return row
     }
 
     private static func aggregate(_ file: URL, sql: String, domains: [String], integers: [Int64]) throws -> [Int64] {

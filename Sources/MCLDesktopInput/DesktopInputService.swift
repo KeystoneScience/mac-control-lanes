@@ -64,14 +64,24 @@ public actor DesktopInputService: DesktopInputProtocol {
         let value = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(receipt))
         var object = value.objectValue ?? [:]
         let done = receipt.steps.filter { $0.outcome == .verifiedEffect }.count
-        object["done"] = .int(Int64(done))
-        object["skipped"] = .int(Int64(receipt.skippedCount))
-        return .text(
-            "\(receipt.overallOutcome.rawValue) done=\(done) skipped=\(receipt.skippedCount) next=\(receipt.recommendedNext)",
-            isError: receipt.overallOutcome != .verifiedEffect, structured: .object(object))
+        let failed = receipt.overallOutcome != .verifiedEffect
+        var summary = failed ? receipt.overallOutcome.rawValue : "ok \(done)"
+        if failed || receipt.skippedCount > 0 {
+            object["done"] = .int(Int64(done))
+            if failed { summary += " done=\(done)" }
+        }
+        if receipt.skippedCount > 0 {
+            object["skipped"] = .int(Int64(receipt.skippedCount))
+            summary += " skipped=\(receipt.skippedCount)"
+        }
+        if receipt.recommendedNext != "none" { summary += " next=\(receipt.recommendedNext)" }
+        return .text(summary, isError: failed, structured: .object(object))
     }
     func errorResult(_ error: any Error) -> MCPCallResult {
-        .error(error as? MCLError ?? failure(error is CancellationError ? .cancelled : .internalError))
+        let issue = error as? MCLError ?? failure(error is CancellationError ? .cancelled : .internalError)
+        let result = MCPCallResult.error(issue)
+        guard issue.message == issue.code.rawValue, issue.nextHint == nil else { return result }
+        return .text("err \(issue.code.rawValue)", isError: true, structured: result.structuredContent)
     }
     func receipt(_ key: RequestLedger.Key, window: String, base: String, steps: [StepOutcome], count: Int)
         -> ActionBatchReceipt

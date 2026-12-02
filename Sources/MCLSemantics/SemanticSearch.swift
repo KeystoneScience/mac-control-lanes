@@ -8,7 +8,7 @@ enum SemanticSearch {
         let role = query.role.flatMap { $0.isEmpty ? nil : CompactNotation.role($0) }
         let header = CompactNotation.atom(snapshot.laneAlias) + " " + CompactNotation.atom(snapshot.revision) + " find"
         func invalid(_ reason: String) -> FindResult {
-            FindResult(receipt: snapshot.revision, matches: [], coverage: "partial", compactText: header + " partial reason=" + reason)
+            FindResult(receipt: snapshot.revision, matches: [], coverage: "partial", compactText: header + " partial total=? reason=" + reason)
         }
         guard !text.isEmpty || role != nil else { return invalid("query") }
         let order: [Int]
@@ -56,7 +56,7 @@ enum SemanticSearch {
         let total = buckets.reduce(0) { $0 + $1.count }
         guard start <= total else { return invalid("cursor") }
         let limit = max(1, min(query.limit, 20))
-        var skip = start, matches: [FindMatch] = [], lines: [String] = []
+        var skip = start, matches: [FindMatch] = [], bodies: [String] = []
         for score in buckets.indices.reversed() where matches.count < limit {
             if skip >= buckets[score].count { skip -= buckets[score].count; continue }
             for index in buckets[score].dropFirst(skip).prefix(limit - matches.count) {
@@ -68,7 +68,7 @@ enum SemanticSearch {
                         let description = CompactNotation.atom(node.ref) + " " + CompactNotation.atom(CompactNotation.role(node.role))
                         if fallback == nil { fallback = description }
                         if let label = node.label, !label.isEmpty {
-                            context = description + " " + CompactNotation.quote(CompactNotation.excerpt(label, limit: 120).text); break
+                            context = description + " " + CompactNotation.label(CompactNotation.excerpt(label, limit: 120).text); break
                         }
                     }
                     parent = node.ref == query.withinRef ? nil : graph.parents[ancestor]
@@ -79,14 +79,27 @@ enum SemanticSearch {
                 matches.append(FindMatch(node: node, ancestorContext: context, score: score))
                 let row = OutlineRecord(ref: node.ref, parent: node.parentRef, depth: 0,
                                         fields: CompactNotation.fields(node, more: !node.secure && excerpt?.more == true))
-                lines.append(row.body + (context.map { " in=" + $0 } ?? ""))
+                bodies.append(row.body)
             }
             skip = 0
         }
         let end = start + matches.count, next = end < total ? cursor(end) : nil
         let coverage = graph.complete ? "complete" : "partial"
-        let info = header + " coverage=" + coverage + " total=" + (graph.complete ? String(total) : "?") + (next.map { " cursor=" + $0 } ?? "")
+        let info = header + (graph.complete ? " total=" + String(total) : " partial total=?") + (next.map { " cursor=" + $0 } ?? "")
+        var lines = [info], index = 0
+        while index < matches.count {
+            let context = matches[index].ancestorContext
+            var end = index + 1
+            while end < matches.count && matches[end].ancestorContext == context { end += 1 }
+            if let context, end - index > 1 {
+                lines.append("in=" + context)
+                lines.append(contentsOf: bodies[index..<end].map { " " + $0 })
+            } else {
+                lines.append(contentsOf: bodies[index..<end].map { $0 + (context.map { " in=" + $0 } ?? "") })
+            }
+            index = end
+        }
         return FindResult(receipt: snapshot.revision, matches: matches, coverage: coverage, totalKnown: graph.complete ? total : nil,
-                          cursor: next, compactText: ([info] + lines).joined(separator: "\n"))
+                          cursor: next, compactText: lines.joined(separator: "\n"))
     }
 }

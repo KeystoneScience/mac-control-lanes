@@ -1,7 +1,7 @@
 import MCLContracts
 
 public enum CompactCatalog {
-    public static let instructions = "Use only handles from this lane. Observe before acting; pass the receipt with desktop steps. Batches stop on uncertainty: inspect the result, never replay. Foreground requires a human grant."
+    public static let instructions = "Lane-local handles only. Observe before acting. Inspect uncertain results; never replay. Foreground requires a human grant."
 
     public static func desktopTools() -> [MCPToolDefinition] { desktop }
     public static func browserTools() -> [MCPToolDefinition] { browser }
@@ -25,6 +25,7 @@ public enum CompactCatalog {
     private static func type(_ name: String) -> JSONValue { .object(["type": .string(name)]) }
     private static func types(_ names: String) -> JSONValue { .object(["type": strings(names)]) }
     private static func choices(_ names: String) -> JSONValue { .object(["enum": strings(names)]) }
+    private static func reference(_ fragment: String) -> JSONValue { .object(["$ref": .string(fragment)]) }
     private static func array(_ items: JSONValue, _ range: ClosedRange<Int>? = nil) -> JSONValue {
         var schema: [String: JSONValue] = ["type": .string("array"), "items": items]
         if let range {
@@ -42,58 +43,59 @@ public enum CompactCatalog {
         .init(name: name, description: note, inputSchema: object(fields, required))
     }
 
+    private static let pointRef = reference("#/$defs/point")
     private static let step = object([
-        "op": choices("click type press set_value scroll drag menu ax select_text hover"), "at": point,
+        "op": choices("click type press set_value scroll drag menu ax select_text hover"), "at": pointRef,
         "ref": text, "text": text, "value": scalar, "chord": text, "dir": choices("up down left right"),
-        "from": point, "to": point, "path": array(text), "name": text, "count": integer, "ticks": integer,
+        "from": pointRef, "to": pointRef, "path": array(text), "name": text, "count": integer, "ticks": integer,
         "button": choices("left right middle"), "mode": choices("insert replace"), "prefix": text, "suffix": text,
         "edge": choices("select before after")
     ], "op")
 
     private static let act: MCPToolDefinition = {
-        let ref = JSONValue.object(["$ref": .string("#/$defs/step")])
+        let batch = array(reference("#/properties/steps/oneOf/0"), 1...MCLConstants.maxBatchSteps)
         var schema = object(["receipt": text, "requestID": text, "foregroundGrant": text,
-            "steps": .object(["oneOf": .array([ref, array(ref, 1...MCLConstants.maxBatchSteps)])])], "receipt steps").objectValue!
-        schema["$defs"] = .object(["step": step])
-        return .init(name: "act", description: "Apply one step or a batch to an observed window.", inputSchema: .object(schema))
+            "steps": .object(["oneOf": .array([step, batch])])], "receipt steps").objectValue!
+        schema["$defs"] = .object(["point": point])
+        return .init(name: "act", description: "Apply steps with observation receipt", inputSchema: .object(schema))
     }()
 
     private static let desktop: [MCPToolDefinition] = [
-        tool("observe", "Read one window without activation.", ["window": text, "surface": choices("window dialog menu"),
+        tool("observe", "Inspect window without activation", ["window": text, "surface": choices("window dialog menu"),
             "since": text, "limit": integer, "find": object(["text": text, "role": text, "within": text]),
             "image": object(["crop": array(integer), "maxEdge": integer])], "window"),
         act,
-        tool("manage", "Manage apps, windows, Spaces or opt-in clipboard.", [
+        tool("manage", "Manage desktop and opt-in clipboard", [
             "op": choices("app.list app.launch app.quit window.list window.geometry window.close window.minimize window.restore window.zoom window.focus window.place space.list clipboard.read clipboard.write"),
             "app": text, "window": text, "space": text, "text": text, "requestID": text, "foregroundGrant": text,
             "geometry": object(["x": integer, "y": integer, "width": integer, "height": integer])], "op"),
-        tool("status", "Report permissions and lane readiness.", [:]),
-        tool("verify_state", "Check stable window postconditions.", ["window": text, "timeoutMs": integer,
+        tool("status", "Report permissions and readiness", [:]),
+        tool("verify_state", "Check stable window state", ["window": text, "timeoutMs": integer,
             "expect": object(["windowExists": flag, "bounds": array(integer), "elements": array(object([
                 "match": object(["id": text, "role": text, "label": text]), "exists": flag, "enabled": flag,
                 "selected": flag, "value": scalar], "match"))])], "window expect"),
-        tool("wait_for_user", "Wait for a condition or resume by cursor.", ["resume": text, "timeoutSec": integer,
+        tool("wait_for_user", "Await condition or resume wait", ["resume": text, "timeoutSec": integer,
             "until": object(["kind": choices("idle window_closed app_frontmost permission_granted"), "window": text,
                 "idleSec": integer, "bundleId": text, "permission": choices("accessibility screenRecording eventSynthesis")], "kind")])
     ]
 
     private static let browser: [MCPToolDefinition] = [
-        tool("browser_tabs", "Manage lane tabs without activation.", ["action": choices("list new select close"),
+        tool("browser_tabs", "Manage tabs without activation", ["action": choices("list new select close"),
             "tab": text, "url": text], "action"),
-        tool("browser_navigate", "Open a web URL or navigate history.", ["tab": text, "url": text,
+        tool("browser_navigate", "Navigate URL or history", ["tab": text, "url": text,
             "action": choices("back forward reload")]),
-        tool("browser_snapshot", "Read a bounded tree or diff.", ["tab": text, "root": text, "depth": integer,
+        tool("browser_snapshot", "Read accessibility tree or diff", ["tab": text, "root": text, "depth": integer,
             "since": text, "cursor": text]),
-        tool("browser_find", "Find matching nodes.", ["tab": text, "text": text, "role": text, "name": text,
+        tool("browser_find", "Find matching nodes", ["tab": text, "text": text, "role": text, "name": text,
             "root": text, "limit": integer, "cursor": text]),
-        tool("browser_act", "Act on observed page refs.", ["tab": text,
+        tool("browser_act", "Act on observed refs", ["tab": text,
             "action": choices("click type press select check hover fill_form"), "ref": text, "text": text,
             "key": text, "value": text, "checked": flag, "fields": array(object(["ref": text, "value": text,
                 "action": choices("type select check"), "checked": flag], "ref"), SchemaValidator.browserFormFieldCount)], "action"),
-        tool("browser_evaluate", "Evaluate in an authorized page.", ["tab": text, "expression": text, "timeout_ms": integer], "expression"),
-        tool("browser_screenshot", "Capture viewport or ref.", ["tab": text, "ref": text, "force": flag]),
-        tool("browser_close", "Release this browser session.", [:]),
-        tool("chrome_profile_auth_status", "Check offline profile metadata, not live login.", ["site": text,
+        tool("browser_evaluate", "Run JavaScript on authorized pages", ["tab": text, "expression": text, "timeout_ms": integer], "expression"),
+        tool("browser_screenshot", "Capture viewport or element", ["tab": text, "ref": text, "force": flag]),
+        tool("browser_close", "Release browser session", [:]),
+        tool("chrome_profile_auth_status", "Check offline login hints", ["site": text,
             "profiles": array(text)], "site")
     ]
 }

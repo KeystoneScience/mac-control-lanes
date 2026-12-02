@@ -73,6 +73,8 @@ actor FixtureBackend: BrowserBackendSessionProtocol {
 }
 
 actor FixtureProjector: SemanticProjectorProtocol {
+    let snapshotText: String?
+    init(snapshotText: String? = nil) { self.snapshotText = snapshotText }
     var latest: [SemanticNode] = [], lastLimit = 0, previous: [String: String] = [:], images: [String: String] = [:]
     func project(snapshot: SemanticSnapshot, clientID: String, sinceReceipt: String?, budget: ProjectionBudget) -> ProjectedView {
         latest = snapshot.nodes
@@ -80,7 +82,7 @@ actor FixtureProjector: SemanticProjectorProtocol {
         let boxes = snapshot.nodes.filter { $0.role == "checkbox" }.count
         let count = boxes >= budget.listCollapseThreshold ? boxes - 1 : 0
         previous[clientID] = snapshot.revision
-        return .init(receipt: snapshot.revision, mode: same ? "same" : "full", compactText: count > 0 ? "\(boxes) checkboxes" : "\(latest.count) nodes", complete: count == 0, omittedCount: count, nodes: latest)
+        return .init(receipt: snapshot.revision, mode: same ? "same" : "full", compactText: snapshotText ?? (count > 0 ? "\(boxes) checkboxes" : "\(latest.count) nodes"), complete: count == 0, omittedCount: count, nodes: latest)
     }
     func find(snapshot: SemanticSnapshot, query: FindQuery) -> FindResult {
         lastLimit = query.limit
@@ -98,10 +100,10 @@ actor FixtureProjector: SemanticProjectorProtocol {
 struct BrowserFixture {
     let backend: FixtureBackend, projector: FixtureProjector, engine: CompactBrowserEngine
     let context = SessionContext(clientID: "test", laneID: "chrome-test", laneKind: .chrome)
-    init() {
-        let backend = FixtureBackend(), projector = FixtureProjector()
+    init(snapshotText: String? = nil, reader: ChromeProfileAuthReader = .init(profiles: [])) {
+        let backend = FixtureBackend(), projector = FixtureProjector(snapshotText: snapshotText)
         self.backend = backend; self.projector = projector
-        engine = CompactBrowserEngine(projector: projector, openSession: { _ in backend })
+        engine = CompactBrowserEngine(projector: projector, authReader: reader, openSession: { _ in backend })
     }
     func call(_ name: String, _ args: Fields = [:]) async -> MCPCallResult { await engine.handleBrowserTool(name: name, arguments: args, context: context) }
     func fields() async -> [JSONValue] {

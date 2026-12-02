@@ -22,6 +22,7 @@ import Testing
         #expect(lines[0]["error"]?["code"] == .int(-32700)); #expect(lines[1]["result"]?["protocolVersion"] == .string(MCLConstants.mcpProtocolVersion)); #expect(lines[2]["id"] == .string("t"))
         #expect(lines[2]["result"]?["tools"]?.arrayValue?.count == 6); #expect(lines[3]["result"]?["structuredContent"]?["fixture"] == .bool(true))
         #expect(lines[4]["result"]?["structuredContent"]?["nodes"]?.arrayValue?.first?["value"] == .string("old"))
+        #expect(lines[4]["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue?.contains("old") == false)
         #expect(lines[5]["result"]?["isError"] == .bool(false)); #expect(lines[6]["result"]?["structuredContent"]?["nodes"]?.arrayValue?.first?["value"] == .string("new"))
         #expect(lines[7]["error"]?["code"] == .int(-32602)); #expect(lines[8]["error"]?["code"] == .int(-32601)); #expect(lines[9]["error"]?["code"] == .int(-32600)); #expect(lines[10]["result"] == .object([:]))
     }

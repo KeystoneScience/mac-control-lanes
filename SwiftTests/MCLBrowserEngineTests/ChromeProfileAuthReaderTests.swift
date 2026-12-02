@@ -42,6 +42,8 @@ import Testing
         let args: Fields = ["site": .string("Facebook"), "profiles": .array([.string("work")])]
         let result = await engine.handleBrowserTool(name: "chrome_profile_auth_status", arguments: args, context: .init(clientID: "test", laneID: "work", laneKind: .chrome))
         let row = try #require(result.structuredContent?["profiles"]?.arrayValue?.first)
+        #expect(result.content == [.text("metadata_only_not_live_login")])
+        #expect(result.structuredContent?["metadata_only_not_live_login"] == .bool(true))
         #expect(row["status"] == .string("likely_signed_in")); #expect(row["cookie_count"] == .int(2)); #expect(row["active_cookie_count"] == .int(1))
         #expect(row["history_match_count"] == .int(2)); #expect(row["recent_history_match_count"] == .int(1)); #expect(row["last_accessed_at"] == .string("2027-01-15T08:00:00Z"))
         #expect(row["metadata_only_not_live_login"] == .bool(true)); #expect(!String(describing: result).contains("private-path"))
@@ -56,6 +58,7 @@ import Testing
         let reader = ChromeProfileAuthReader(profiles: [.init(name: "Test", directory: folder)], now: { instant })
         func row() throws -> JSONValue { try #require(reader.report(site: "example.test")["profiles"]?.arrayValue?.first) }
         #expect(try row()["status"] == .string("unavailable"))
+        #expect(try row()["cookie_count"] == nil && row()["last_site_activity_at"] == nil)
         try execute(cookies, "\(cookieSchema); INSERT INTO cookies VALUES('.example.test',\(ticks-1),\(ticks-1),0);")
         #expect(try row()["status"] == .string("no_recent_signal")); #expect(try row()["history_unavailable"] == .bool(true))
         try execute(cookies, "INSERT INTO cookies VALUES('example.test',\(ticks+1),\(ticks),1);")

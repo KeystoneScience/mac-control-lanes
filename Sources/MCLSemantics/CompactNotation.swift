@@ -47,6 +47,11 @@ enum CompactNotation {
         return value
     }
 
+    private static let flags: Set<String> = ["focused", "unfocused", "selected", "unselected", "enabled", "disabled",
+                                             "onscreen", "offscreen", "checked", "unchecked", "empty", "in"]
+
+    static func label(_ value: String) -> String { flags.contains(value) ? quote(value) : atom(value) }
+
     private static func isAlphanumeric(_ byte: UInt8) -> Bool {
         (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte)
     }
@@ -73,17 +78,17 @@ enum CompactNotation {
 
     static func fields(_ node: SemanticNode, more: Bool) -> [String: String] {
         var fields = ["role": atom(role(node.role))]
-        if let label = node.label, !label.isEmpty { fields["label"] = quote(label) }
+        if let text = node.label, !text.isEmpty { fields["label"] = label(text) }
         if node.focused { fields["focused"] = "true" }
         if node.selected { fields["selected"] = "true" }
         if !node.enabled { fields["enabled"] = "false" }
         if !node.visible { fields["visible"] = "false" }
         if let checked = node.checked { fields["checked"] = String(checked) }
         if node.secure { fields["value"] = "<redacted>" }
-        else if let value = node.value { fields["value"] = quote(value) }
+        else if let value = node.value { fields["value"] = atom(value) }
         if more { fields["more"] = "text" }
-        if let subrole = node.subrole, !subrole.isEmpty { fields["kind"] = quote(subrole) }
-        if !node.actions.isEmpty { fields["actions"] = node.actions.sorted().map(quote).joined(separator: ",") }
+        if let subrole = node.subrole, !subrole.isEmpty { fields["kind"] = atom(subrole) }
+        if !node.actions.isEmpty { fields["actions"] = node.actions.sorted().map(atom).joined(separator: ",") }
         if let state = node.extraState, !state.isEmpty {
             fields["state"] = state.keys.sorted().map { quote($0) + ":" + quote(state[$0]!) }.joined(separator: ",")
         }
@@ -95,6 +100,43 @@ enum CompactNotation {
 
     static let fieldOrder = ["role", "label", "rows", "items", "seen", "total", "shown", "focused", "selected",
                              "enabled", "visible", "checked", "value", "more", "kind", "actions", "state", "box"]
+
+    static func field(_ key: String, _ value: String?) -> String {
+        switch key {
+        case "focused": return value == nil ? "unfocused" : "focused"
+        case "selected": return value == nil ? "unselected" : "selected"
+        case "enabled": return value == nil ? "enabled" : "disabled"
+        case "visible": return value == nil ? "onscreen" : "offscreen"
+        case "checked" where value != nil: return value == "true" ? "checked" : "unchecked"
+        case "value" where value == "\"\"": return "empty"
+        case "value": return "=" + (value ?? "null")
+        case "actions": return value.map { "!" + $0 } ?? "actions=null"
+        default: return key + "=" + (value ?? "null")
+        }
+    }
+
+    static func appendedValue(from previous: String, to current: String) -> String? {
+        guard previous != "<redacted>", current != "<redacted>" else { return nil }
+        func escapedBytes(_ token: String) -> Substring.UTF8View {
+            let bytes = token[...].utf8
+            return bytes.first == 0x22 ? bytes.dropFirst().dropLast() : bytes
+        }
+        let prefix = escapedBytes(previous), next = escapedBytes(current)
+        guard prefix.count >= 8, next.count > prefix.count, next.starts(with: prefix) else { return nil }
+        return "+=\"" + String(decoding: next.dropFirst(prefix.count), as: UTF8.self) + "\""
+    }
+
+    static func outlineFields(_ fields: [String: String]) -> [String] {
+        fieldOrder.compactMap { key in
+            guard let value = fields[key] else { return nil }
+            switch key {
+            case "role", "label": return value
+            case "rows", "items": return key + "=" + (fields["shown"].map { $0 + "/" } ?? "") + value
+            case "shown" where fields["rows"] != nil || fields["items"] != nil: return nil
+            default: return field(key, value)
+            }
+        }
+    }
 }
 
 struct OutlineRecord: Equatable {
@@ -104,18 +146,7 @@ struct OutlineRecord: Equatable {
     var fields: [String: String]
 
     var body: String {
-        var parts = [CompactNotation.atom(ref)]
-        for key in CompactNotation.fieldOrder {
-            guard let value = fields[key] else { continue }
-            switch key {
-            case "role", "label": parts.append(value)
-            case "focused", "selected": parts.append(key)
-            case "enabled": parts.append("disabled")
-            case "visible": parts.append("offscreen")
-            default: parts.append(key + "=" + value)
-            }
-        }
-        return parts.joined(separator: " ")
+        ([CompactNotation.atom(ref)] + CompactNotation.outlineFields(fields)).joined(separator: " ")
     }
 
     var line: String { String(repeating: " ", count: depth) + body }

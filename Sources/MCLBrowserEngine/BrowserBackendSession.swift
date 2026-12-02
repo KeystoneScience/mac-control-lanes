@@ -140,7 +140,6 @@ func originOnly(_ raw: String) -> String {
     return parts.string ?? ""
 }
 
-func wire(_ fields: Arguments, text: String? = nil, error: Bool = false) -> MCPCallResult {
-    let json = JSONValue.object(fields)
-    return .text(text ?? String(decoding: (try? JSONEncoder().encode(json)) ?? Data(), as: UTF8.self), isError: error, structured: json)
+func wire(_ summary: String, _ fields: Arguments, error: Bool = false) -> MCPCallResult {
+    .text(summary, isError: error, structured: .object(fields))
 }

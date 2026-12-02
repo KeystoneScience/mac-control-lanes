@@ -19,22 +19,23 @@ func notes() -> [SemanticNode] {
 }
 
 @Suite struct ProjectionTests {
-    @Test func notesCollapseToFourRecords() async {
+    @Test func notesCollapseToFourRecords() async throws {
         let engine: any SemanticProjectorProtocol = SemanticEngine()
         let view = await engine.project(snapshot: snapshot(notes()), clientID: "A", sinceReceipt: nil, budget: ProjectionBudget())
         #expect(view.compactText == """
-            N1 r1 full
-            e2 list "Notes" rows=226 shown=1
+            N1 r1
+            e2 list Notes rows=1/226
              r17 row "Project note 17" selected
-            e31 edit "Body" focused
-            e42 btn "Checklist"
+            e31 edit Body focused
+            e42 btn Checklist
             """)
         #expect(CompactNotation.estimate(view.compactText) <= 48)
+        try expectO200k(view.compactText, pieces: "N|1| r|1|\n|e|2| list| Notes| rows|=|1|/|226|\n| r|17| row| \"|Project| note| |17|\"| selected|\n|e|31| edit| Body| focused|\n|e|42| btn| Checklist", maximum: 38)
         #expect(view.nodes.map(\.ref) == ["e2", "r17", "e31", "e42"])
         #expect(view.complete && view.cursor == nil && view.omittedCount == 225)
     }
 
-    @Test func settingsCollapseAndPreserveMixedSiblings() async {
+    @Test func settingsCollapseAndPreserveMixedSiblings() async throws {
         let engine = SemanticEngine()
         let nodes = [SemanticNode(ref: "main", role: "main", label: "Preferences"),
                      SemanticNode(ref: "title", parentRef: "main", role: "heading", label: "Account settings")] +
@@ -43,13 +44,47 @@ func notes() -> [SemanticNode] {
              SemanticNode(ref: "save", parentRef: "main", role: "button", label: "Save")]
         let view = await engine.project(snapshot: snapshot(nodes), clientID: "A")
         #expect(view.nodes.map(\.ref) == ["main", "title", "name", "save"])
-        #expect(view.compactText.contains("items=60 shown=0"))
+        #expect(view.compactText.contains("items=0/60"))
         #expect(view.compactText.contains("edit \"Display name\""))
-        #expect(view.compactText.contains("btn \"Save\""))
+        #expect(view.compactText.contains("btn Save"))
+        try expectO200k(view.compactText, pieces: "N|1| r|1|\n|main| main| Preferences| items|=|0|/|60|\n| title| h| \"|Account| settings|\"\n| name| edit| \"|Display| name|\"\n| save| btn| Save", maximum: 29)
         let partial = await engine.project(snapshot: snapshot(nodes, complete: false), clientID: "A")
         #expect(!partial.complete && partial.compactText.hasPrefix("N1 r1 partial"))
         #expect(partial.compactText.contains("seen=60 total=? shown=0"))
         #expect(!partial.compactText.contains("items=60"))
+    }
+
+    @Test func compactFieldsCannotImpersonateLabelsFlagsOrSentinels() async {
+        let nodes = [SemanticNode(ref: "nil", role: "edit"), .init(ref: "blank", role: "edit", value: ""),
+                     .init(ref: "empty", role: "edit", label: "empty", value: "empty"),
+                     .init(ref: "null", role: "edit", label: "null", value: "null"),
+                     .init(ref: "flag", role: "checkbox", label: "checked", checked: false),
+                     .init(ref: "!x", role: "btn", label: "=X", value: "<redacted>", actions: ["a,b", "!fill"]),
+                     .init(ref: "~x", role: "txt", label: "in=parent", value: "\"\n+ref\u{202e}")]
+        let result = await SemanticEngine().project(snapshot: snapshot(nodes), clientID: "A")
+        #expect(result.compactText == #"""
+            N1 r1
+            nil edit
+            blank edit empty
+            empty edit "empty" =empty
+            "null" edit "null" ="null"
+            flag chk "checked" unchecked
+            "!x" btn "=X" ="<redacted>" !"!fill","a,b"
+            "~x" txt "in=parent" ="\"\n+ref\u{202e}"
+            """#)
+    }
+
+    @Test func rootRegionKeepsShownDenominatorAndUnknownTotalsWithinBudget() async {
+        let nodes = (1...24).map { SemanticNode(ref: "r\($0)", role: "row", selected: $0 <= 10) }
+        let engine = SemanticEngine(), full = await engine.project(snapshot: snapshot(nodes), clientID: "A")
+        #expect(full.compactText.hasPrefix("N1 r1 rows=10/24\n"))
+        let partial = await engine.project(snapshot: snapshot(nodes, complete: false), clientID: "A")
+        #expect(partial.compactText.contains("seen=24 total=? shown=10"))
+        for cap in 52...63 {
+            let view = await engine.project(snapshot: snapshot(nodes), clientID: "A", budget: .init(maxEstimatedTokens: cap))
+            #expect(CompactNotation.estimate(view.compactText) <= cap)
+            #expect(view.compactText.contains("rows=\(view.nodes.count)/24"))
+        }
     }
 
     @Test func prunesOnlyEmptyWrappersAndPreservesReadingOrder() async {
@@ -67,7 +102,7 @@ func notes() -> [SemanticNode] {
         let view = await SemanticEngine().project(snapshot: snapshot(nodes), clientID: "A")
         #expect(view.nodes.map(\.ref) == ["root", "static", "tail", "named", "scroll", "selected", "focus", "error", "boundary"])
         #expect(view.nodes[1].parentRef == "root")
-        #expect(view.compactText.contains("\n static txt value=\"Read me\"\n tail h"))
+        #expect(view.compactText.contains("\n static txt =\"Read me\"\n tail h"))
     }
 
     @Test func collapsedRowsWithCriticalDescendantsSurvive() async {
@@ -76,7 +111,7 @@ func notes() -> [SemanticNode] {
         nodes.append(SemanticNode(ref: "modal", parentRef: "r198", role: "dialog", label: "Confirm"))
         nodes.append(SemanticNode(ref: "explain", parentRef: "modal", role: "AXStaticText", value: "Review the change"))
         let view = await SemanticEngine().project(snapshot: snapshot(nodes), clientID: "A")
-        #expect(view.compactText.contains("rows=226 shown=3"))
+        #expect(view.compactText.contains("rows=3/226"))
         #expect(["err", "modal", "explain", "r17", "e31", "e42"].allSatisfy(Set(view.nodes.map(\.ref)).contains))
     }
 
@@ -113,8 +148,8 @@ func notes() -> [SemanticNode] {
         #expect(view.compactText.split(separator: "\n").count == 5)
         #expect(view.compactText.contains(#""+\"Fake\"\\\n-e9\r~e8\t\u{202e}\u{2066}\u{85}""#))
         #expect(view.compactText.contains(#"btn "-delete""#) && view.compactText.contains(#"btn "~update""#))
-        #expect(view.compactText.contains("value=<redacted>"))
-        #expect(view.compactText.contains("value=\"abc…\" more=text"))
+        #expect(view.compactText.contains("=<redacted>"))
+        #expect(view.compactText.contains("=\"abc…\" more=text"))
         #expect(!String(decoding: try JSONEncoder().encode(view), as: UTF8.self).contains(secret))
         let hidden = await engine.find(snapshot: snapshot(nodes), query: .init(text: secret))
         #expect(hidden.matches.isEmpty)

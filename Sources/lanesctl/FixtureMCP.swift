@@ -47,16 +47,16 @@ private actor FixtureProvider: MCPToolExecutorProtocol {
     func listTools(context: SessionContext) -> [MCPToolDefinition] { CompactCatalog.tools(for: context.laneKind) }
 
     func callTool(name: String, arguments: [String: JSONValue], context: SessionContext) -> MCPCallResult {
-        func result(_ payload: JSONValue) -> MCPCallResult { .text(WireJSON.text(payload), structured: payload) }
+        func result(_ summary: String, _ payload: JSONValue) -> MCPCallResult { .text(summary, structured: payload) }
         func refused(_ code: MCLErrorCode, _ message: String) -> MCPCallResult { .error(.init(code: code, message: message)) }
-        if let response = calls[name] { return result(response) }
+        if let response = calls[name] { return result("Fixture result", response) }
         let target = state["target"]?.stringValue ?? state["window"]?.stringValue ?? "fixture-window"
         let receipt = "fixture:\(target):\(revision)"
         let nodes = state["nodes"]?.arrayValue ?? []
         if let window = arguments["window"]?.stringValue, window != target { return refused(.staleRef, "Unknown fixture window") }
         switch name {
-        case "status": return result(.object(["fixture": .bool(true), "lane": .string(context.laneID), "status": state["status"] ?? .string("ready")]))
-        case "manage" where arguments["op"] == .string("window.list"): return result(.object(["windows": .array([.string(target)])]))
+        case "status": return result("Status", .object(["fixture": .bool(true), "lane": .string(context.laneID), "status": state["status"] ?? .string("ready")]))
+        case "manage" where arguments["op"] == .string("window.list"): return result("Windows", .object(["windows": .array([.string(target)])]))
         case "observe", "browser_snapshot", "browser_find":
             let find = arguments["find"]?.objectValue ?? arguments
             let query = find["text"]?.stringValue ?? find["name"]?.stringValue
@@ -67,7 +67,9 @@ private actor FixtureProvider: MCPToolExecutorProtocol {
             }
             let cap: Int
             if case .int(let limit) = arguments["limit"] { cap = Int(min(100, max(1, limit))) } else { cap = 20 }
-            return result(.object(["window": .string(target), "receipt": .string(receipt), "nodes": .array(Array(selected.prefix(cap))), "more": .bool(selected.count > cap)]))
+            var fields: FixtureFields = ["window": .string(target), "receipt": .string(receipt), "nodes": .array(Array(selected.prefix(cap)))]
+            if selected.count > cap { fields["more"] = .bool(true) }
+            return result("Nodes", .object(fields))
         case "act":
             guard arguments["receipt"] == .string(receipt) else { return refused(.staleRef, "Reobserve the fixture window") }
             guard let raw = arguments["steps"] else { return refused(.invalidRequest, "Missing steps") }; let steps = raw.arrayValue ?? [raw]
@@ -81,8 +83,8 @@ private actor FixtureProvider: MCPToolExecutorProtocol {
                 fields["value"] = value; updated[index] = .object(fields)
             }
             state["nodes"] = .array(updated); revision += 1
-            return result(.object(["applied": .int(Int64(steps.count)), "revision": .int(Int64(revision))]))
-        case "browser_tabs" where arguments["action"] == .string("list"): return result(.object(["tabs": state["tabs"] ?? .array([])]))
+            return result("Applied", .object(["applied": .int(Int64(steps.count)), "revision": .int(Int64(revision))]))
+        case "browser_tabs" where arguments["action"] == .string("list"): return result("Tabs", .object(["tabs": state["tabs"] ?? .array([])]))
         default: return refused(.unsupported, "No implementation or canned result for this fixture tool")
         }
     }

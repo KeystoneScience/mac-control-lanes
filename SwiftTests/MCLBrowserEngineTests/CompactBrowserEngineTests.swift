@@ -15,7 +15,9 @@ import Testing
         let denied = await fixture.call("browser_evaluate", ["expression": .string("1+1")])
         #expect(denied.structuredContent?["error"] == .string("permission_denied"))
         #expect(await fixture.backend.evalCount == 0)
-        #expect(await fixture.call("browser_tabs", ["action": .string("close"), "tab": borrowed]).structuredContent?["error"] == .string("borrowed_tab_close_denied"))
+        let refusal = await fixture.call("browser_tabs", ["action": .string("close"), "tab": borrowed])
+        #expect(refusal.isError && refusal.content == [.text("borrowed_tab_close_denied")])
+        #expect(refusal.structuredContent?["error"] == .string("borrowed_tab_close_denied"))
         let added = try #require(await fixture.call("browser_tabs", ["action": .string("new"), "url": .string("https://example.test/")]).structuredContent?["tab"])
         #expect(await fixture.call("browser_tabs", ["action": .string("close"), "tab": added]).structuredContent?["closed"] == added)
         let closed = await fixture.call("browser_close")
@@ -109,7 +111,9 @@ import Testing
         default: break
         }
         let result = await fixture.call("browser_act", ["action": .string("fill_form"), "fields": .array(rows)])
-        let outcomes = try #require(result.structuredContent?["fields"]?.arrayValue).compactMap { $0["status"]?.stringValue }
+        let receipts = try #require(result.structuredContent?["fields"]?.arrayValue)
+        #expect(receipts.compactMap { $0["index"] } == refs.indices.map { .int(Int64($0)) })
+        let outcomes = receipts.compactMap { $0["status"]?.stringValue }
         #expect(!String(describing: result).contains("do-not-echo"))
         switch mode {
         case "ok": #expect(outcomes == Array(repeating: "ok", count: 10)); #expect(await fixture.backend.writes.count == 10)
@@ -124,7 +128,12 @@ import Testing
     @Test func viewportAndRefClipShareDedupButNotPayloadText() async throws {
         let fixture = BrowserFixture(), ref = try #require(await fixture.fields().first)
         let first = await fixture.call("browser_screenshot"), second = await fixture.call("browser_screenshot", ["ref": ref])
-        #expect(first.content.count == 2); #expect(second.content == [.text("same_image")]); #expect(second.structuredContent?["same_image"] == .bool(true))
+        let imageID = try #require(first.structuredContent?["image"]?.stringValue)
+        let sample = Data([0x89, 0x50, 0x4e, 0x47, 1]).base64EncodedString()
+        #expect(first.content == [.text("image"), .image(dataBase64: sample, mimeType: "image/png")])
+        #expect(first.structuredContent == .object(["image": .string(imageID)]))
+        #expect(second.content == [.text("same_image \(imageID)")])
+        #expect(second.structuredContent == .object(["same_image": .bool(true), "image": .string(imageID)]))
         let clips = await fixture.backend.captures
         #expect(clips.count == 2 && clips[0] == nil && clips[1]?.backendDOMNodeID == 2)
         #expect(await fixture.call("browser_screenshot", ["force": .bool(true)]).content.count == 2)

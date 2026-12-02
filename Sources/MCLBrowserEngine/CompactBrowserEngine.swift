@@ -57,8 +57,8 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
     }
 
     public func handleBrowserTool(name: String, arguments args: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
-        guard [.chrome, .chromeHeadless, .unified].contains(context.laneKind) else { return .error(failure(.foreignContextDenied)) }
-        guard busy.insert(context.clientID).inserted else { return .error(failure(.busy)) }
+        guard [.chrome, .chromeHeadless, .unified].contains(context.laneKind) else { return rejection(.foreignContextDenied) }
+        guard busy.insert(context.clientID).inserted else { return rejection(.busy) }
         defer { busy.remove(context.clientID) }
         do {
             if name == "chrome_profile_auth_status" {
@@ -69,7 +69,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
                     return list.compactMap(\.stringValue)
                 }
                 let reader = authReader
-                return wire(try await Task.detached { try reader.report(site: site, selecting: profiles) }.value)
+                return wire("metadata_only_not_live_login", try await Task.detached { try reader.report(site: site, selecting: profiles) }.value)
             }
             let scope = Scope(context)
             if name == "browser_close" { return await close(scopes: [scope], explicit: true) }
@@ -99,12 +99,16 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
                 let payload = ImagePayload(imageID: receipt.imageID, sha256: hash, mimeType: "image/png", width: raster.width, height: raster.height, cropOrigin: raster.cropOrigin, dataBase64: raster.png.base64EncodedString())
                 let reply = await projector.deduplicateImage(clientID: session.namespace + "/\(tab.documentGeneration)", targetHandle: handle, payload: payload, force: args["force"]?.boolValue == true)
                 try await session.assertCurrent(tab)
-                let same = reply.sameImage || samePixels
-                guard same || reply.dataBase64 != nil else { throw failure(.outcomeUnknown) }
-                var blocks: [MCPContentBlock] = [.text(same ? "same_image" : receipt.imageID)]
-                if !same, let bytes = reply.dataBase64 { blocks.append(.image(dataBase64: bytes, mimeType: reply.mimeType)) }
+                let response: MCPCallResult
+                if reply.sameImage || samePixels {
+                    response = wire("same_image \(receipt.imageID)", ["same_image": .bool(true), "image": .string(receipt.imageID)])
+                } else {
+                    guard let bytes = reply.dataBase64 else { throw failure(.outcomeUnknown) }
+                    response = MCPCallResult(content: [.text("image"), .image(dataBase64: bytes, mimeType: reply.mimeType)],
+                                             structuredContent: .object(["image": .string(receipt.imageID)]))
+                }
                 session.views[tab.id]?.image = receipt
-                return MCPCallResult(content: blocks, structuredContent: .object(["same_image": .bool(same), "image": .string(receipt.imageID)]))
+                return response
             case "browser_evaluate":
                 guard webOwned(tab.provenance), tab.evaluationAllowed else { throw failure(.permissionDenied) }
                 guard let expression = (args["expression"] ?? args["function"])?.stringValue, !expression.isEmpty, expression.utf8.count <= 16384 else { throw failure(.invalidRequest) }
@@ -116,33 +120,49 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
                 }
                 try await session.assertCurrent(tab)
                 guard try JSONEncoder().encode(result).count <= 16384 else { throw failure(.unsupported) }
-                return wire(["value": result])
+                return wire("ok", ["value": result])
             default: throw failure(.unknownTool)
             }
-        } catch let error as MCLError { return .error(failure(error.code)) }
-        catch { return .error(failure(.brokerUnavailable)) }
+        } catch let error as MCLError { return rejection(error.code) }
+        catch { return rejection(.brokerUnavailable) }
+    }
+
+    private func rejection(_ code: MCLErrorCode) -> MCPCallResult {
+        let error = failure(code)
+        var fields: Arguments = ["error": .string(code.rawValue), "retryable": .bool(error.retryable)]
+        if error.message != code.rawValue { fields["message"] = .string(error.message) }
+        if let hint = error.nextHint { fields["next"] = .string(hint) }
+        return wire(code.rawValue, fields, error: true)
     }
 
     private func tabs(_ args: Arguments, _ session: Session) async throws -> MCPCallResult {
         switch args["action"]?.stringValue ?? "list" {
         case "list":
             let tabs = try await session.refresh()
-            return wire(["url_scope": .string("origin_only"), "tabs": .array(tabs.map { tab in .object(["tab": .string(session.views[tab.id]!.handle), "provenance": .string(tab.provenance.rawValue), "title": .string(String(tab.title.prefix(256))), "url": .string(originOnly(tab.url)), "selected": .bool(tab.id == session.selected)]) })])
+            let rows: [JSONValue] = tabs.map { tab in
+                var row: Arguments = ["tab": .string(session.views[tab.id]!.handle), "provenance": .string(tab.provenance.rawValue)]
+                let origin = originOnly(tab.url)
+                if !origin.isEmpty { row["url"] = .string(origin) }
+                if !tab.title.isEmpty { row["title"] = .string(String(tab.title.prefix(256))) }
+                if tab.id == session.selected { row["selected"] = .bool(true) }
+                return .object(row)
+            }
+            return wire("\(rows.count) tabs", ["url_scope": .string("origin_only"), "tabs": .array(rows)])
         case "new":
             let url = try args["url"].map { guard let value = $0.stringValue, let url = ordinaryURL(value) else { throw failure(.invalidRequest) }; return url }
             let tab = try await session.backend.createTab(url: url)
             guard tab.provenance == .created, try await session.refresh().contains(where: { $0.id == tab.id && $0.provenance == .created }) else { throw failure(.securityUnverified) }
             session.selected = tab.id
-            return wire(["tab": .string(session.views[tab.id]!.handle)])
+            return wire("created", ["tab": .string(session.views[tab.id]!.handle)])
         case "select", "close":
             guard args["tab"] != nil else { throw failure(.invalidRequest) }
             let tab = try await session.tab(args)
             let handle = session.views[tab.id]!.handle
-            if args["action"] == .string("select") { session.selected = tab.id; return wire(["selected": .string(handle)]) }
+            if args["action"] == .string("select") { session.selected = tab.id; return wire("selected", ["selected": .string(handle)]) }
             guard webOwned(tab.provenance) else { throw failure(.borrowedTabCloseDenied) }
             try await session.backend.closeCreatedTab(id: tab.id)
             session.views.removeValue(forKey: tab.id)
-            return wire(["closed": .string(handle)])
+            return wire("closed", ["closed": .string(handle)])
         default: throw failure(.invalidRequest)
         }
     }
@@ -160,7 +180,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
         let handle = session.views[tab.id]!.handle
         defer { session.views[tab.id] = TabViewState(generation: tab.documentGeneration, handle: handle) }
         let outcome = try await session.backend.navigate(tab: tab, to: navigation)
-        return wire(["status": .string(outcome.rawValue)], error: outcome == .failed || outcome == .timedOut)
+        return wire(outcome.rawValue, ["status": .string(outcome.rawValue)], error: outcome == .failed || outcome == .timedOut)
     }
 
     private func resolve(_ value: JSONValue?, _ tab: BrowserBackendTab, _ session: Session) throws -> BrowserNodeBinding {
@@ -192,7 +212,13 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
                                           complete: snapshot.complete, truncatedBy: snapshot.truncatedBy, nodes: BrowserAccessibility.page(nodes))
             let result = await projector.find(snapshot: scoped, query: query)
             try await session.assertCurrent(tab)
-            var fields: Arguments = ["receipt": .string(result.receipt), "coverage": .string(result.coverage), "matches": .array(result.matches.prefix(limit).map { .object(["ref": .string($0.node.ref), "role": .string($0.node.role), "label": .string($0.node.label ?? ""), "ancestor": .string(String(($0.ancestorContext ?? "").prefix(256)))]) })]
+            let matches: [JSONValue] = result.matches.prefix(limit).map { match in
+                var row: Arguments = ["ref": .string(match.node.ref), "role": .string(match.node.role)]
+                if let label = match.node.label, !label.isEmpty { row["label"] = .string(label) }
+                if let ancestor = match.ancestorContext, !ancestor.isEmpty { row["ancestor"] = .string(String(ancestor.prefix(256))) }
+                return .object(row)
+            }
+            var fields: Arguments = ["receipt": .string(result.receipt), "coverage": .string(result.coverage), "matches": .array(matches)]
             if let next = result.cursor {
                 let token = UUID().uuidString
                 if state.findCursors.count >= 64 { state.findCursors.removeAll() }
@@ -200,7 +226,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
                 fields["cursor"] = .string(token)
             }
             session.views[tab.id] = state
-            return wire(fields)
+            return wire("\(matches.count) matches", fields)
         }
         var offset = 0
         if let cursor {
@@ -222,7 +248,9 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             size = max(1, page.count / 2)
         }
         try await session.assertCurrent(tab)
-        var fields: Arguments = ["receipt": .string(result.receipt), "mode": .string(result.mode), "text": .string(result.compactText), "omitted": .int(Int64(result.omittedCount + nodes.count - offset - page.count)), "complete": .bool(result.complete && !hasMore)]
+        var fields: Arguments = ["receipt": .string(result.receipt), "mode": .string(result.mode), "text": .string(result.compactText), "complete": .bool(result.complete && !hasMore)]
+        let omitted = result.omittedCount + nodes.count - offset - page.count
+        if omitted > 0 { fields["omitted"] = .int(Int64(omitted)) }
         if hasMore || (cursor == nil && result.omittedCount > 0 && !page.isEmpty) {
             let next = cursor == nil && result.omittedCount > 0 ? 0 : offset + page.count
             let token = UUID().uuidString
@@ -231,11 +259,11 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             fields["cursor"] = .string(token)
         }
         session.views[tab.id] = state
-        return wire(fields)
+        return wire(result.mode, fields)
     }
 
     public func closeSession(clientID: String, explicit: Bool) async -> MCPCallResult {
-        guard busy.insert(clientID).inserted else { return .error(failure(.busy)) }
+        guard busy.insert(clientID).inserted else { return rejection(.busy) }
         defer { busy.remove(clientID) }
         return await close(scopes: sessions.keys.filter { $0.client == clientID }, explicit: explicit)
     }
@@ -255,7 +283,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             do { try await session.backend.detachSession() } catch { failed += 1 }
             sessions.removeValue(forKey: scope)
         }
-        return wire(["attempted": .int(Int64(attempted)), "closed": .int(Int64(closed)), "failed": .int(Int64(failed)), "sharedReleased": .int(Int64(released))], error: failed > 0)
+        return wire(failed > 0 ? "\(failed) failed" : "\(closed) closed", ["attempted": .int(Int64(attempted)), "closed": .int(Int64(closed)), "failed": .int(Int64(failed)), "sharedReleased": .int(Int64(released))], error: failed > 0)
     }
 }
 
@@ -320,6 +348,6 @@ extension CompactBrowserEngine {
         }
         var result: Arguments = fill ? ["fields": .array(statuses.enumerated().map { .object(["index": .int(Int64($0.offset)), "status": .string($0.element)]) })] : ["status": .string(statuses[0])]
         if let code { result["error"] = .string(code.rawValue) }
-        return wire(result, error: code != nil)
+        return wire(code?.rawValue ?? (fill ? "\(fields.count) ok" : statuses[0]), result, error: code != nil)
     }
 }

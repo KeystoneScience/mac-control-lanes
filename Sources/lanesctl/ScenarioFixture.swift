@@ -63,12 +63,12 @@ actor ScenarioFixture {
             case "observe", "browser_snapshot", "browser_find":
                 if command.args["image"] != nil { return try await image(command, session: session) }
                 if command.args["find"] != nil || command.name == "browser_find" { return try await find(command, context: context, session: session) }
-                return try await observe(command.args, context: context, session: session)
+                return try await observe(command.args, needsReceipt: name == "observe", context: context, session: session)
             case "act", "browser_act": return try await act(command, context: context, session: session)
             case "browser_close", "browser_tabs":
                 guard command.name == "browser_close" || command.args["action"] == .string("list") else { throw fixtureError("Unsupported tab action", .unsupported) }
                 let fields = try backing.tabs(session: session, closing: command.name == "browser_close")
-                return .text(WireJSON.text(.object(fields)), structured: .object(fields))
+                return .text(command.name == "browser_close" ? "Disconnected" : "Tabs", structured: .object(fields))
             default: throw fixtureError("Not implemented by this fixture", .unsupported)
             }
         } catch let refusal as MCLError {
@@ -95,14 +95,16 @@ actor ScenarioFixture {
         return view
     }
 
-    private func observe(_ args: FixtureFields, context: SessionContext, session: String) async throws -> MCPCallResult {
+    private func observe(_ args: FixtureFields, needsReceipt: Bool, context: SessionContext, session: String) async throws -> MCPCallResult {
         let scope = args.filter { ["depth", "root", "limit"].contains($0.key) }
         let since = args["since"]?.stringValue.map { alias in
             history[session]?.last(where: { $0.revision == alias && $0.scope == scope })?.receipt ?? alias
         }
         let view = try await project(scope, since: since, context: context, session: session)
         let state = backing.backend, nodes = view.nodes
-        var facts: FixtureFields = ["revision": .string(backing.revision), "records": .int(Int64(nodes.count)), "receipt": .string(backing.revision)]
+        var facts: FixtureFields = ["revision": .string(backing.revision)]
+        if needsReceipt { facts["receipt"] = .string(backing.revision) }
+        if !scope.isEmpty || view.omittedCount > 0 { facts["records"] = .int(Int64(nodes.count)) }
         for key in ["selectedNote", "focusRef", "routeTier", "document", "field", "parent", "parentGeneration"] { facts[key] = state[key] }
         if let checklist = nodes.first(where: { $0.ref == "checklist" }) { facts["checklistRef"] = .string(checklist.ref) }
         if state["notes"] != nil, view.omittedCount > 0 { facts["collapsedRows"] = .int(Int64(backing.tree.nodes.filter { $0.role == "AXRow" }.count)) }
@@ -115,7 +117,12 @@ actor ScenarioFixture {
         if state["nodeCount"] != nil, view.omittedCount > 0 {
             facts["partial"] = .bool(true); facts["reason"] = .string("collapsed"); facts["cursor"] = .string("ax-outline-rest")
         }
-        return .text(view.compactText, structured: .object(facts))
+        var text = view.compactText
+        if view.mode == "full", let newline = text.firstIndex(of: "\n") {
+            let prefix = "\(context.laneID) \(backing.revision)"
+            if text[..<newline] == prefix || text[..<newline] == prefix + " full" { text.removeSubrange(...newline) }
+        }
+        return .text(text, structured: .object(facts))
     }
 
     private func find(_ command: ScenarioCommand, context: SessionContext, session: String) async throws -> MCPCallResult {
@@ -126,8 +133,11 @@ actor ScenarioFixture {
             withinRef: root, limit: args["limit"]?.intValue ?? 5, cursor: cursor.map { cursors[session]?[$0] ?? $0 })
         let found = await engine.find(snapshot: snapshot(context, nodes: backing.tree.nodes), query: query)
         let matches: [JSONValue] = found.matches.map { .object(["ref": .string($0.node.ref), "ancestorContext": .string(backing.tree.breadcrumb($0.node))]) }
-        var facts: FixtureFields = ["revision": .string(backing.revision), "coverage": .string(found.coverage), "matches": .array(matches),
-            "records": .int(Int64(matches.count)), "fullTreeReturned": .bool(false), "cursor": .null]
+        var facts: FixtureFields = ["revision": .string(backing.revision), "coverage": .string(found.coverage), "matches": .array(matches)]
+        if command.name == "browser_find" {
+            facts["records"] = .int(Int64(matches.count)); facts["fullTreeReturned"] = .bool(false)
+        }
+        if cursor != nil { facts["cursor"] = .null }
         facts["totalKnown"] = found.totalKnown.map { .int(Int64($0)) }
         if let next = found.cursor {
             let alias = command.name == "observe" ? "ax-\(root ?? "root")-next" : next
@@ -135,17 +145,29 @@ actor ScenarioFixture {
         }
         if observations[session]?.revision != backing.revision { observations[session] = Observation(revision: backing.revision, receipt: "", refs: [], scope: [:]) }
         observations[session]?.refs.formUnion(found.matches.map(\.node.ref))
-        return .text(found.compactText, structured: .object(facts))
+        return .text(searchSummary(found, query: query), structured: .object(facts))
+    }
+
+    private func searchSummary(_ found: FindResult, query: FindQuery) -> String {
+        guard found.coverage == "complete" else { return found.compactText }
+        guard let actions = found.matches.first?.node.actions else { return "No matches" }
+        for match in found.matches {
+            let node = match.node
+            guard node.label == query.text, node.role == query.role, node.actions == actions, node.value == nil,
+                  node.enabled, node.visible, !node.secure, !node.focused, !node.selected, node.checked == nil,
+                  node.subrole == nil, node.extraState == nil else { return found.compactText }
+        }
+        return actions.isEmpty ? "Matches" : "Matches: " + WireJSON.text(.array(actions.map(JSONValue.string)))
     }
 
     private func act(_ command: ScenarioCommand, context: SessionContext, session: String) async throws -> MCPCallResult {
         let args = command.args, base = backing.revision, state = backing.backend
         guard let seen = observations[session], seen.revision == base,
               args["receipt"].map({ $0 == .string(base) || $0 == .string(seen.receipt) }) ?? true,
-              command.expected.allSatisfy({ state[$0.key] == $0.value }) else { throw fixtureError("Observe the current binding", .staleRef) }
+              command.expected.allSatisfy({ state[$0.key] == $0.value }) else { throw fixtureError("Observe before retrying", .staleRef) }
         var next = backing, delta: FixtureFields = [:]
         func edit(_ ref: String, _ value: JSONValue?) throws {
-            guard seen.refs.contains(ref) else { throw fixtureError("Unobserved ref", .staleRef) }
+            guard seen.refs.contains(ref) else { throw fixtureError("Observe the target first", .staleRef) }
             try next.edit(ref: ref, value: value, delta: &delta)
         }
         let count: Int
@@ -157,7 +179,7 @@ actor ScenarioFixture {
                 case .string("set_value"): try edit(fields.string("ref"), fields["value"])
                 case .string("click"): try edit(fields.string("at"), nil)
                 case .string("drag") where (state["routeTier"]?.fixtureInteger ?? 0) >= 3:
-                    throw fixtureError("This route requires a foreground grant", .foregroundDisallowed)
+                    throw fixtureError("Foreground grant required", .foregroundDisallowed)
                 default: throw fixtureError("Unsupported fixture step", .notApplicable)
                 }
             }
@@ -175,14 +197,23 @@ actor ScenarioFixture {
         try next.advance(); backing = next
         let view = try await project(seen.scope, since: seen.receipt, context: context, session: session)
         var facts: FixtureFields = ["revision": .string(backing.revision), "outcome": .string(ActionOutcome.verifiedEffect.rawValue), "effectCount": .int(Int64(count))]
-        if next.backend["notes"] != nil || next.backend["fields"] != nil {
+        let steps = args["steps"]?.arrayValue ?? [args["steps"] ?? .null]
+        let step = steps.first
+        let echoedWrite = steps.count == 1 && step?["op"] == .string("set_value") && delta.count == 1 &&
+            step?["ref"]?.stringValue.flatMap { delta[$0] } == step?["value"]
+        if !delta.isEmpty && !echoedWrite && command.diff && (next.backend["notes"] != nil || next.backend["fields"] != nil) {
             facts["baseRevision"] = .string(base); facts["stepCount"] = .int(Int64(count)); facts["delta"] = .object(delta)
         }
-        for key in ["parent", "parentGeneration", "field", "selectedNote", "focusRef"] { facts[key] = next.backend[key] }
-        facts["target"] = next.backend["selectedNote"]
+        for key in ["parent", "parentGeneration", "field"] { facts[key] = next.backend[key] }
+        let selectionChanged = next.backend["selectedNote"] != state["selectedNote"]
+        if selectionChanged { facts["selectedNote"] = next.backend["selectedNote"] }
+        if !delta.isEmpty { facts["target"] = next.backend["selectedNote"] }
         if args["action"] == .string("fill_form") { facts["operation"] = args["action"] }
-        if args["ref"] == .string("save") { facts["saveCount"] = next.backend["saveCount"]; facts["status"] = delta["status"] ?? delta["save-status"] }
-        return .text(command.diff ? view.compactText : "verified_effect", structured: .object(facts))
+        if args["ref"] == .string("save") {
+            facts["saveCount"] = next.backend["saveCount"]
+            if facts["delta"] == nil { facts["status"] = delta["status"] ?? delta["save-status"] }
+        }
+        return .text(command.diff && (selectionChanged || view.mode == "reset") ? view.compactText : "Applied", structured: .object(facts))
     }
 
     private func image(_ command: ScenarioCommand, session: String) async throws -> MCPCallResult {
@@ -201,7 +232,7 @@ actor ScenarioFixture {
         var facts: FixtureFields = ["revision": .string(backing.revision), "imageID": .string(delivered.imageID), "sha256": .string(delivered.sha256),
             "width": .int(Int64(delivered.width)), "height": .int(Int64(delivered.height)), "sameImage": .bool(delivered.sameImage)]
         facts["cropOrigin"] = try rect.map(WireJSON.value)
-        var content: [MCPContentBlock] = [.text((delivered.sameImage ? "same_image " : "image ") + delivered.imageID)]
+        var content: [MCPContentBlock] = [.text(delivered.sameImage ? "Unchanged" : "Image")]
         if let data = delivered.dataBase64 { content.append(.image(dataBase64: data, mimeType: delivered.mimeType)) }
         return MCPCallResult(content: content, structuredContent: .object(facts))
     }

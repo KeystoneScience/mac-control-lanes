@@ -101,9 +101,14 @@ enum SemanticDiff {
         for group in siblings.values {
             for (prior, next) in zip(group, group.dropFirst()) { after[next.ref] = prior.ref }
         }
-        func position(_ row: OutlineRecord, after predecessor: String?) -> String {
-            "parent=" + (row.parent.map(CompactNotation.atom) ?? "null") +
-                " after=" + (predecessor.map(CompactNotation.atom) ?? "null")
+        func position(_ row: OutlineRecord, after predecessor: String?, prior: OutlineRecord? = nil) -> String? {
+            let parent = "parent=" + (row.parent.map(CompactNotation.atom) ?? "null")
+            if let predecessor {
+                let after = "after=" + CompactNotation.atom(predecessor)
+                return prior.map { $0.parent != row.parent } == true ? parent + " " + after : after
+            }
+            if let prior, prior.parent == row.parent { return "after=null" }
+            return prior == nil && row.parent == nil ? nil : parent
         }
 
         var moves = Set<String>()
@@ -123,7 +128,8 @@ enum SemanticDiff {
         var stablePredecessor: [String?: String] = [:]
         for row in new.records where !moves.contains(row.ref) {
             if previous[row.ref] == nil {
-                lines.append("+" + row.body + " " + position(row, after: stablePredecessor[row.parent]))
+                let placement = position(row, after: stablePredecessor[row.parent])
+                lines.append("+" + row.body + (placement.map { " " + $0 } ?? ""))
             }
             stablePredecessor[row.parent] = row.ref
         }
@@ -132,18 +138,14 @@ enum SemanticDiff {
             guard let prior = previous[row.ref] else { continue }
             var changes = CompactNotation.fieldOrder.compactMap { key -> String? in
                 guard prior.fields[key] != row.fields[key] else { return nil }
-                let fallback: String
-                switch key {
-                case "selected", "focused": fallback = "false"
-                case "enabled", "visible": fallback = "true"
-                default: fallback = "null"
-                }
-                return key + "=" + (row.fields[key] ?? fallback)
+                if key == "value", prior.fields["more"] == nil, let old = prior.fields[key], let new = row.fields[key],
+                   let append = CompactNotation.appendedValue(from: old, to: new) { return append }
+                return CompactNotation.field(key, row.fields[key])
             }
-            if moves.contains(row.ref) { changes.append(position(row, after: after[row.ref])) }
+            if moves.contains(row.ref), let placement = position(row, after: after[row.ref], prior: prior) { changes.append(placement) }
             if !changes.isEmpty { lines.append("~" + CompactNotation.atom(row.ref) + " " + changes.joined(separator: " ")) }
         }
-        let header = CompactNotation.atom(new.lane) + " " + CompactNotation.atom(old.revision) + ">" + CompactNotation.atom(new.revision) + " diff"
+        let header = CompactNotation.atom(new.lane) + " " + CompactNotation.atom(old.revision) + ">" + CompactNotation.atom(new.revision)
         let text = ([header] + lines).joined(separator: "\n")
         guard text.utf8.count <= fullText.utf8.count && CompactNotation.estimate(text) <= new.budget.maxEstimatedTokens
         else { return .reset("size") }

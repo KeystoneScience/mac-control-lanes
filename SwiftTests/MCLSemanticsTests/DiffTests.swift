@@ -16,7 +16,7 @@ import Testing
         #expect(second.mode == "same" && second.compactText == "N1 r2 same")
     }
 
-    @Test func minimalReplayOrdersRemovalAdditionAndFieldChanges() async {
+    @Test func minimalReplayOrdersRemovalAdditionAndFieldChanges() async throws {
         let engine = SemanticEngine(), root = SemanticNode(ref: "e2", role: "AXGroup", label: "Panel")
         let saved = SemanticNode(ref: "e17", parentRef: "e2", role: "button", label: "Save")
         let prior = padding + [root, saved, SemanticNode(ref: "e42", parentRef: "e2", role: "group", label: "Old"),
@@ -29,16 +29,17 @@ import Testing
         let second = await engine.project(snapshot: snapshot(next, "r2"), clientID: "A", sinceReceipt: first.receipt)
         #expect(second.mode == "diff")
         #expect(second.compactText == """
-            N1 r1>r2 diff
+            N1 r1>r2
             -e43
             -e42
-            +e51 btn "Undo" parent=e2 after=e17
-            +e52 txt "Tip" parent=e51 after=null
-            ~e31 focused=true value="B"
+            +e51 btn Undo after=e17
+            +e52 txt Tip parent=e51
+            ~e31 focused =B
             """)
+        try expectO200k(second.compactText, pieces: "N|1| r|1|>|r|2|\n|-e|43|\n|-e|42|\n|+|e|51| btn| Undo| after|=e|17|\n|+|e|52| txt| Tip| parent|=e|51|\n|~|e|31| focused| =|B", maximum: 38)
         let clear = next.dropLast() + [SemanticNode(ref: "e31", parentRef: "e2", role: "textbox", label: "Body")]
         let third = await engine.project(snapshot: snapshot(Array(clear), "r3"), clientID: "A", sinceReceipt: second.receipt)
-        #expect(third.compactText.contains("~e31 focused=false value=null"))
+        #expect(third.compactText.contains("~e31 unfocused =null"))
     }
 
     @Test func isolatedReceiptHistoryEvenWhenSourceRevisionsCollide() async {
@@ -108,7 +109,7 @@ import Testing
         let engine = SemanticEngine(), first = await engine.project(snapshot: snapshot(padding), clientID: "A")
         let replacement = await engine.project(snapshot: snapshot([.init(ref: "new", role: "button", label: "OK")], "r2"),
                                                clientID: "A", sinceReceipt: first.receipt)
-        #expect(replacement.compactText == "N1 r2 reset reason=size\nnew btn \"OK\"")
+        #expect(replacement.compactText == "N1 r2 reset reason=size\nnew btn OK")
         let short = await engine.project(snapshot: snapshot(padding), clientID: "A", sinceReceipt: "expired", budget: .init(maxEstimatedTokens: 20))
         #expect(short.mode == "reset" && !short.complete && CompactNotation.estimate(short.compactText) <= 20)
     }
@@ -117,7 +118,7 @@ import Testing
         let engine = SemanticEngine(), nodes = padding
         let prior = await engine.project(snapshot: snapshot(nodes), clientID: "A")
         let reorder = await engine.project(snapshot: snapshot(Array(nodes.dropFirst()) + [nodes[0]], "r2"), clientID: "A", sinceReceipt: prior.receipt)
-        #expect(reorder.compactText == "N1 r1>r2 diff\n~f1 parent=null after=f9")
+        #expect(reorder.compactText == "N1 r1>r2\n~f1 after=f9")
         let old = nodes + [.init(ref: "group", role: "group"), .init(ref: "kid", parentRef: "group", role: "btn")]
         let before = await engine.project(snapshot: snapshot(old), clientID: "A")
         let after = await engine.project(snapshot: snapshot(nodes + [.init(ref: "kid", role: "btn")], "r3"), clientID: "A", sinceReceipt: before.receipt)
@@ -130,6 +131,56 @@ import Testing
         let updated = Array(padding.dropFirst()) + [group, .init(ref: "f1", parentRef: "group", role: "AXStaticText", label: "Unchanged reference line 1"),
                                                      .init(ref: "new", parentRef: "group", role: "button", label: "Go")]
         let after = await engine.project(snapshot: snapshot(updated, "r2"), clientID: "A", sinceReceipt: before.receipt)
-        #expect(after.compactText == "N1 r1>r2 diff\n+new btn \"Go\" parent=group after=null\n~f1 parent=group after=null")
+        #expect(after.compactText == "N1 r1>r2\n+new btn Go parent=group\n~f1 parent=group")
+    }
+
+    @Test func positionsDisambiguateRootFirstChildAndAnchorsAcrossParents() async {
+        let engine = SemanticEngine(), parent = SemanticNode(ref: "p", role: "group")
+        let anchor = SemanticNode(ref: "null", parentRef: "p", role: "btn")
+        let old = padding + [parent, anchor, .init(ref: "kid", role: "btn")]
+        let first = await engine.project(snapshot: snapshot(old), clientID: "A")
+        let next = [.init(ref: "first", role: "txt")] + padding + [parent, anchor, .init(ref: "kid", parentRef: "p", role: "btn")]
+        let second = await engine.project(snapshot: snapshot(next, "r2"), clientID: "A", sinceReceipt: first.receipt)
+        #expect(second.compactText == "N1 r1>r2\n+first txt\n~kid parent=p after=\"null\"")
+        let rootFirst = [.init(ref: "kid", role: "btn")] + next.dropLast()
+        let third = await engine.project(snapshot: snapshot(Array(rootFirst), "r3"), clientID: "A", sinceReceipt: second.receipt)
+        #expect(third.compactText == "N1 r2>r3\n~kid parent=null")
+    }
+
+    @Test func emptyMissingLiteralNullAndSecureValuesStayDistinctAcrossDeltas() async {
+        let engine = SemanticEngine()
+        var receipt: String?
+        let states: [(String?, Bool, String)] = [(nil, false, ""), ("", false, "empty"), ("null", false, "=\"null\""),
+                                                ("secret", true, "=<redacted>"), ("<redacted>", false, "=\"<redacted>\""), (nil, false, "=null")]
+        for (index, state) in states.enumerated() {
+            let node = SemanticNode(ref: "field", role: "textbox", value: state.0, secure: state.1)
+            let view = await engine.project(snapshot: snapshot(padding + [node], "r\(index)"), clientID: "A", sinceReceipt: receipt)
+            if receipt != nil { #expect(view.mode == "diff" && view.compactText.hasSuffix("\n~field " + state.2)) }
+            #expect(!view.compactText.contains("secret"))
+            receipt = view.receipt
+        }
+    }
+
+    @Test func appendDeltasUseExactEscapedBytesAndNeverAnUndeliveredPrefix() async throws {
+        let engine = SemanticEngine(), prefix = "Fixture launch plan\nSeed entry.\nScope: synthetic only.\nOwner: fixture team."
+        let suffix = "\nBudget: 4 units.\nState: draft.\nCheck: unicode café."
+        func data(_ value: String, revision: String) -> SemanticSnapshot {
+            .init(laneAlias: "fixture-desktop", targetHandle: "notes-window", revision: revision, generation: 1,
+                  nodes: padding + [.init(ref: "body", role: "AXTextArea", label: "Body", value: value, focused: true, actions: ["set_value"])])
+        }
+        let first = await engine.project(snapshot: data(prefix, revision: "r2"), clientID: "A")
+        let second = await engine.project(snapshot: data(prefix + suffix, revision: "r3"), clientID: "A", sinceReceipt: first.receipt)
+        #expect(second.compactText == #"""
+            fixture-desktop r2>r3
+            ~body +="\nBudget: 4 units.\nState: draft.\nCheck: unicod…" more=text
+            """#)
+        try expectO200k(second.compactText, pieces: "fixture|-des|ktop| r|2|>|r|3|\n|~|body| +|=\"\\|n|Budget|:| |4| units|.\\|n|State|:| draft|.\\|n|Check|:| unic|od|…\"| more|=text", maximum: 33)
+        let third = await engine.project(snapshot: data(prefix + "!changed", revision: "r4"), clientID: "A", sinceReceipt: second.receipt)
+        #expect(third.compactText.contains("~body =") && !third.compactText.contains("+="))
+        let unusual = "\u{0301}prefix with \"quotes\" and \\"
+        let appended = unusual + "\n~not a record\u{202E}\""
+        #expect(CompactNotation.appendedValue(from: CompactNotation.atom(unusual), to: CompactNotation.atom(appended)) == #"+="\n~not a record\u{202e}\"""#)
+        #expect(CompactNotation.appendedValue(from: "<redacted>", to: CompactNotation.atom("<redacted>xyz")) == nil)
+        #expect(CompactNotation.appendedValue(from: CompactNotation.atom("longprefixé"), to: CompactNotation.atom("longprefixe\u{0301}Z")) == nil)
     }
 }

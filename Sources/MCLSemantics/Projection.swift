@@ -119,15 +119,15 @@ struct Projection {
     }
 
     func outline(reset: String? = nil) -> Outline {
-        let prefix = CompactNotation.atom(source.laneAlias) + " " + CompactNotation.atom(source.revision) + " "
-        let mode = reset.map { "reset reason=" + $0 } ?? "full"
+        let prefix = CompactNotation.atom(source.laneAlias) + " " + CompactNotation.atom(source.revision)
+        let mode = reset.map { " reset reason=" + $0 } ?? ""
         if !graph.complete {
             let partial = reset.map { "reset reason=" + $0 + ($0 == "partial" ? "" : " partial") } ?? "partial"
-            return fit(header: prefix + partial + " next=recapture")
+            return fit(header: prefix + " " + partial + " next=recapture")
         }
         let first = fit(header: prefix + mode)
         guard !first.complete else { return first }
-        return fit(header: prefix + (reset == nil ? "partial reason=budget" : mode + " partial"))
+        return fit(header: prefix + (reset == nil ? " partial reason=budget" : mode + " partial"))
     }
 
     private func fit(header: String) -> Outline {
@@ -137,7 +137,7 @@ struct Projection {
         func rootSummary(_ count: Int) -> String {
             guard let region = regions[-1] else { return "" }
             let fields = region.fields(shown: count, complete: graph.complete)
-            return CompactNotation.fieldOrder.compactMap { key in fields[key].map { " " + key + "=" + $0 } }.joined()
+            return " " + CompactNotation.outlineFields(fields).joined(separator: " ")
         }
         usedBytes += rootSummary(0).utf8.count
         func build(_ index: Int, _ count: Int) -> (SemanticNode, OutlineRecord) {

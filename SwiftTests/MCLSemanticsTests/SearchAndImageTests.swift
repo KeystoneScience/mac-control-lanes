@@ -4,17 +4,37 @@ import MCLContracts
 import Testing
 
 @Suite struct SearchAndImageTests {
-    @Test func findSearchesCollapsedRowsWithoutChangingViewBaseline() async {
+    @Test func findSearchesCollapsedRowsWithoutChangingViewBaseline() async throws {
         let engine = SemanticEngine(), data = snapshot(notes())
         let outline = await engine.project(snapshot: data, clientID: "A")
         let found = await engine.find(snapshot: data, query: .init(text: "PROJECT NOTE 204", role: "row", withinRef: "e2"))
         #expect(!outline.compactText.contains("204"))
         #expect(found.matches.map(\.node.ref) == ["r204"] && found.totalKnown == 1 && found.coverage == "complete")
-        #expect(found.matches.first?.ancestorContext == "e2 list \"Notes\"")
+        #expect(found.matches.first?.ancestorContext == "e2 list Notes")
+        try expectO200k(found.compactText, pieces: "N|1| r|1| find| total|=|1|\n|r|204| row| \"|Project| note| |204|\"| in|=e|2| list| Notes", maximum: 23)
         let outside = await engine.find(snapshot: data, query: .init(text: "204", withinRef: "e31"))
         #expect(outside.matches.isEmpty)
         let refreshed = await engine.project(snapshot: data, clientID: "A", sinceReceipt: outline.receipt)
         #expect(refreshed.mode == "same")
+    }
+
+    @Test func groupOnlyConsecutiveSharedContextsAndKeepEachRefAndMatch() async {
+        let nodes = [SemanticNode(ref: "one", role: "group", label: "Panel"),
+                     .init(ref: "a", parentRef: "one", role: "button", label: "Save"),
+                     .init(ref: "b", parentRef: "one", role: "button", label: "Save"),
+                     .init(ref: "in=two", role: "group", label: "Panel"),
+                     .init(ref: "c", parentRef: "in=two", role: "button", label: "Save"),
+                     .init(ref: "in=root", role: "button", label: "Save")]
+        let found = await SemanticEngine().find(snapshot: snapshot(nodes), query: .init(text: "Save"))
+        #expect(found.matches.map(\.ancestorContext) == ["one group Panel", "one group Panel", "\"in=two\" group Panel", nil])
+        #expect(found.compactText == """
+            N1 r1 find total=4
+            in=one group Panel
+             a btn Save
+             b btn Save
+            c btn Save in="in=two" group Panel
+            "in=root" btn Save
+            """)
     }
 
     @Test func rankedTiesUseReadingOrderAndCursorIsScoped() async throws {
@@ -43,7 +63,7 @@ import Testing
         let many = await engine.find(snapshot: data, query: .init(role: "listitem", limit: 100))
         #expect(many.matches.count == 20)
         let none = await engine.find(snapshot: data, query: .init(text: "outside capture"))
-        #expect(none.matches.isEmpty && none.compactText.contains("coverage=partial total=?"))
+        #expect(none.matches.isEmpty && none.compactText.contains("partial total=?"))
     }
 
     private func image(_ bytes: [UInt8] = [0, 0, 0, 255], id: String = "new", width: Int = 1, height: Int = 1,

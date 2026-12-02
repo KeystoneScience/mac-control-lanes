@@ -84,6 +84,25 @@ import Testing
         }
     }
 
+    @Test func coordinateSchemaAppliesToSingleAndBatchedSteps() throws {
+        for field in ["at", "from", "to"] {
+            func arguments(_ point: JSONValue, batch: Bool) -> Fields {
+                var step: Fields = field == "at" ? ["op": .string("click")] :
+                    ["op": .string("drag"), "from": .string("start"), "to": .string("end")]
+                step[field] = point
+                return ["receipt": .string("r"), "steps": batch ? .array([.object(step)]) : .object(step)]
+            }
+            for batch in [false, true] {
+                for point: JSONValue in [.string("ref"), .array([.int(0), .int(1)])] {
+                    try SchemaValidator.validate(name: "act", arguments: arguments(point, batch: batch))
+                }
+                for point: JSONValue in [.bool(true), .string(""), .array([.int(0)]), .array([.int(0), .string("1")])] {
+                    Self.reject("act", arguments(point, batch: batch))
+                }
+            }
+        }
+    }
+
     @Test func browserAndWaitMatrices() throws {
         try SchemaValidator.validate(name: "browser_tabs", arguments: ["action": .string("new"), "url": .string("https://example.org")])
         Self.reject("browser_tabs", ["action": .string("close")]); Self.reject("browser_tabs", ["action": .string("list"), "tab": .string("t")])

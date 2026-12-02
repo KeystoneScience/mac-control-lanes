@@ -13,7 +13,7 @@ public enum SchemaValidator {
         guard let tool = CompactCatalog.tools(for: lane).first(where: { $0.name == name }) else {
             throw invalid("Unknown tool for this lane.")
         }
-        try check(.object(arguments), schema: tool.inputSchema, path: name, definitions: tool.inputSchema["$defs"]?.objectValue ?? [:])
+        try check(.object(arguments), schema: tool.inputSchema, path: name, root: tool.inputSchema)
         switch name {
         case "act":
             let steps = arguments["steps"]?.arrayValue ?? arguments["steps"].map { [$0] } ?? []
@@ -145,13 +145,20 @@ public enum SchemaValidator {
         switch value { case .int(let number): Int(exactly: number); case .double(let number): Int(exactly: number); default: nil }
     }
 
-    private static func check(_ value: JSONValue, schema: JSONValue, path: String, key: String = "", definitions: Fields) throws {
-        if let ref = schema["$ref"]?.stringValue, ref.hasPrefix("#/$defs/"), let target = definitions[String(ref.dropFirst(8))] {
-            try check(value, schema: target, path: path, key: key, definitions: definitions); return
+    private static func check(_ value: JSONValue, schema: JSONValue, path: String, key: String = "", root: JSONValue) throws {
+        if let ref = schema["$ref"]?.stringValue {
+            guard ref.hasPrefix("#/") else { throw invalid("Unresolved schema for \(path).") }
+            var target = root
+            for segment in ref.dropFirst(2).split(separator: "/") {
+                if let child = target[String(segment)] { target = child }
+                else if let items = target.arrayValue, let index = Int(segment), items.indices.contains(index) { target = items[index] }
+                else { throw invalid("Unresolved schema for \(path).") }
+            }
+            try check(value, schema: target, path: path, key: key, root: root); return
         }
         if let alternatives = schema["oneOf"]?.arrayValue {
             guard let branch = alternatives.first(where: { ($0["type"] == .string("array")) == (value.arrayValue != nil) }) else { throw invalid("Invalid \(path).") }
-            try check(value, schema: branch, path: path, key: key, definitions: definitions); return
+            try check(value, schema: branch, path: path, key: key, root: root); return
         }
         if let values = schema["enum"]?.arrayValue {
             guard values.contains(value) else { throw invalid("Invalid \(path).") }; return
@@ -173,7 +180,7 @@ public enum SchemaValidator {
                 for field in schema["required"]?.arrayValue?.compactMap(\.stringValue) ?? [] where fields[field] == nil { throw invalid("Missing \(path).\(field).") }
                 for (field, child) in fields {
                     guard let shape = properties[field] else { throw invalid("Unknown field in \(path): \(field.prefix(80)).") }
-                    try check(child, schema: shape, path: "\(path).\(field)", key: field, definitions: definitions)
+                    try check(child, schema: shape, path: "\(path).\(field)", key: field, root: root)
                 }
             }
         case .array(let items):
@@ -181,7 +188,7 @@ public enum SchemaValidator {
             if fits, let shape = schema["items"] {
                 let min = schema["minItems"]?.intValue ?? 0, max = schema["maxItems"]?.intValue ?? 64
                 guard (min...max).contains(items.count) else { throw invalid("\(path) needs \(min)...\(max) items.") }
-                for (index, child) in items.enumerated() { try check(child, schema: shape, path: "\(path)[\(index)]", definitions: definitions) }
+                for (index, child) in items.enumerated() { try check(child, schema: shape, path: "\(path)[\(index)]", root: root) }
             }
         case .null: fits = false
         }

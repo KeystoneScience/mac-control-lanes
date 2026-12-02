@@ -74,8 +74,16 @@ import Testing
         #expect(result.structuredContent?["image"]?["width"] == .int(30))
         #expect(result.structuredContent?["image"]?["height"] == .int(20))
         #expect(result.structuredContent?["image"]?["dataBase64"] == nil)
+        guard case let .image(bytes, mimeType) = result.content.last else { Issue.record("Missing fresh image block"); return }
+        #expect(!bytes.isEmpty && mimeType.hasPrefix("image/"))
+        #expect(result.structuredContent?["image"]?["mimeType"] == nil && result.structuredContent?["image"]?["sameImage"] == nil)
         let next = try await service.observeWindow(windowHandle: token, sinceReceipt: "receipt", includeImage: true, crop: crop, maxEdge: 30, context: fixtureContext)
         #expect(next.content.count == 1 && next.structuredContent?["image"]?["sameImage"] == .bool(true))
+        #expect(next.structuredContent?["image"]?["mimeType"] == .string(mimeType))
+        for field in ["imageID", "sha256", "width", "height", "scale", "cropOrigin"] {
+            let original = try #require(result.structuredContent?["image"]?[field])
+            #expect(next.structuredContent?["image"]?[field] == original)
+        }
         #expect(next.structuredContent?["mode"] == .string("same"))
         for scope in [DesktopSurface.dialog, .menu] {
             let hits = try await service.observeWindow(windowHandle: token, surface: scope.rawValue, find: FindQuery(text: "Save"), includeImage: true, context: fixtureContext)
