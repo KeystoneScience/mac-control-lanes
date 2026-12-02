@@ -262,7 +262,7 @@ class LanesTest(unittest.TestCase):
             settings.worker_paths(cfg, "work", create=True)
 
     def test_desktop_authority_and_lazy_bridge_check(self):
-        for opt, flag in (({}, "--peekaboo-background"), ({"allow_foreground": True}, "--peekaboo")):
+        for opt, flag, expect_fg in (({}, "--peekaboo", True), ({"allow_foreground": False}, "--peekaboo-background", False)):
             with (self.subTest(opt=opt), patch.dict(os.environ, self.env, clear=True),
                   patch.object(launch, "load", return_value=opt), patch.object(launch, "run_pruner"),
                   patch.object(launch, "peekaboo_bridge_running", return_value=True) as bridge,
@@ -276,7 +276,7 @@ class LanesTest(unittest.TestCase):
                 child = execute.call_args.args[1]
                 self.assertIn("--bridge-socket", child)
                 for setting in ("--allow-foreground", "--allow-temporary-clipboard"):
-                    self.assertEqual(setting in child, bool(opt))
+                    self.assertEqual(setting in child, expect_fg)
         with (patch.object(launch, "load", return_value={"desktop": False}), patch.dict(os.environ, self.env, clear=True),
               patch.object(os, "umask"), patch.object(launch, "peekaboo_bridge_running") as bridge):
             for kind in ("desktop", "desktop-backend"):

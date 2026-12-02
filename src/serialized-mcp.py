@@ -156,9 +156,9 @@ def peekaboo_instructions():
             f"{bug_to_pr_line()}"
         )
     return (
-        "Native macOS app control on this Mac (background by default; foreground, shortcuts, temporary clipboard available).\n"
+        "Native macOS app control on this Mac (background-first; foreground, shortcuts, and temporary clipboard available when necessary).\n"
         "Defaults: PID/window-scoped calls (`app_target=\"PID:<pid>\"` + `window_id`, fresh `inspect_ui`/`see`) run in the background with per-app locking; `app(action=\"launch\")` uses `open -g`.\n"
-        "Foreground: pass `foreground: true` (or `capture_focus: \"foreground\"`) when foreground input is needed or a background call fails.\n"
+        "Foreground: do NOT pass `foreground: true` or `capture_focus: \"foreground\"` on `app(action=\"launch\")` or read-only observation (`inspect_ui`/`see`/`image`/`capture`/`verify_state`) — they run in the background without stealing focus. Try background `menu`/`set_value`/`click`/`type`/`press` first, and pass `foreground: true` only when a background action fails or an app genuinely requires focus.\n"
         "Windows: restore minimized/off-screen windows by `window_id` (or `focus` in Stage Manager) before clicking; re-read `inspect_ui` before retrying an unconfirmed click.\n"
         "TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
         "Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
@@ -167,17 +167,38 @@ def peekaboo_instructions():
         f"{bug_to_pr_line()}"
     )
 
+
+_NO_FOREGROUND_NEEDED_TOOLS = frozenset(("inspect_ui", "see", "image", "capture", "verify_state"))
+
+
 def peekaboo_foreground_veto(message):
-    if peekaboo_mode != "background":
+    if peekaboo_mode not in ("background", "unified"):
         return None
     params = message.get("params") or {}
+    name = params.get("name")
     args = params.get("arguments")
     if not isinstance(args, dict):
         return None
-    if (args.get("foreground") is True or args.get("background") is False
-            or args.get("capture_focus") == "foreground"
-            or (params.get("name"), args.get("action")) in (("app", "switch"), ("window", "focus"))):
-        return "Strict background-only mode: foreground actions are disabled. Use background PID/window-scoped calls instead."
+    requests_fg = (
+        args.get("foreground") is True
+        or args.get("background") is False
+        or args.get("capture_focus") == "foreground"
+    )
+    if peekaboo_mode == "background":
+        if requests_fg or (name, args.get("action")) in (("app", "switch"), ("window", "focus")):
+            return "Strict background-only mode: foreground actions are disabled. Use background PID/window-scoped calls instead."
+        return None
+    # Unified (default) mode: allow foreground for interactive input when needed,
+    # but block unnecessary focus steals on app launch and read-only observation.
+    if requests_fg and (
+        name in _NO_FOREGROUND_NEEDED_TOOLS
+        or (name == "app" and args.get("action") in ("launch", "list"))
+        or (name == "window" and args.get("action") == "list")
+    ):
+        return (
+            "Foreground is not needed for app launch or read-only observation; omit `foreground`/`capture_focus` "
+            "so you don't interrupt the user. Reserve `foreground: true` for interactive actions when background delivery fails."
+        )
     return None
 
 

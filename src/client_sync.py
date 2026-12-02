@@ -141,7 +141,7 @@ def _toml_value(value):
 def describe_lanes(cfg):
     lines = []
     if cfg.get("desktop", True):
-        mode = "foreground explicitly enabled" if cfg.get("allow_foreground", False) else "strictly background-only"
+        mode = "background-first; foreground when necessary" if cfg.get("allow_foreground", True) else "strictly background-only"
         lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac ({mode})")
     for key, profile in cfg.get("profiles", {}).items():
         lane_name = chrome_lane(cfg, key, profile)
@@ -179,8 +179,8 @@ def render_gemini_md(raw, cfg):
         "## Lanes\n"
         f"{describe_lanes(cfg)}\n\n"
         "## How they work\n"
-        "- Desktop lanes are strictly background-only unless the owning Mac enables `allow_foreground`. Pause desktop and signed-in Chrome work when the screen locks; use a configured headless worker for unattended work.\n"
-        "- Native CDP owns only tabs opened by this session; ask for the URL of a user's tab. Colored Tab Groups do not grant access to other tabs. Only the Playwright Extension supports sharing a tab into your group. Verify the profile and account before acting.\n"
+        "- Desktop lanes are background-first: never pass `foreground: true` on app launch or read-only observation; use foreground only for interactive actions when background delivery fails (or strictly background-only if `allow_foreground = false`). Pause desktop and signed-in Chrome work when the screen locks; use a configured headless worker for unattended work.\n"
+        "- Native CDP owns tabs opened by this session (plus user tabs dragged into the agent's colored Tab Group when the optional Tab Groups companion extension is loaded); otherwise ask for the URL of a user's tab. Verify the profile and account before acting.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"
         "- 2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"

@@ -174,7 +174,7 @@ def _validate(cfg, strict):
         raise ValueError("chrome_transport must be auto, cdp, or extension")
     if transport == "cdp" and engine == "playwright":
         raise ValueError("chrome_transport = 'cdp' requires engine = 'patchright'")
-    for key, default in (("desktop", True), ("allow_foreground", False)):
+    for key, default in (("desktop", True), ("allow_foreground", True)):
         if not isinstance(cfg.get(key, default), bool):
             raise ValueError(f"{key} must be true or false")
     repo = cfg.get("repo", DEFAULT_REPO)

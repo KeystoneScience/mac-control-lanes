@@ -339,7 +339,7 @@ class LanesHelperTest(unittest.TestCase):
             self.assertFalse(thread.is_alive())
         self.assertIsNone(helper_client.press_key(1, "a", sock_path=sock))
 
-    def _background_lane(self, helper_handler):
+    def _background_lane(self, helper_handler, mode_flag="--peekaboo-background"):
         temp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temp.cleanup)
         sock = Path(temp.name) / "helper.sock"
@@ -366,13 +366,13 @@ for line in sys.stdin:
         result = {"tools": []}
     print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
 '''
-        client = RpcClient([sys.executable, "-I", str(SRC / "serialized-mcp.py"), "peekaboo-test", "--peekaboo-background", "--",
+        client = RpcClient([sys.executable, "-I", str(SRC / "serialized-mcp.py"), "peekaboo-test", mode_flag, "--",
                             sys.executable, "-I", "-c", code, str(started), str(dispatched)],
                            dict(os.environ, HOME=str(self.root), MCL_HELPER_SOCKET=str(sock),
                                 MCL_LOCK_DIR=str(self.root / "locks"), MCL_MCP_CACHE_DIR=str(self.root / "cache"), AGENT_CHALLENGE_NO_NOTIFY="1"))
         self.addCleanup(client.close)
-        def call(name, **args):
-            client.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})
+        def call(_tool_name, **args):
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": _tool_name, "arguments": args}})
             reply = client.wait_id(1)
             self.assertIsNotNone(reply)
             return reply["result"]
@@ -388,6 +388,25 @@ for line in sys.stdin:
                 self.assertIn("background PID/window-scoped", result["content"][0]["text"])
         self.assertEqual(helper.requests, [])
         self.assertFalse(started.exists() or dispatched.exists())
+
+    def test_default_unified_mode_blocks_unnecessary_foreground_but_allows_interactive(self):
+        call, helper, started, dispatched = self._background_lane(
+            lambda req: {"ok": True, "sessionState": "active"},
+            mode_flag="--peekaboo",
+        )
+        for name, args in (("app", {"action": "launch", "name": "Notes", "foreground": True}),
+                           ("see", {"capture_focus": "foreground"}),
+                           ("inspect_ui", {"foreground": True}),
+                           ("window", {"action": "list", "foreground": True})):
+            with self.subTest(name=name, args=args):
+                result = call(name, **args)
+                self.assertTrue(result["isError"])
+                self.assertIn("Foreground is not needed", result["content"][0]["text"])
+        self.assertFalse(started.exists() or dispatched.exists())
+        # Interactive foreground fallback IS allowed when necessary:
+        res = call("type", app="Notes", foreground=True, text="hi")
+        self.assertTrue(started.exists() and dispatched.exists())
+        self.assertNotIn("Foreground is not needed", res["content"][0]["text"])
 
     def test_session_veto_before_start_and_again_before_dispatch(self):
         state = "locked"

@@ -140,7 +140,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(worker["args"], ["--worker", "ci"])
         instructions = self.guidance.read_text()
         self.assertIn("`lab-chrome-headless-ci`: Headless Chrome worker", instructions)
-        self.assertIn("Only the Playwright Extension supports sharing a tab", instructions)
+        self.assertIn("optional Tab Groups companion extension", instructions)
         self.assertNotIn("`peekaboo-lab`", instructions)
 
     def test_new_browser_only_config_matches_detected_profile_plan_and_stays_quiet(self):

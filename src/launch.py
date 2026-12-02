@@ -65,7 +65,7 @@ def run(kind, args):
         command = python("ssh-mcp-client.py") + [remote["ssh_host"], remote_bin, *args[2:]]
     elif kind == "desktop" and not args:
         run_pruner("peekaboo")
-        mode_flag = "--peekaboo" if cfg.get("allow_foreground", False) else "--peekaboo-background"
+        mode_flag = "--peekaboo" if cfg.get("allow_foreground", True) else "--peekaboo-background"
         # The backend is started lazily (and again after each idle stop) through "desktop-backend",
         # so the bridge check below runs at every start, not once per client session.
         command = python("serialized-mcp.py") + [
@@ -85,7 +85,7 @@ def run(kind, args):
                 time.sleep(1.5)  # the freshly started host accepts before it is ready to serve
         pin = ["--bridge-socket", str(socket)] if peekaboo_bridge_running(paths["peekaboo_app"], socket) else []
         command = [str(paths["peekaboo_cli"]), "mcp", *pin]
-        if cfg.get("allow_foreground", False):
+        if cfg.get("allow_foreground", True):
             command.extend(["--allow-foreground", "--allow-temporary-clipboard"])
     elif kind == "tab-group-host" and list(args) in ([], [f"chrome-extension://{TAB_GROUP_EXT_ID}/"]):
         modules = DEPS / "node_modules"
