@@ -20,7 +20,7 @@ enum BrokerMain {
                 try await GuestService.installed.run(port: port, runtime: runtime)
             case .host:
                 let runtime = try makeRuntime(identity, role: .host)
-                try await runMenu(runtime: runtime, identity: identity)
+                try runMenu(runtime: runtime, identity: identity)
             }
         } catch {
             let failure = error as? MCLError ?? MCLError(code: .internalError, message: "Broker initialization failed.")
@@ -43,7 +43,7 @@ enum BrokerMain {
         return try BrokerRuntime(directory: directory, role: role, dependencies: dependencies, bundleID: identity.bundleID)
     }
 
-    @MainActor private static func runMenu(runtime: BrokerRuntime, identity: BrokerIdentity) async throws {
+    @MainActor private static func runMenu(runtime: BrokerRuntime, identity: BrokerIdentity) throws {
         #if MCL_INTEGRATED_TRANSPORTS
         let host = try HostSocketService(runtime: runtime, path: HostSocketService.defaultPath())
         host.start()
@@ -52,8 +52,12 @@ enum BrokerMain {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let controller = MenuBarController(runtime: runtime, bundleID: identity.bundleID)
-        await runtime.refreshStatus()
-        controller.presentOnboardingIfNeeded()
+        DispatchQueue.main.async {
+            Task { @MainActor in
+                await runtime.refreshStatus()
+                controller.presentOnboardingIfNeeded()
+            }
+        }
         withExtendedLifetime(controller) { app.run() }
     }
 }
