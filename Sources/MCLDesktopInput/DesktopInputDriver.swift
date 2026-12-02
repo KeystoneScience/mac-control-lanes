@@ -139,7 +139,7 @@ extension Dictionary where Key == String, Value == JSONValue {
 }
 
 extension InputAction {
-    init(_ value: JSONValue) throws {
+    public init(_ value: JSONValue) throws {
         guard let args = value.objectValue, let op = DesktopIntent(rawValue: try args.string("op")) else {
             throw failure(.invalidRequest)
         }

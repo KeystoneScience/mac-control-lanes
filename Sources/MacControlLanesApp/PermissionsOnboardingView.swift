@@ -10,6 +10,7 @@ final class PermissionsOnboardingModel: ObservableObject {
     @Published private(set) var screenRecordingChanged = false
     @Published private(set) var tabGroups: TabGroupsExtensionStatus?
     @Published private(set) var settingUpTabGroups = false
+    @Published private(set) var showAgentCursors: Bool
     @Published var showAdvanced = false
     @Published var feedback: String?
 
@@ -17,6 +18,15 @@ final class PermissionsOnboardingModel: ObservableObject {
     var onPairCLI: (() -> Void)?
 
     private var lastScreenRecordingStatus: PermissionRequester.Status?
+    private let cursorManager: AgentCursorOverlayManager
+
+    init(cursorManager: AgentCursorOverlayManager = .shared) {
+        self.cursorManager = cursorManager
+        showAgentCursors = cursorManager.isEnabled
+        cursorManager.observeEnabled { [weak self] value in
+            self?.showAgentCursors = value
+        }
+    }
 
     func update(permissions _: PermissionSnapshot, localCLIPaired: Bool) {
         let next = PermissionRequester.snapshot()
@@ -29,6 +39,11 @@ final class PermissionsOnboardingModel: ObservableObject {
         lastScreenRecordingStatus = next.screenRecording
         self.permissions = next
         self.localCLIPaired = localCLIPaired
+        showAgentCursors = cursorManager.isEnabled
+    }
+
+    func setShowAgentCursors(_ value: Bool) {
+        cursorManager.isEnabled = value
     }
 
     func request(_ permission: PermissionRequester.Permission) {
@@ -178,6 +193,15 @@ struct PermissionsOnboardingView: View {
                 tint: .orange,
                 description: "Detects if you touch your keyboard or mouse during Locked Use and relocks right away.",
                 prominent: false)
+
+            setupRow(title: "Show Agent Cursors", icon: "cursorarrow.motionlines", tint: .blue,
+                     description: "Shows a translucent, color-coded cursor for each active assistant so you can see what it's doing.") {
+                Toggle("Show Agent Cursors", isOn: Binding(
+                    get: { model.showAgentCursors },
+                    set: { model.setShowAgentCursors($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
 
             setupRow(title: "Chrome Colored Tab Groups", icon: "rectangle.stack.badge.plus", tint: .indigo,
                      description: "Groups automated Chrome tabs into colored tabs so you can tell them apart from yours.") {

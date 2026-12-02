@@ -13,16 +13,19 @@ import MCLDesktopObserve
     private let journal: RequestLedger, oracle: SessionOracle, permissions: PermissionProbe
     private let makeBackend: () -> any DesktopObservationBackend, makeBridge: () -> ObservationInputBridge
     private let lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)?
+    private let cursorSink: (any AgentCursorOverlaySink)?
     private var sessions: [InputScope: Session] = [:]
 
     init(projector: any SemanticProjectorProtocol, router: any AppRouterProtocol, journal: RequestLedger,
          oracle: SessionOracle, permissions: PermissionProbe,
          makeBackend: @escaping () -> any DesktopObservationBackend = { NativeDesktopObservationBackend() },
          makeBridge: (() -> ObservationInputBridge)? = nil,
-         lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)? = nil) {
+         lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)? = nil,
+         cursorSink: (any AgentCursorOverlaySink)? = AgentCursorOverlayManager.defaultSink) {
         self.projector = projector; self.router = router; self.journal = journal; self.oracle = oracle; self.permissions = permissions
         self.makeBackend = makeBackend; self.makeBridge = makeBridge ?? { ObservationInputBridge(router: router) }
         self.lockedSessionHandler = lockedSessionHandler
+        self.cursorSink = cursorSink
     }
 
     private func session(_ context: SessionContext) -> Session {
@@ -38,7 +41,10 @@ import MCLDesktopObserve
         return session
     }
 
-    func retire(_ context: SessionContext) { sessions.removeValue(forKey: InputScope(context)) }
+    func retire(_ context: SessionContext) {
+        sessions.removeValue(forKey: InputScope(context))
+        cursorSink?.retire(context)
+    }
 
     func observe(_ args: [String: JSONValue], context: SessionContext) async throws -> MCPCallResult {
         guard let requestedWindow = args["window"]?.stringValue else { throw MCLError(code: .invalidRequest, message: "Missing window.") }
@@ -75,6 +81,10 @@ import MCLDesktopObserve
                 metadata["inputReceipt"] = .bool(true)
             } catch { metadata["inputReceipt"] = .bool(false) }
         }
+        cursorSink?.display(AgentCursorEvent(
+            context: context,
+            action: .viewing,
+            point: service.driver.cursorPointForWindow(window, context: context)))
         var content = result.content
         if let receipt = metadata["receipt"]?.stringValue,
            case .text(let body)? = content.first {
@@ -84,11 +94,16 @@ import MCLDesktopObserve
     }
 
     func executeAct(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
-        await session(context).input.executeAct(arguments: arguments, context: context)
+        let service = session(context)
+        emitActionEvents(arguments["steps"], context: context, bridge: service.driver)
+        return await service.input.executeAct(arguments: arguments, context: context)
     }
     func executeManage(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
         let service = session(context)
-        guard arguments["op"] == .string("window.list") else { return await service.input.executeManage(arguments: arguments, context: context) }
+        if arguments["op"] != .string("window.list") {
+            emitManagementEvent(arguments, context: context, bridge: service.driver)
+            return await service.input.executeManage(arguments: arguments, context: context)
+        }
         do {
             let app = arguments["app"]?.stringValue
             func bundle(for token: String) throws -> String {
@@ -135,6 +150,62 @@ import MCLDesktopObserve
         } catch let error as MCLError { return .error(error) }
         catch { return .error(MCLError(code: .windowTargetUnverified, message: "Could not verify windows.")) }
     }
+
+    private func emitActionEvents(_ raw: JSONValue?, context: SessionContext, bridge: ObservationInputBridge) {
+        let values = raw?.arrayValue ?? (raw.map { [$0] } ?? [])
+        for value in values {
+            guard let action = try? InputAction(value) else { continue }
+            let points = bridge.cursorPoints(for: action, context: context)
+            cursorSink?.display(AgentCursorEvent(
+                context: context,
+                action: cursorAction(for: action),
+                point: points.primary,
+                secondaryPoint: points.secondary))
+        }
+    }
+
+    private func emitManagementEvent(_ arguments: [String: JSONValue], context: SessionContext, bridge: ObservationInputBridge) {
+        guard let op = arguments["op"]?.stringValue else { return }
+        let labels: [String: String] = [
+            "window.focus": "Focus", "window.close": "Close", "window.minimize": "Minimize",
+            "window.restore": "Restore", "window.geometry": "Resize", "window.zoom": "Zoom",
+        ]
+        guard let label = labels[op], let point = bridge.cursorPointForManagement(arguments, context: context) else { return }
+        cursorSink?.display(AgentCursorEvent(context: context, action: .manage(label), point: point))
+    }
+
+    private func cursorAction(for action: InputAction) -> AgentCursorAction {
+        switch action.intent {
+        case .click: return .click
+        case .type: return .typing
+        case .press: return .press(Self.formatChord(action.fields["chord"]?.stringValue ?? ""))
+        case .setValue: return .setValue
+        case .scroll: return .scroll
+        case .drag: return .drag
+        case .menu: return .menu
+        case .ax: return .ax
+        case .selectText: return .selectText
+        case .hover: return .hover
+        case .launch: return .manage("Launch")
+        case .observe: return .viewing
+        }
+    }
+
+    private static func formatChord(_ chord: String) -> String {
+        var formatted = chord
+        let replacements = [
+            ("command", "⌘"), ("cmd", "⌘"), ("control", "⌃"), ("ctrl", "⌃"),
+            ("option", "⌥"), ("alt", "⌥"), ("shift", "⇧"), ("tab", "⇥"),
+            ("enter", "↩"), ("return", "↩"), ("escape", "⎋"), ("esc", "⎋"),
+            ("delete", "⌫"), ("backspace", "⌫"),
+        ]
+        for (source, replacement) in replacements {
+            formatted = formatted.replacingOccurrences(of: source, with: replacement, options: .caseInsensitive)
+        }
+        formatted = formatted.replacingOccurrences(of: "+", with: "")
+        return formatted.count == 1 ? formatted.uppercased() : formatted
+    }
+
     func executeVerifyState(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
         await session(context).input.executeVerifyState(arguments: arguments, context: context)
     }

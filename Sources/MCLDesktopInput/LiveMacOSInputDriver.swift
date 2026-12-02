@@ -12,7 +12,7 @@ public struct InputImageGeometry: Sendable {
         self.crop = crop
     }
 
-    func point(_ token: JSONValue, window: RectValue) -> CGPoint? {
+    public func point(_ token: JSONValue, window: RectValue) -> CGPoint? {
         guard let pair = token.arrayValue, pair.count == 2, let x = pair[0].intValue, let y = pair[1].intValue,
             (0..<max(0, width)).contains(x), (0..<max(0, height)).contains(y)
         else { return nil }
@@ -72,6 +72,8 @@ public struct InputImageGeometry: Sendable {
         self.qualified = qualified
         self.witness = witness
     }
+
+    @MainActor public func point(for token: JSONValue) -> CGPoint? { point(token) }
 }
 
 @MainActor public final class LiveMacOSInputDriver: DesktopInputDriverProtocol {

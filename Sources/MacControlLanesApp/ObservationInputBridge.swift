@@ -19,9 +19,11 @@ extension ObservationRegisteringDriver {
     private let focusedElement: (Int32, AXUIElement) throws -> AXUIElement
     private struct Target {
         let evidence: ObservationEvidence, window: AXUIElement, responder: AXUIElement, focusedRef: String?
+        var observation: NativeInputObservation?
     }
     private var target: Target?
     private var actionDriver: (refs: String, driver: any ObservationRegisteringDriver)?
+    private var listedWindows: [InputScope: [String: WindowDescriptor]] = [:]
     private var stale: MCLError { MCLError(code: .staleRef, message: "No current, exact input evidence.") }
 
     convenience init(router: any AppRouterProtocol) {
@@ -59,12 +61,13 @@ extension ObservationRegisteringDriver {
             guard let element = try? evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: node.ref, context: context) else { return false }
             return CFEqual(element, responder)
         }?.ref
-        let bound = Target(evidence: evidence, window: window, responder: responder, focusedRef: focusedRef)
-        try install(bound, refs: [], context: context, on: live)
+        var bound = Target(evidence: evidence, window: window, responder: responder, focusedRef: focusedRef, observation: nil)
+        bound.observation = try install(bound, refs: [], context: context, on: live)
         target = bound
     }
 
-    private func install(_ target: Target, refs: [String], context: SessionContext, on driver: any ObservationRegisteringDriver) throws {
+    @discardableResult
+    private func install(_ target: Target, refs: [String], context: SessionContext, on driver: any ObservationRegisteringDriver) throws -> NativeInputObservation {
         let evidence = target.evidence
         let elements = try Dictionary(uniqueKeysWithValues: refs.map { ref in
             (ref, try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: ref, context: context))
@@ -114,12 +117,72 @@ extension ObservationRegisteringDriver {
                 }
             }, witness: { _ in evidence.isCurrent(context: context) })
         try driver.registerObservation(receipt: evidence.receipt, observation: observation, context: context)
+        return observation
+    }
+
+    func cursorPoints(for action: InputAction, context: SessionContext) -> (primary: CGPoint?, secondary: CGPoint?) {
+        guard let target, target.evidence.isCurrent(context: context) else { return (nil, nil) }
+        func point(_ token: JSONValue?) -> CGPoint? {
+            guard let token else { return nil }
+            if token.arrayValue != nil { return target.observation?.point(for: token) }
+            guard let ref = token.stringValue,
+                  let element = try? target.evidence.resolveLiveAXElement(receipt: target.evidence.receipt, ref: ref, context: context)
+            else { return nil }
+            return Self.center(of: element)
+        }
+        let fallback = Self.center(of: target.window) ?? Self.center(of: target.evidence.window.bounds)
+        switch action.intent {
+        case .click, .scroll, .hover:
+            return (point(action.fields["at"]) ?? fallback, nil)
+        case .drag:
+            return (point(action.fields["from"]) ?? fallback, point(action.fields["to"]) ?? fallback)
+        case .type:
+            return (point(action.fields["ref"]) ?? Self.center(of: target.responder) ?? fallback, nil)
+        case .press:
+            return (Self.center(of: target.responder) ?? fallback, nil)
+        case .setValue, .selectText, .ax:
+            return (point(action.fields["ref"]) ?? fallback, nil)
+        case .menu, .launch, .observe:
+            return (fallback, nil)
+        }
+    }
+
+    func cursorPointForWindow(_ handle: String, context: SessionContext) -> CGPoint? {
+        if let target, target.evidence.isCurrent(context: context), target.evidence.window.handle == handle {
+            return Self.center(of: target.evidence.window.bounds)
+        }
+        return listedWindows[InputScope(context)]?[handle].flatMap { Self.center(of: $0.bounds) }
+    }
+
+    func cursorPointForManagement(_ args: InputArguments, context: SessionContext) -> CGPoint? {
+        guard let handle = args["window"]?.stringValue else { return nil }
+        return cursorPointForWindow(handle, context: context)
     }
 
     private static func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value
+    }
+
+    private static func center(of element: AXUIElement) -> CGPoint? {
+        guard let rawPosition = read(element, kAXPositionAttribute),
+              let rawSize = read(element, kAXSizeAttribute),
+              CFGetTypeID(rawPosition) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID(),
+              AXValueGetType(rawPosition as! AXValue) == .cgPoint,
+              AXValueGetType(rawSize as! AXValue) == .cgSize
+        else { return nil }
+        var position = CGPoint.zero, size = CGSize.zero
+        guard AXValueGetValue(rawPosition as! AXValue, .cgPoint, &position),
+              AXValueGetValue(rawSize as! AXValue, .cgSize, &size),
+              position.x.isFinite, position.y.isFinite, size.width > 0, size.height > 0
+        else { return nil }
+        return CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+    }
+
+    private static func center(of rect: RectValue) -> CGPoint? {
+        guard [rect.x, rect.y, rect.width, rect.height].allSatisfy(\.isFinite), rect.width > 0, rect.height > 0 else { return nil }
+        return CGPoint(x: rect.x + rect.width / 2, y: rect.y + rect.height / 2)
     }
 
     private static func menuPaths(_ nodes: [SemanticNode]) -> Set<[String]> {
@@ -166,6 +229,7 @@ extension ObservationRegisteringDriver {
     }
     func manageTarget(_ args: InputArguments, context: SessionContext) throws -> InputTarget { try live.manageTarget(args, context: context) }
     func registerListedWindows(_ descriptors: [WindowDescriptor], context: SessionContext) throws {
+        listedWindows[InputScope(context)] = Dictionary(uniqueKeysWithValues: descriptors.map { ($0.handle, $0) })
         try live.registerListedWindows(descriptors, context: context)
     }
     func readManagement(_ args: InputArguments, context: SessionContext) throws -> JSONValue { try live.readManagement(args, context: context) }

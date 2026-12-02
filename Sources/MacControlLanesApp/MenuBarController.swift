@@ -16,6 +16,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var setupItem = NSMenuItem()
     private var pause = NSMenuItem()
     private var loginItem = NSMenuItem()
+    private var cursorToggle = NSMenuItem()
 
     // Advanced submenu items (kept out of the main menu so non-technical users see a clean dropdown)
     private let sessions = NSMenuItem(), gui = NSMenuItem(), grants = NSMenuItem(), vm = NSMenuItem()
@@ -26,6 +27,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var loginPending = false
     private var menuOpen = false
     private var refreshTask: Task<Void, Never>?
+    private var cursorObserverID: UUID?
 
     init(runtime: BrokerRuntime, bundleID: String) {
         self.runtime = runtime
@@ -44,6 +46,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         setupItem = action(in: menu, "Setup & Permissions…", #selector(showPermissions), symbol: "checkmark.shield")
         pause = action(in: menu, "Pause Control", #selector(togglePause), symbol: "pause.circle")
         loginItem = action(in: menu, "Start at Login", #selector(toggleLogin), symbol: "arrow.clockwise.circle")
+        cursorToggle = action(in: menu, "Show Agent Cursors", #selector(toggleAgentCursors), symbol: "cursorarrow.motionlines")
 
         menu.addItem(.separator())
 
@@ -65,6 +68,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         _ = action(in: menu, "Quit Mac Control Lanes", #selector(quit), key: "q", symbol: "power")
 
         item.menu = menu
+        cursorObserverID = AgentCursorOverlayManager.shared.observeEnabled { [weak self] _ in
+            self?.refreshCursorToggle()
+        }
         observeState()
     }
 
@@ -160,6 +166,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         loginItem.state = status == .enabled ? .on : status == .requiresApproval ? .mixed : .off
         loginItem.title = status == .requiresApproval ? "Start at Login (Approval Required)" : "Start at Login"
         loginItem.isEnabled = !loginPending && status != .notFound
+        refreshCursorToggle()
+    }
+
+    private func refreshCursorToggle() {
+        cursorToggle.state = AgentCursorOverlayManager.shared.isEnabled ? .on : .off
     }
 
     @objc private func togglePause() {
@@ -260,6 +271,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 alert.runModal()
             }
         }
+    }
+
+    @objc private func toggleAgentCursors() {
+        AgentCursorOverlayManager.shared.isEnabled.toggle()
+        refreshCursorToggle()
     }
 
     @objc private func openFolder() {
