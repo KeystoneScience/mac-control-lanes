@@ -154,7 +154,7 @@ extension LiveMacOSInputDriver {
 
     func eventPlan(
         _ action: InputAction, observed: NativeInputObservation, tier: DispatchTier,
-        check: @escaping PreparedInput.Check
+        context: SessionContext, check: @escaping PreparedInput.Check
     ) throws -> PreparedInput? {
         let desc = observed.descriptor
         let pid = desc.process.pid
@@ -241,18 +241,27 @@ extension LiveMacOSInputDriver {
             let before = NSWorkspace.shared.frontmostApplication?.processIdentifier
             if foreground {
                 try await self.foregroundTarget(observed, action: action, fence: fence, pid: pid)
+                try fence.check()
+                try self.sessionCheck(context: context)
+            } else {
                 try gate()
             }
+            var dispatchedAny = false
             try QuartzChord.post(eventList, keyPair: action.intent == .press, gate: {
                 try fence.check()
-                try gate()
+                if !dispatchedAny {
+                    if !foreground { try gate() } else { try self.sessionCheck(context: context) }
+                }
                 if foreground && NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
                     throw failure(.busy, "human_intervention")
                 }
                 try fence.check()
-            }, send: { $0.postToPid(pid) })
+            }, send: { event in
+                dispatchedAny = true
+                event.postToPid(pid)
+            })
             try fence.check()
-            try gate()
+            try self.sessionCheck(context: context)
             let after = NSWorkspace.shared.frontmostApplication?.processIdentifier
             guard after == (foreground ? pid : before) else {
                 return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected)
@@ -264,10 +273,15 @@ extension LiveMacOSInputDriver {
             }
             if foreground && action.intent == .type {
                 let verified = try await settledInput(fence, timeout: 0.5, maxAttempts: 25) {
-                    guard let element = action.ref.flatMap({ observed.elements[$0] }) else { return true }
+                    let targetElement = action.ref.flatMap { observed.elements[$0] }
+                        ?? self.element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute)
+                    guard let element = targetElement else { return true }
                     if let value = self.read(element, kAXValueAttribute) as? String {
                         if action.fields["mode"]?.stringValue == "replace" { return value == action.fields["text"]?.stringValue }
                         if let initialText { return value != initialText }
+                        if let text = action.fields["text"]?.stringValue, !text.isEmpty {
+                            return value.contains(text.split(separator: "\n").first.map(String.init) ?? text)
+                        }
                         return true
                     }
                     if let initialCount = (self.read(element, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue,

@@ -361,7 +361,7 @@ public struct InputImageGeometry: Sendable {
             plan = try edit.plan(observed: observed, action: action, check: check)
         case .accessibility: plan = try axPlan(action, observed: observed, check: check)
         case .pidQuartz, .controlledForeground:
-            plan = try eventPlan(action, observed: observed, tier: tier, check: check)
+            plan = try eventPlan(action, observed: observed, tier: tier, context: context, check: check)
         }
         guard let plan, tier != .controlledForeground else { return plan }
         return backgroundMonitor(plan, context: context)
