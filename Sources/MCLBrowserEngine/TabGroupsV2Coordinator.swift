@@ -19,7 +19,7 @@ public struct TabGroupEvidence: Sendable {
         public let id: Int, url: String, opener: Int?, groupID: Int?, windowID: Int, groupCapable: Bool
         public let born: Date
         public init(id: Int, url: String, opener: Int? = nil, groupID: Int? = nil, windowID: Int, groupCapable: Bool, born: Date) {
-            self.id = id; self.url = url; self.opener = opener; self.groupID = groupID; self.windowID = windowID; self.groupCapable = groupCapable; self.born = born
+            self.id = id; self.url = url; self.opener = opener; self.groupID = groupID == -1 ? nil : groupID; self.windowID = windowID; self.groupCapable = groupCapable; self.born = born
         }
     }
     public let profileBinding: String, browserGeneration: UInt64, verifiedWindowNamespace: Bool
@@ -104,6 +104,7 @@ public actor TabGroupsV2Coordinator {
         guard valid(evidence), groups[share.key] == share.group, owned[share.tab] == nil,
               let tab = one(evidence.tabs.filter { $0.id == share.tab }), tab.groupCapable, tab.groupID == share.group,
               tab.windowID == share.key.windowID, tab.url == share.url, ordinaryURL(tab.url) != nil,
+              one(evidence.tabs.filter { $0.url == share.url })?.id == share.tab,
               let match = one(evidence.targets.filter { $0.url == tab.url }), match.id == share.target,
               match.windowID == tab.windowID, match.owner == nil else { return false }
         return !owned.values.contains { $0.target == match.id }
@@ -121,10 +122,8 @@ public actor TabGroupsV2Coordinator {
         if sequence <= inbound { return .none }
         guard sequence == inbound + 1 else { disconnect(channel: channel); throw failure(.securityUnverified) }
         inbound = sequence
-        if !valid(evidence) {
-            for share in shares.values { revoke(share.tab) }
-            pending.removeAll()
-        }
+        for share in shares.values where !verifiedShare(share, evidence) { revoke(share.tab) }
+        pending = pending.filter { verifiedShare($0.value, evidence) }
         let tabID = integer(message["tabId"]), window = integer(message["windowId"]), groupID = integer(message["groupId"])
         let alias = (message["sessionAlias"] ?? message["sessionId"])?.stringValue
         switch type {
@@ -132,11 +131,14 @@ public actor TabGroupsV2Coordinator {
             guard let tabID else { disconnect(channel: channel); throw failure(.invalidRequest) }
             revoke(tabID)
             confirmed.remove(tabID)
-            if type != "userTabLeft" { owned.removeValue(forKey: tabID); intents = intents.filter { $0.value.tab != tabID } }
+            owned.removeValue(forKey: tabID); intents = intents.filter { $0.value.tab != tabID }
         case "groupRemoved", "windowRemoved":
             guard type == "groupRemoved" ? groupID != nil : window != nil else { disconnect(channel: channel); throw failure(.invalidRequest) }
             for (key, id) in groups where type == "groupRemoved" ? id == groupID : key.windowID == window { retire(key) }
-            if type == "windowRemoved" { for intent in intents.values where intent.key.windowID == window { retire(intent.key) } }
+            if type == "windowRemoved" {
+                markers = markers.filter { $0.value.window != window }
+                for intent in intents.values where intent.key.windowID == window { retire(intent.key) }
+            }
         case "nonceSeen":
             guard valid(evidence), let nonce = message["nonce"]?.stringValue, let marker = markers.removeValue(forKey: nonce), marker.expires >= clock(),
                   let target = one(evidence.targets.filter { $0.id == marker.target }), target.windowID == marker.window, target.owner == marker.session,
@@ -147,16 +149,18 @@ public actor TabGroupsV2Coordinator {
             style(marker.session, marker.title)
             return group(Intent(key: key(marker.session, marker.window), tab: tab.id, target: target.id, nonce: nonce))
         case "grouped", "ack":
-            guard valid(evidence), let op = message["opId"]?.stringValue, let intent = intents.removeValue(forKey: op), intent.tab == tabID, intent.key.sessionAlias == alias,
+            guard let op = message["opId"]?.stringValue, let intent = intents.removeValue(forKey: op) else { return .none }
+            guard valid(evidence), intent.tab == tabID, intent.key.sessionAlias == alias,
                   intent.key.windowID == window, let groupID, groupID >= 0,
                   message["nonce"]?.stringValue == intent.nonce,
                   groups[intent.key] == nil || groups[intent.key] == groupID,
                   !groups.contains(where: { $0.key != intent.key && $0.value == groupID }),
                   let tab = one(evidence.tabs.filter { $0.id == tabID }), tab.groupCapable, tab.groupID == groupID, tab.windowID == window,
-                  let target = one(evidence.targets.filter { $0.id == intent.target }), target.owner == alias, target.windowID == window else { return .none }
+                  let target = one(evidence.targets.filter { $0.id == intent.target }), target.owner == alias, target.windowID == window,
+                  target.url == tab.url, ordinaryURL(target.url) != nil else { owned.removeValue(forKey: intent.tab); return .none }
             groups[intent.key] = groupID; confirmed.insert(intent.tab)
         case "nack":
-            if let op = message["opId"]?.stringValue { intents.removeValue(forKey: op) }
+            if let op = message["opId"]?.stringValue, let intent = intents.removeValue(forKey: op) { owned.removeValue(forKey: intent.tab) }
         case "userTabJoined":
             guard let tabID else { disconnect(channel: channel); throw failure(.invalidRequest) }
             revoke(tabID)
@@ -167,7 +171,7 @@ public actor TabGroupsV2Coordinator {
             guard verifiedShare(share, evidence) else { return .none }
             let ticket = UUID(); pending[ticket] = share
             return .verifyAttachment(ticket: ticket, targetID: target.id)
-        default: throw failure(.unsupported)
+        default: disconnect(channel: channel); throw failure(.unsupported)
         }
         return .none
     }
@@ -186,8 +190,9 @@ public actor TabGroupsV2Coordinator {
         guard channel == epoch, valid(evidence), let target = one(evidence.targets.filter { $0.id == targetID }), target.owner == sessionAlias,
               let opener = target.opener, let proof = one(owned.values.filter { $0.target == opener && $0.key.sessionAlias == sessionAlias }),
               groups[proof.key] != nil, confirmed.contains(proof.tab),
-              let parentTarget = one(evidence.targets.filter { $0.id == opener }), parentTarget.owner == sessionAlias,
+              let parentTarget = one(evidence.targets.filter { $0.id == opener }), parentTarget.owner == sessionAlias, parentTarget.windowID == proof.key.windowID,
               let parent = one(evidence.tabs.filter { $0.id == proof.tab }), parent.windowID == proof.key.windowID, parent.groupID == groups[proof.key],
+              parentTarget.url == parent.url, parent.groupCapable,
               (0...5).contains(clock().timeIntervalSince(target.born)), ordinaryURL(target.url) != nil else { return .none }
         func compatible(_ tab: TabGroupEvidence.Tab, _ page: TabGroupEvidence.Target) -> Bool {
             tab.opener == proof.tab && page.opener == opener && tab.windowID == page.windowID && abs(tab.born.timeIntervalSince(page.born)) <= 2

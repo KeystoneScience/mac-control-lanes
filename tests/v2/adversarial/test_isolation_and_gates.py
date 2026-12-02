@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -45,6 +46,7 @@ class NativeProbe(unittest.TestCase):
     fixture = None
     sources = ()
     module = None
+    dependencies = ()
 
     @classmethod
     def setUpClass(cls):
@@ -78,12 +80,21 @@ class NativeProbe(unittest.TestCase):
         shutil.copyfile(FIXTURES / cls.fixture, probe / "Fixture.swift")
         sources = ((ROOT / cls.module).glob("*.swift") if cls.module else (ROOT / path for path in cls.sources))
         for source in sorted(sources):
-            shutil.copyfile(source, probe / source.name)
+            if source.name != "main.swift":
+                shutil.copyfile(source, probe / source.name)
+        targets = ['.target(name: "MCLContracts")']
+        for dependency in cls.dependencies:
+            destination = cls.root / "Sources" / dependency
+            destination.mkdir()
+            for source in (ROOT / "Sources" / dependency).glob("*.swift"):
+                shutil.copyfile(source, destination / source.name)
+            targets.append(f'.target(name: "{dependency}", dependencies: ["MCLContracts"])')
+        dependencies = json.dumps(["MCLContracts", *cls.dependencies])
+        targets.append(f'.executableTarget(name: "Probe", dependencies: {dependencies})')
         (cls.root / "Package.swift").write_text(
             '// swift-tools-version: 6.0\nimport PackageDescription\n'
             'let package = Package(name: "AdversarialProbe", platforms: [.macOS(.v15)], targets: [\n'
-            '    .target(name: "MCLContracts"),\n'
-            '    .executableTarget(name: "Probe", dependencies: ["MCLContracts"])\n'
+            + ',\n'.join(targets) + '\n'
             '])\n', encoding="utf-8",
         )
         build = ["/usr/bin/swift", "build", "--scratch-path", str(cls.root / "build"),
@@ -117,6 +128,8 @@ class NativeProbe(unittest.TestCase):
 
 class SocketIsolationTests(NativeProbe):
     fixture = "socket_guard.swift"
+    module = "Sources/lanesctl"
+    dependencies = ("MCLProtocol", "MCLSemantics")
     sources = tuple(f"Sources/lanesctl/{name}.swift" for name in (
         "CLIParser", "RuntimePaths", "SocketRelay", "TOMLConfigReader",
     ))

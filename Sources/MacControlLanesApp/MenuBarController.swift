@@ -11,7 +11,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let login: SMAppService
     private lazy var onboarding = PermissionsWindowController()
     private let summary = NSMenuItem(), sessions = NSMenuItem(), gui = NSMenuItem(), grants = NSMenuItem(), vm = NSMenuItem()
-    private var pause = NSMenuItem(), pair = NSMenuItem(), revoke = NSMenuItem(), loginItem = NSMenuItem()
+    private var pause = NSMenuItem(), pair = NSMenuItem(), pairCLI = NSMenuItem(), revoke = NSMenuItem(), loginItem = NSMenuItem()
     private var loginPending = false
     private var menuOpen = false
     private var refreshTask: Task<Void, Never>?
@@ -27,6 +27,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         pause = action("Pause All", #selector(togglePause))
         _ = action("Permissions & Onboarding…", #selector(showPermissions))
         pair = action("Pair a Client…", #selector(pairClient))
+        pairCLI = action("Pair Local CLI (lanesctl)…", #selector(pairLocalCLI))
         revoke = action("Revoke All Paired Clients", #selector(revokeClients))
         menu.addItem(.separator())
         loginItem = action("Start at Login", #selector(toggleLogin))
@@ -62,6 +63,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         vm.title = "VM: \(snapshot.vm.rawValue.replacingOccurrences(of: "_", with: " "))"
         pause.title = snapshot.isPaused ? "Resume" : "Pause All"
         pair.isEnabled = !snapshot.isPaused
+        pairCLI.isEnabled = !snapshot.isPaused
         revoke.isEnabled = snapshot.pairedClients > 0
         if onboarding.isWindowLoaded { onboarding.update(permissions) }
     }
@@ -97,6 +99,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         onboarding.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         pollWhileVisible()
+    }
+
+    @objc private func pairLocalCLI() {
+        let dialog = NSAlert()
+        dialog.messageText = "Authorize lanesctl on this Mac?"
+        dialog.informativeText = "This replaces the local CLI credential and disconnects its previous sessions. Processes running as you can read the credential."
+        dialog.addButton(withTitle: "Cancel"); dialog.addButton(withTitle: "Pair Local CLI")
+        guard dialog.runModal() == .alertSecondButtonReturn else { return }
+        do {
+            let path = ProcessInfo.processInfo.environment["MCL_CONFIG_DIR"] ?? NSHomeDirectory() + "/.config/mac-control-lanes"
+            guard path.hasPrefix("/") else { throw CocoaError(.fileReadInvalidFileName) }
+            try runtime.state.pairLocalCLI(config: URL(fileURLWithPath: path, isDirectory: true))
+        } catch { storageAlert() }
     }
 
     @objc private func pairClient() {

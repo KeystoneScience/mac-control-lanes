@@ -9,13 +9,14 @@ actor EvaluationDeadline {
         try Task.checkCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(throwing: failure(.cancelled)); return }
                 waiter = continuation
                 timer = Task {
                     do { try await Task.sleep(for: .milliseconds(timeoutMS)) } catch { return }
                     finish(.failure(failure(.timeout)))
                 }
                 work = Task {
-                    do { let value = try await operation(); finish(.success(value)) }
+                    do { try Task.checkCancellation(); let value = try await operation(); finish(.success(value)) }
                     catch { finish(.failure(error)) }
                 }
             }

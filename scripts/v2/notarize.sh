@@ -1,12 +1,13 @@
 #!/bin/bash
 set -euo pipefail
+unset CDPATH
 umask 077
 
 [[ $# == 1 ]] || { echo 'Usage: notarize.sh <release_build_dir>' >&2; exit 2; }
 : "${ASC_KEY_FILE:?Path to ASC team API .p8 key required}" "${ASC_KEY_ID:?ASC team key ID required}" "${ASC_ISSUER_ID:?ASC issuer required}" "${TEAM_ID:?Developer team required}"
-[[ -f $ASC_KEY_FILE && -s $ASC_KEY_FILE ]] || { echo 'ASC key is missing or empty.' >&2; exit 2; }
-out=$(cd "$1" && pwd -P); here=$(cd "$(dirname "$0")" && pwd -P)
-[[ $(cat "$out/.mcl-build-root") == release && ! -e $out/dist && ! -L $out/dist ]] || { echo 'Expected a release build without existing dist.' >&2; exit 1; }
+[[ -f "$ASC_KEY_FILE" && -s "$ASC_KEY_FILE" ]] || { echo 'ASC key is missing or empty.' >&2; exit 2; }
+out=$(cd -- "$1" && pwd -P); here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $(cat "$out/.mcl-build-root") == release && ! -e "$out/dist" && ! -L "$out/dist" ]] || { echo 'Expected a release build without existing dist.' >&2; exit 1; }
 source_app="$out/MacControlLanes.app"; record="$out/manifest.json"
 commit=$(git -C "$here" rev-parse 'HEAD^{commit}')
 version=$(plutil -extract CFBundleShortVersionString raw "$source_app/Contents/Info.plist")
@@ -36,7 +37,7 @@ jq -e --arg job "$job" '.status == "Accepted" and (.jobId|ascii_downcase) == ($j
   echo 'Notary log did not pass review; inspect the retained evidence.' >&2; exit 1;
 }
 xcrun stapler staple "$app"
-if [[ -f $app/Contents/CodeResources ]]; then chmod 644 "$app/Contents/CodeResources"; fi
+if [[ -f "$app/Contents/CodeResources" ]]; then chmod 644 "$app/Contents/CodeResources"; fi
 xcrun stapler validate "$app"
 archive="MacControlLanes-$version.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$dist/$archive"

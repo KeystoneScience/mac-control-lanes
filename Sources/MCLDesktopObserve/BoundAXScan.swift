@@ -14,7 +14,8 @@ extension BoundAXScan {
                 guard surface != .menu, let result = elements[node.ref],
                       try ExactAX.windows(window.process.pid, query: query)[window.windowID] == exact else { throw staleEvidence() }
                 var current = node
-                while let candidate = elements[current.ref] {
+                var visited = Set<String>()
+                while visited.insert(current.ref).inserted, let candidate = elements[current.ref] {
                     let kind = try tree.kind(candidate)
                     guard try !kind.isSecure && !(kind.isContainer && tree.panelTitle(candidate).map(AXKind.sensitive) == true) else {
                         throw MCLError(code: .secureTextField, message: "Accessibility element or ancestor became protected.")

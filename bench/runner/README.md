@@ -43,9 +43,14 @@ array. `--fixture` replaces the default synthetic catalog fixture path.
 - Count real MCP `image` blocks separately. Bytes are never tokenized as
   base64. Exact repeated encoded image bytes count as duplicates; oracle
   `imageBlockCount` predicates check whether a particular call emits an image.
-- The gates apply per scenario: both oracles pass, both cold and warm
-  `o200k_base` reductions reach 50%, decision round-trips improve 2×, and image
-  count does not grow or repeat. A decision is a scripted turn, not an MCP
+- The ten-case suite gates the sums (not an average of percentages): ≥85% cold,
+  ≥80% warm and ≥90% combined desktop + Chrome catalog reduction. The unified
+  catalog is also capped independently; it isn't added a second time. All ten
+  IDs must be present, all v2 oracle checks must pass with live fixture backing
+  state, and no scenario may emit a duplicate or grow its image count.
+- Batchable tasks require ≥2× fewer decisions and ≥50% warm reduction. Large
+  lookups require ≥75% cold reduction with no warm regression. Safety, recovery
+  and isolation require ≥75% cold reduction. A decision is a scripted turn, not an MCP
   handshake, event injection or backend substep. No missing or failed case
   is averaged away. `all` writes `bench/baseline/latest-report.json` (override
   with `--report`) even when a gate fails and exits nonzero on failure.
@@ -53,9 +58,12 @@ array. `--fixture` replaces the default synthetic catalog fixture path.
 ## Task evidence
 
 The shared suite is specified in `bench/scenarios/SCHEMA.md`. The runner
-expands fixture trees and images before counting. Without independent state
-and results, scripted projections still produce measurements but cannot pass
-the suite oracle or qualify implementation parity.
+expands fixture trees and images before counting. Without a v1 observation file,
+`v1_source: recorded_baseline` means turn count and recorded turn assertions only;
+no backing-state assertion is credited. With supplied v1 evidence, the runner
+also checks its backing state. Recorded v2 measurements never qualify the suite.
+Custom version-1 runner fixtures are diagnostics (`task_scope: runner_fixture_only`),
+not the ten-case suite, even if those fixture tests pass.
 
 `--evidence-dir` accepts `<family>/<scenario-id>.json`, containing `v1` and/or
 `v2` entries of the form `{"state": {...}, "turns": {"t01": <MCP result>, ...}}`.

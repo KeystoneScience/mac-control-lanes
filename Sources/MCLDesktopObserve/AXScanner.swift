@@ -11,10 +11,30 @@ struct AXQuery {
     init(deadline: ContinuousClock.Instant = .now.advanced(by: .milliseconds(750))) { self.deadline = deadline }
 
     func prepare(_ element: AXUIElement) throws {
-        let left = ContinuousClock.now.duration(to: deadline).components
+        let timeout = try Self.timeout(remaining: ContinuousClock.now.duration(to: deadline))
+        guard AXUIElementSetMessagingTimeout(element, timeout) == .success else { throw AXReadFailure.unavailable }
+    }
+
+    static func timeout(remaining duration: Duration) throws -> Float {
+        let left = duration.components
         let remaining = Double(left.seconds) + Double(left.attoseconds) * 1e-18
         guard remaining > 0.0001 else { throw AXReadFailure.deadline }
-        guard AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining))) == .success else { throw AXReadFailure.unavailable }
+        return Float(min(0.25, remaining))
+    }
+
+    func requireOwner(_ element: AXUIElement, _ pid: pid_t) throws {
+        try prepare(element)
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { throw AXReadFailure.unavailable }
+    }
+
+    func related(_ element: AXUIElement, _ name: String, pid: pid_t) throws -> AXUIElement? {
+        try requireOwner(element, pid)
+        guard let raw = try attributes(element, [name])[0] else { return nil }
+        guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw AXReadFailure.unavailable }
+        let related = raw as! AXUIElement
+        try requireOwner(related, pid)
+        return related
     }
 
     func attributes(_ element: AXUIElement, _ names: [String], verifyNulls: Set<String> = []) throws -> [AnyObject?] {
@@ -85,6 +105,15 @@ struct AXKind {
         return ["secure", "password", "passphrase", "credential", "authentication", "authorization", "passcode"].contains { lower.contains($0) }
     }
     var isSecure: Bool { Self.sensitive(role) || subrole.map(Self.sensitive) == true }
+
+    var scanPriority: Int {
+        switch role {
+        case "AXTextArea", "AXTextField", "AXComboBox", "AXSearchField": 0
+        case "AXSplitGroup", "AXScrollArea", "AXWebArea": 1
+        case "AXTable", "AXOutline", "AXList", "AXBrowser", "AXToolbar": 3
+        default: 2
+        }
+    }
 }
 
 struct AXDetails {
@@ -106,6 +135,7 @@ protocol AXTreeReader {
     func details(_ element: Element, kind: AXKind) throws -> AXDetails
     func count(_ element: Element) throws -> Int
     func children(_ element: Element, offset: Int, limit: Int) throws -> [Element]
+    func parent(_ element: Element) throws -> Element?
 }
 
 struct NativeAXTree: AXTreeReader {
@@ -113,8 +143,7 @@ struct NativeAXTree: AXTreeReader {
     let pid: pid_t
 
     func kind(_ element: AXUIElement) throws -> AXKind {
-        var owner: pid_t = 0
-        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { throw AXReadFailure.unavailable }
+        try query.requireOwner(element, pid)
         let values = try query.attributes(element, ["AXRole", "AXSubrole"], verifyNulls: ["AXSubrole"])
         guard let role = values[0] as? String, !role.isEmpty,
               values[1] == nil || values[1] is String else { throw AXReadFailure.unavailable }
@@ -127,6 +156,7 @@ struct NativeAXTree: AXTreeReader {
         return title
     }
     func count(_ element: AXUIElement) throws -> Int { try query.count(element, "AXChildren") }
+    func parent(_ element: AXUIElement) throws -> AXUIElement? { try query.related(element, "AXParent", pid: pid) }
     func children(_ element: AXUIElement, offset: Int, limit: Int) throws -> [AXUIElement] {
         try query.page(element, "AXChildren", offset, limit)
     }
@@ -167,7 +197,7 @@ struct NativeAXTree: AXTreeReader {
 }
 
 struct AXScanner {
-    var maxDepth = 8
+    var maxDepth = 24
     var maxVisited = 256
     var maxReturned = 64
 
@@ -186,17 +216,43 @@ struct AXScanner {
     }
 
     func scan<Tree: AXTreeReader>(_ tree: Tree, root: Tree.Element, window: WindowDescriptor, lane: String,
-                                  expired: () -> Bool, reference: (Tree.Element) -> String) -> SemanticSnapshot {
+                                  expired: () -> Bool, focus: () throws -> Tree.Element? = { nil },
+                                  reference: (Tree.Element) -> String) -> SemanticSnapshot {
         var seen = Set<Tree.Element>()
         var visited = 0
         var nodes: [SemanticNode] = []
         var reason: String?
+        var preferred: [Tree.Element: Tree.Element] = [:]
+        var remainingLookahead = min(24, maxVisited / 8)
         func partial(_ why: String) { if reason == nil { reason = why } }
         func room() -> Bool {
             if expired() { partial("deadline"); return false }
             if visited >= maxVisited { partial("max_visited"); return false }
             if nodes.count >= maxReturned { partial("max_returned"); return false }
             return true
+        }
+        func prepareFocusPath() {
+            guard var child = try? focus() else { return }
+            var path: [Tree.Element: Tree.Element] = [:]
+            while child != root, path.count < maxDepth, room() {
+                visited += 1
+                guard let parent = try? tree.parent(child), path[parent] == nil else { return }
+                path[parent] = child
+                child = parent
+            }
+            if child == root { preferred = path }
+        }
+        func containsChild(_ child: Tree.Element, in parent: Tree.Element, count: Int) throws -> Bool {
+            var offset = 0
+            while offset < count, room(), maxVisited - visited > 1 {
+                let limit = min(32, count - offset, maxVisited - visited - 1)
+                let page = try tree.children(parent, offset: offset, limit: limit)
+                visited += page.count
+                guard page.count == limit else { partial("children_changed"); return false }
+                if page.contains(child) { return true }
+                offset += limit
+            }
+            return false
         }
         func visit(_ element: Tree.Element, parent: String?, depth: Int) {
             guard room() else { return }
@@ -219,14 +275,34 @@ struct AXScanner {
                                           bounds: info.bounds, childCount: count))
                 guard count > 0 else { return }
                 guard depth < maxDepth else { partial("max_depth"); return }
+                if depth == 0, room() { prepareFocusPath() }
+                var prioritized: Tree.Element?
+                if count > 1, let child = preferred[element], room(), try containsChild(child, in: element, count: count) {
+                    prioritized = child
+                    visit(child, parent: ref, depth: depth + 1)
+                }
                 var offset = 0
                 while offset < count && room() {
                     let limit = min(32, count - offset, maxVisited - visited, maxReturned - nodes.count)
-                    let page = try tree.children(element, offset: offset, limit: limit)
+                    var page = try tree.children(element, offset: offset, limit: limit)
                     guard page.count == limit else { partial("children_changed"); return }
-                    for child in page { guard room() else { return }; visit(child, parent: ref, depth: depth + 1) }
+                    if preferred.isEmpty, depth < 6, count > 1, count <= 12, limit == count,
+                       remainingLookahead >= count, maxVisited - visited >= 2 * count {
+                        var ranked: [(index: Int, priority: Int, child: Tree.Element)] = []
+                        for (index, child) in page.enumerated() {
+                            guard room() else { return }
+                            visited += 1; remainingLookahead -= 1
+                            ranked.append((index, (try? tree.kind(child).scanPriority) ?? 2, child))
+                        }
+                        page = ranked.sorted { ($0.priority, $0.index) < ($1.priority, $1.index) }.map(\.child)
+                    }
+                    for child in page {
+                        if child == prioritized { prioritized = nil; continue }
+                        guard room() else { return }; visit(child, parent: ref, depth: depth + 1)
+                    }
                     offset += page.count
                 }
+                if offset == count, prioritized != nil { partial("children_changed") }
             } catch AXReadFailure.deadline { partial("deadline") }
             catch { partial(expired() ? "deadline" : "ax_unavailable") }
         }
@@ -271,6 +347,10 @@ struct AXScanner {
             default: break
             }
         }
-        return traversal.scan(tree, root: root, window: window, lane: lane, expired: { .now >= query.deadline }, reference: reference)
+        return traversal.scan(tree, root: root, window: window, lane: lane, expired: { .now >= query.deadline }, focus: {
+            guard surface != .menu, let focused = try query.related(AXUIElementCreateApplication(window.process.pid), "AXFocusedUIElement", pid: window.process.pid),
+                  try query.related(focused, "AXWindow", pid: window.process.pid) == exact else { return nil }
+            return focused
+        }, reference: reference)
     }
 }

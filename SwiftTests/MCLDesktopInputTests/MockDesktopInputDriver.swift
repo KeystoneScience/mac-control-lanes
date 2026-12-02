@@ -61,13 +61,16 @@ final class MockTime: Sendable {
         guard self.tier == tier else { return nil }
         let check: PreparedInput.Check = { try self.validate(action, binding: binding, context: context) }
         if action.intent == .type && tier == .accessibility {
+            let replaceAll = action.fields["mode"]?.stringValue == "replace"
             guard
                 let route = TextWriteRoute.choose(
-                    selectedSettable: selectedText, wholeSelection: false, replaceAll: false,
+                    selectedSettable: selectedText,
+                    wholeSelection: caret == NSRange(location: 0, length: source.utf16.count), replaceAll: replaceAll,
                     plainValueAvailable: true, notes: target.process?.bundleID == "com.apple.Notes")
             else { return nil }
-            let insertion = try action.fields.string("text")
-            let splice = try TextSplice(source: source, range: caret, insertion: insertion)
+            let insertion = try action.fields.string("text", empty: true)
+            let splice = try TextSplice.edit(
+                source: source, selected: caret, replaceAll: replaceAll, insertion: insertion)
             return route.plan(check: check, splice: splice, insertion: insertion) { method, text in
                 self.wrote.append(tier)
                 self.routes.append(method)

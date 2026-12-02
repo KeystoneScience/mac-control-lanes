@@ -93,6 +93,7 @@ extension DesktopInputService {
                 return result("unknown", "deadline")
             }
             if let admission { throw admission }
+            try Task.checkCancellation()
             if var debt = debts[key], debt.predicate == nil {
                 debt.predicate = predicate
                 debts[key] = debt
@@ -102,6 +103,7 @@ extension DesktopInputService {
             if let debt, debt.predicate != predicate { return result("unknown", "predicate_mismatch") }
             var last: VerificationSample?
             var state = "unknown"
+            let interval = min(0.1, Double(timeout) / 2000)
             repeat {
                 try Task.checkCancellation()
                 guard
@@ -118,8 +120,9 @@ extension DesktopInputService {
                     try Task.checkCancellation()
                     return result("unknown", "deadline")
                 }
+                try Task.checkCancellation()
                 guard debts[key] == debt else { return result("unknown", "evidence_changed") }
-                guard clock.now() <= end else { break }
+                guard clock.now() <= end else { return result("unknown", "deadline") }
                 switch sample {
                 case .satisfied where last == sample:
                     debts.removeValue(forKey: key)
@@ -128,14 +131,16 @@ extension DesktopInputService {
                 default: state = "unknown"
                 }
                 last = sample
-                if clock.now() + 0.1 > end { break }
-                try await clock.sleep(0.1)
+                if clock.now() + interval >= end { break }
+                try await clock.sleep(interval)
             } while clock.now() <= end
             return result(state, "deadline")
         } catch { return errorResult(error) }
     }
     public func executeWaitForUser(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
         do {
+            try Task.checkCancellation()
+            guard [.desktop, .unified].contains(context.laneKind) else { throw failure(.unauthorized) }
             try args.keysOnly("until", "timeoutSec", "resume")
             let scope = InputScope(context)
             let now = clock.now()
@@ -171,7 +176,6 @@ extension DesktopInputService {
                 }
                 wait = Wait(scope: scope, until: until, start: now, deadline: now + Double(total), interacted: false)
             }
-            guard [.desktop, .unified].contains(context.laneKind) else { throw failure(.unauthorized) }
             let end = min(now + 300, wait.deadline)
             var met = false
             while clock.now() < end {
@@ -182,7 +186,7 @@ extension DesktopInputService {
                         wait.interacted = true
                     }
                     met =
-                        wait.interacted && sample.idle.isFinite
+                        wait.interacted && sample.lastHardwareInput.isFinite && sample.idle.isFinite
                         && sample.idle >= Double(wait.until["idleSec"]?.intValue ?? 8)
                 } else {
                     let until = wait.until
@@ -198,6 +202,7 @@ extension DesktopInputService {
                 }
                 try await clock.sleep(max(0, min(1, end - clock.now())))
             }
+            try Task.checkCancellation()
             let status = met ? "completed" : clock.now() >= wait.deadline ? "timeout" : "still_waiting"
             var obj: InputArguments = [
                 "status": .string(status), "conditionMet": .bool(met),
@@ -323,7 +328,7 @@ extension LiveMacOSInputDriver {
                     ] {
                         guard let desired = pred[field] else { continue }
                         guard let found = scalar(read(hit, attr)) else { return .unknown }
-                        if found != desired { return .unsatisfied }
+                        if !desired.matchesInputScalar(found) { return .unsatisfied }
                         evidence.append(found)
                     }
                 }

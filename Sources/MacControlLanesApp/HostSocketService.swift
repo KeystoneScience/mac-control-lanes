@@ -3,12 +3,15 @@ import AppKit
 import Foundation
 import MCLContracts
 import MCLProtocol
+import Synchronization
 
 @MainActor final class HostSocketService: NSObject {
     typealias ResolveLane = @Sendable (String) -> LaneKind?
     private let runtime: BrokerRuntime
     private let listener: UnixSocketServer
     private let resolveLane: ResolveLane
+    private final class SendableHandshake: Sendable { let id = Mutex<UUID?>(nil) }
+    private let handshake: SendableHandshake
     private var acceptTask: Task<Void, Never>?
     private var clients: [UUID: (task: Task<Void, Never>, socket: UnixSocketConnection)] = [:]
 
@@ -32,8 +35,13 @@ import MCLProtocol
         self.runtime = runtime
         self.resolveLane = resolveLane
         let state = runtime.state
-        listener = try UnixSocketServer(path: path) { id, token, lane, _ in
-            resolveLane(lane ?? "desktop") != nil && state.authenticate(clientID: id, token: token)
+        let witness = SendableHandshake()
+        self.handshake = witness
+        listener = try UnixSocketServer(path: path) { id, token, lane, surface in
+            let paired = state.authenticatedID(clientID: id, token: token)
+            guard resolveLane(lane ?? "desktop") != nil, surface == nil || surface == .compact, let paired else { return false }
+            witness.id.withLock { $0 = paired }
+            return true
         }
         super.init()
     }
@@ -51,7 +59,8 @@ import MCLProtocol
                 do {
                     let socket = try await listener.accept()
                     let laneID = socket.requestedLane ?? "desktop"
-                    guard !Task.isCancelled, clients.count < 64, let id = UUID(uuidString: socket.clientID), let lane = resolveLane(laneID),
+                    let paired = handshake.id.withLock { id in defer { id = nil }; return id }
+                    guard !Task.isCancelled, clients.count < 64, let id = paired, let lane = resolveLane(laneID),
                           let connection = try? runtime.acceptVerifiedClient(id: id, lane: lane, laneID: laneID, surface: socket.requestedSurface ?? .compact) else {
                         socket.close(); continue
                     }

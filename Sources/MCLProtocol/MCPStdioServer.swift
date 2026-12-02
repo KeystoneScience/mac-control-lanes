@@ -32,28 +32,10 @@ public struct MCPStdioServer: Sendable {
         guard context.surface == .compact else { throw MCLError(code: .unsupported, message: "Use the compatibility endpoint for this surface.") }
         let names = await available()
         let session = RPCSession(context: context, tools: CompactCatalog.tools(for: context.laneKind).filter { names.contains($0.name) }, handler: handler, methods: methods, output: RPCOutput(write: write))
-        var frame = Data(), dropping = false
         do {
-            while let chunk = try await read() {
-                try Task.checkCancellation()
-                var start = chunk.startIndex
-                while start < chunk.endIndex {
-                    let newline = chunk[start...].firstIndex(of: 10)
-                    let end = newline ?? chunk.endIndex
-                    if !dropping {
-                        if end - start > Self.maxFrameBytes - frame.count {
-                            frame.removeAll(keepingCapacity: false); dropping = true
-                            try await session.fault(-32600, "Frame exceeds 4 MiB")
-                        } else { frame.append(contentsOf: chunk[start..<end]) }
-                    }
-                    guard let newline else { break }
-                    if !dropping { try await session.receive(frame) }
-                    frame.removeAll(keepingCapacity: false); dropping = false
-                    start = chunk.index(after: newline)
-                }
-            }
-            if !frame.isEmpty { try await session.fault(-32700, "Unterminated frame") }
             try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await consume(read, session: session)
                 try await session.finish()
                 try Task.checkCancellation()
             } onCancel: { Task { await session.cancel() } }
@@ -62,26 +44,104 @@ public struct MCPStdioServer: Sendable {
         }
     }
 
+    private func consume(_ read: Read, session: RPCSession) async throws {
+        var frame = Data(), dropping = false
+        while let chunk = try await read() {
+            try Task.checkCancellation()
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                try Task.checkCancellation()
+                let newline = chunk[start...].firstIndex(of: 10), end = newline ?? chunk.endIndex
+                if !dropping {
+                    if end - start > Self.maxFrameBytes - frame.count {
+                        frame = Data(); dropping = true
+                        try await session.fault(-32600, "Frame exceeds 4 MiB")
+                    } else if frame.isEmpty, newline != nil {
+                        try await session.receive(chunk[start..<end]); start = end + 1; continue
+                    } else { frame.append(contentsOf: chunk[start..<end]) }
+                }
+                guard let newline else { break }
+                if !dropping { try await session.receive(frame) }
+                frame = Data(); dropping = false; start = newline + 1
+            }
+        }
+        if !frame.isEmpty { try await session.fault(-32700, "Unterminated frame") }
+    }
+
     public func run(input: AsyncStream<Data>, write: @escaping Write) async throws {
         let reader = StreamReader(input)
         try await run(read: { await reader.next() }, write: write)
     }
 
     public func runStdio(input: FileHandle = .standardInput, output: FileHandle = .standardOutput) async throws {
-        let reader = DispatchQueue(label: "mcl.stdio.read"), writer = DispatchQueue(label: "mcl.stdio.write")
-        try await run(read: {
-            try await withCheckedThrowingContinuation { continuation in reader.async {
-                var bytes = [UInt8](repeating: 0, count: 16_384)
-                var count: Int
-                repeat { count = bytes.withUnsafeMutableBytes { Darwin.read(input.fileDescriptor, $0.baseAddress, $0.count) } } while count < 0 && errno == EINTR
-                if count < 0 { continuation.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)) }
-                else { continuation.resume(returning: count == 0 ? nil : Data(bytes.prefix(count))) }
-            } }
-        }, write: { bytes in
-            try await withCheckedThrowingContinuation { continuation in writer.async {
-                continuation.resume(with: Result { try output.write(contentsOf: bytes) })
-            } }
-        })
+        let signal = try StdioWakeup(), reader = DispatchQueue(label: "mcl.stdio.read"), writer = DispatchQueue(label: "mcl.stdio.write")
+        try await withTaskCancellationHandler {
+            try await run(read: {
+                try await offload(reader) {
+                    let descriptor = input.fileDescriptor
+                    var data = Data(count: 16_384)
+                    while true {
+                        try signal.wait(descriptor, Int16(POLLIN))
+                        let count = data.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
+                        if count == 0 { return nil }
+                        if count > 0 { data.count = count; return data }
+                        if errno != EINTR && errno != EAGAIN { throw posixError() }
+                    }
+                }
+            }, write: { bytes in
+                do { try await offload(writer) { try signal.write(bytes, to: output.fileDescriptor) } }
+                catch { signal.stop(error); throw error }
+            })
+        } onCancel: { signal.stop(CancellationError()) }
+    }
+}
+
+private func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+
+private final class StdioWakeup: @unchecked Sendable {
+    private let lock = NSLock(), readEnd: Int32, writeEnd: Int32
+    private var stopped: Error?
+
+    init() throws {
+        var ends = [Int32](repeating: -1, count: 2)
+        guard Darwin.pipe(&ends) == 0 else { throw posixError() }
+        for descriptor in ends where retryInterrupted({ fcntl(descriptor, F_SETFD, FD_CLOEXEC) }) < 0 {
+            let error = posixError(); for end in ends { Darwin.close(end) }; throw error
+        }
+        readEnd = ends[0]; writeEnd = ends[1]
+    }
+    func stop(_ error: Error) {
+        lock.withLock { if stopped == nil { stopped = error; Darwin.close(writeEnd) } }
+    }
+    deinit { if stopped == nil { Darwin.close(writeEnd) }; Darwin.close(readEnd) }
+    func wait(_ descriptor: Int32, _ event: Int16) throws {
+        guard descriptor >= 0 else { throw POSIXError(.EBADF) }
+        var polls = (pollfd(fd: descriptor, events: event, revents: 0), pollfd(fd: readEnd, events: Int16(POLLIN), revents: 0))
+        let count = withUnsafeMutablePointer(to: &polls) { pair in
+            pair.withMemoryRebound(to: pollfd.self, capacity: 2) { entries in retryInterrupted { Darwin.poll(entries, 2, -1) } }
+        }
+        guard count >= 0 else { throw posixError() }
+        if polls.1.revents != 0, let error = lock.withLock({ stopped }) { throw error }
+    }
+    func write(_ data: Data, to descriptor: Int32) throws {
+        var info = stat()
+        guard retryInterrupted({ fstat(descriptor, &info) }) == 0 else { throw posixError() }
+        let old = retryInterrupted { fcntl(descriptor, F_GETNOSIGPIPE) }
+        guard old >= 0, old != 0 || retryInterrupted({ fcntl(descriptor, F_SETNOSIGPIPE, 1) }) == 0 else { throw posixError() }
+        defer { if old == 0 { _ = retryInterrupted { fcntl(descriptor, F_SETNOSIGPIPE, 0) } } }
+        let kind = info.st_mode & S_IFMT
+        try data.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                try wait(descriptor, Int16(POLLOUT))
+                let base = buffer.baseAddress! + offset, left = buffer.count - offset
+                let count = kind == S_IFSOCK ? Darwin.send(descriptor, base, left, MSG_DONTWAIT) :
+                    Darwin.write(descriptor, base, kind == S_IFIFO ? min(left, Int(PIPE_BUF)) : left)
+                if count > 0 { offset += count }
+                else if count == 0 { throw POSIXError(.EIO) }
+                else if errno != EINTR && errno != EAGAIN { throw posixError() }
+            }
+        }
     }
 }
 
@@ -124,9 +184,10 @@ private actor RPCOutput {
     }
 
     func fault(_ code: Int, _ message: String, id: JSONValue = .null, data: JSONValue? = nil) async throws {
-        let frame = try Self.encode(RPCReply<JSONValue>(id: id, result: nil, error: RPCFault(code: code, message: message, data: data)))
+        var frame = try Self.encode(RPCReply<JSONValue>(id: id, result: nil, error: RPCFault(code: code, message: message, data: data)))
         if frame.count > MCPStdioServer.maxFrameBytes {
-            try await fault(-32600, "Request ID exceeds response budget"); return
+            frame = try Self.encode(RPCReply<JSONValue>(id: id, result: nil, error: RPCFault(code: code, message: "Error exceeds 4 MiB", data: nil)))
+            if frame.count > MCPStdioServer.maxFrameBytes { try await fault(-32600, "Request ID exceeds response budget"); return }
         }
         try await emit(frame)
     }
@@ -137,10 +198,26 @@ private actor RPCOutput {
     }
 
     private func emit(_ frame: Data) async throws {
+        guard !Task.isCancelled else { return }
         var bytes = frame; bytes.append(10)
-        let task = Task { [tail, write, bytes] in try await tail?.value; try await write(bytes) }
+        let cancelled = CancellationFlag()
+        let task = Task { [tail, write, bytes] in
+            try await tail?.value
+            if !cancelled.cancelled { try await write(bytes) }
+        }
         tail = task
-        try await task.value
+        try await withTaskCancellationHandler { try await task.value } onCancel: { cancelled.cancel() }
+    }
+}
+
+private enum RPCID: Hashable {
+    case integer(Int64), string(Data)
+    init?(_ value: JSONValue?) {
+        switch value {
+        case .int(let number): self = .integer(number)
+        case .string(let text): self = .string(Data(text.utf8))
+        default: return nil
+        }
     }
 }
 
@@ -150,8 +227,9 @@ private actor RPCSession {
     private let context: SessionContext, tools: [MCPToolDefinition], handler: MCPStdioServer.Handler, output: RPCOutput
     private let methods: [String: MCPStdioServer.MethodHandler]
     private var phase = Phase.new
-    private var pending: [JSONValue: (UUID, Task<Void, Never>)] = [:]
+    private var pending: [RPCID: Task<Void, Never>] = [:]
     private var writeError: Error?
+    private var drained: CheckedContinuation<Void, Never>?
 
     init(context: SessionContext, tools: [MCPToolDefinition], handler: @escaping MCPStdioServer.Handler, methods: [String: MCPStdioServer.MethodHandler], output: RPCOutput) {
         self.context = context; self.tools = tools; self.handler = handler; self.methods = methods; self.output = output
@@ -164,19 +242,21 @@ private actor RPCSession {
         guard let value = WireJSON.decode(frame) else {
             try await fault(-32700, "Parse error"); return
         }
-        guard let request = value.objectValue, request["jsonrpc"] == .string("2.0"), let method = request["method"]?.stringValue,
-              request["result"] == nil, request["error"] == nil else { try await fault(-32600, "Invalid request"); return }
+        guard let request = value.objectValue else { try await fault(-32600, "Invalid request"); return }
+        let key = RPCID(request["id"])
+        guard request["jsonrpc"] == .string("2.0"), let method = request["method"]?.stringValue,
+              request["result"] == nil, request["error"] == nil else { try await output.fault(-32600, "Invalid request", id: key == nil ? .null : request["id"]!); return }
         let params = request["params"]?.objectValue ?? [:]
         let validParams = request["params"] == nil || request["params"]?.objectValue != nil
         guard let id = request["id"] else {
             guard validParams else { return }
             if method == "notifications/initialized", phase == .negotiated { phase = .ready }
-            if method == "notifications/cancelled", let target = params["requestId"] { pending[target]?.1.cancel() }
+            if method == "notifications/cancelled", let target = RPCID(params["requestId"]) { pending[target]?.cancel() }
             return
         }
-        switch id { case .int, .string: break; default: try await fault(-32600, "Invalid request ID"); return }
+        guard let key else { try await fault(-32600, "Invalid request ID"); return }
         guard validParams else { try await output.fault(-32602, "Expected object params", id: id); return }
-        guard pending[id] == nil else { try await output.fault(-32600, "Duplicate in-flight ID", id: id); return }
+        guard pending[key] == nil else { try await output.fault(-32600, "Duplicate in-flight ID", id: id); return }
         switch method {
         case "ping": try await output.result(JSONValue.object([:]), id: id)
         case "initialize":
@@ -208,39 +288,42 @@ private actor RPCSession {
             } catch let error as MCLError {
                 try await output.result(MCPCallResult.error(error), id: id); return
             }
-            try await dispatch(id: id) { [handler, context] in await handler(name, arguments, context) }
+            try await dispatch(id: id, key: key) { [handler, context] in await handler(name, arguments, context) }
         default:
             guard let methodHandler = methods[method] else { try await output.fault(-32601, "Method not found", id: id); return }
             guard phase == .ready else { try await output.fault(-32600, "Initialization incomplete", id: id); return }
-            try await dispatch(id: id) { [context] in try await methodHandler(params, context) }
+            try await dispatch(id: id, key: key) { [context] in try await methodHandler(params, context) }
         }
     }
 
-    private func dispatch<Body: Encodable & Sendable>(id: JSONValue, operation: @escaping @Sendable () async throws -> Body) async throws {
+    private func dispatch<Body: Encodable & Sendable>(id: JSONValue, key: RPCID, operation: @escaping @Sendable () async throws -> Body) async throws {
         guard pending.count < 32 else { try await output.fault(-32000, "Too many outstanding calls", id: id); return }
-        let ticket = UUID()
-        pending[id] = (ticket, Task {
-            defer { if pending[id]?.0 == ticket { pending.removeValue(forKey: id) } }
-            guard !Task.isCancelled else { return }
-            do {
-                let result: Body
-                do { result = try await operation() } catch {
-                    guard !Task.isCancelled else { return }
-                    if let error = error as? MCLError, error.code == .invalidRequest {
-                        try await output.fault(-32602, error.message, id: id)
-                    } else { try await output.fault(-32603, "Method failed", id: id) }
-                    return
-                }
-                guard !Task.isCancelled else { return }
-                try await output.result(result, id: id)
-            } catch { writeError = error }
-        })
+        pending[key] = Task { [weak self] in
+            let reply: Result<Body, Error>
+            do { try Task.checkCancellation(); reply = .success(try await operation()) }
+            catch { reply = .failure(error) }
+            await self?.complete(reply, key: key, id: id)
+        }
+    }
+    private func complete<Body: Encodable & Sendable>(_ reply: Result<Body, Error>, key: RPCID, id: JSONValue) async {
+        defer { pending.removeValue(forKey: key); resumeIfDrained() }
+        guard !Task.isCancelled else { return }
+        do {
+            switch reply {
+            case .success(let body): try await output.result(body, id: id)
+            case .failure(let error as MCLError) where error.code == .invalidRequest: try await output.fault(-32602, error.message, id: id)
+            case .failure: try await output.fault(-32603, "Method failed", id: id)
+            }
+        } catch { writeError = error }
+    }
+    private func resumeIfDrained() {
+        if drained != nil, pending.values.allSatisfy(\.isCancelled) { drained?.resume(); drained = nil }
     }
     func finish() async throws {
-        for (_, task) in pending.values where !task.isCancelled { await task.value }
+        if !pending.values.allSatisfy(\.isCancelled) { await withCheckedContinuation { drained = $0 } }
         if let writeError { throw writeError }
     }
     func cancel() {
-        for (_, task) in pending.values { task.cancel() }; pending.removeAll()
+        for task in pending.values { task.cancel() }; resumeIfDrained()
     }
 }

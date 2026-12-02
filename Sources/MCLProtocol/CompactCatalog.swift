@@ -5,13 +5,15 @@ public enum CompactCatalog {
 
     public static func desktopTools() -> [MCPToolDefinition] { desktop }
     public static func browserTools() -> [MCPToolDefinition] { browser }
-    public static func unifiedTools() -> [MCPToolDefinition] { desktop + browser }
+    private static let unified = desktop + browser
+    private static let headless = browser.filter { $0.name != "chrome_profile_auth_status" }
+    public static func unifiedTools() -> [MCPToolDefinition] { unified }
 
     public static func tools(for lane: LaneKind) -> [MCPToolDefinition] {
         switch lane {
         case .desktop, .vm, .remote: desktop
         case .chrome: browser
-        case .chromeHeadless: browser.filter { $0.name != "chrome_profile_auth_status" }
+        case .chromeHeadless: headless
         case .unified: unifiedTools()
         }
     }
@@ -57,7 +59,7 @@ public enum CompactCatalog {
         var schema = object(["receipt": text, "requestID": text, "foregroundGrant": text,
             "steps": .object(["oneOf": .array([step, batch])])], "receipt steps").objectValue!
         schema["$defs"] = .object(["point": point])
-        return .init(name: "act", description: "Apply steps with observation receipt", inputSchema: .object(schema))
+        return .init(name: "act", description: "Act with observation receipt", inputSchema: .object(schema))
     }()
 
     private static let desktop: [MCPToolDefinition] = [
@@ -65,16 +67,16 @@ public enum CompactCatalog {
             "since": text, "limit": integer, "find": object(["text": text, "role": text, "within": text]),
             "image": object(["crop": array(integer), "maxEdge": integer])], "window"),
         act,
-        tool("manage", "Manage desktop and opt-in clipboard", [
+        tool("manage", "Desktop and opt-in clipboard", [
             "op": choices("app.list app.launch app.quit window.list window.geometry window.close window.minimize window.restore window.zoom window.focus window.place space.list clipboard.read clipboard.write"),
             "app": text, "window": text, "space": text, "text": text, "requestID": text, "foregroundGrant": text,
             "geometry": object(["x": integer, "y": integer, "width": integer, "height": integer])], "op"),
-        tool("status", "Report permissions and readiness", [:]),
-        tool("verify_state", "Check stable window state", ["window": text, "timeoutMs": integer,
+        tool("status", "Permissions and readiness", [:]),
+        tool("verify_state", "Verify stable state", ["window": text, "timeoutMs": integer,
             "expect": object(["windowExists": flag, "bounds": array(integer), "elements": array(object([
                 "match": object(["id": text, "role": text, "label": text]), "exists": flag, "enabled": flag,
                 "selected": flag, "value": scalar], "match"))])], "window expect"),
-        tool("wait_for_user", "Await condition or resume wait", ["resume": text, "timeoutSec": integer,
+        tool("wait_for_user", "Wait or resume", ["resume": text, "timeoutSec": integer,
             "until": object(["kind": choices("idle window_closed app_frontmost permission_granted"), "window": text,
                 "idleSec": integer, "bundleId": text, "permission": choices("accessibility screenRecording eventSynthesis")], "kind")])
     ]
@@ -84,18 +86,18 @@ public enum CompactCatalog {
             "tab": text, "url": text], "action"),
         tool("browser_navigate", "Navigate URL or history", ["tab": text, "url": text,
             "action": choices("back forward reload")]),
-        tool("browser_snapshot", "Read accessibility tree or diff", ["tab": text, "root": text, "depth": integer,
+        tool("browser_snapshot", "Accessibility tree or diff", ["tab": text, "root": text, "depth": integer,
             "since": text, "cursor": text]),
-        tool("browser_find", "Find matching nodes", ["tab": text, "text": text, "role": text, "name": text,
+        tool("browser_find", "Find nodes", ["tab": text, "text": text, "role": text, "name": text,
             "root": text, "limit": integer, "cursor": text]),
         tool("browser_act", "Act on observed refs", ["tab": text,
             "action": choices("click type press select check hover fill_form"), "ref": text, "text": text,
             "key": text, "value": text, "checked": flag, "fields": array(object(["ref": text, "value": text,
                 "action": choices("type select check"), "checked": flag], "ref"), SchemaValidator.browserFormFieldCount)], "action"),
-        tool("browser_evaluate", "Run JavaScript on authorized pages", ["tab": text, "expression": text, "timeout_ms": integer], "expression"),
+        tool("browser_evaluate", "Authorized page JavaScript", ["tab": text, "expression": text, "timeout_ms": integer], "expression"),
         tool("browser_screenshot", "Capture viewport or element", ["tab": text, "ref": text, "force": flag]),
         tool("browser_close", "Release browser session", [:]),
-        tool("chrome_profile_auth_status", "Check offline login hints", ["site": text,
+        tool("chrome_profile_auth_status", "Offline login hints", ["site": text,
             "profiles": array(text)], "site")
     ]
 }

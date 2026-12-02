@@ -9,8 +9,18 @@ struct Outline {
     let omitted: Int
     let cursor: String?
     let rootSummary: String
+    let byteCount: Int
 
-    var text: String { ([header] + records.map(\.line)).joined(separator: "\n") }
+    var text: String {
+        var result = header
+        result.reserveCapacity(byteCount)
+        for record in records {
+            result.append("\n")
+            if record.depth > 0 { result.append(String(repeating: " ", count: record.depth)) }
+            result.append(record.body)
+        }
+        return result
+    }
 }
 
 private struct Repetition {
@@ -29,8 +39,9 @@ struct Projection {
     let budget: ProjectionBudget
     let graph: SemanticGraph
     private let source: SemanticSnapshot
-    private var parents: [Int: Int] = [:]
-    private var depth: [Int: Int] = [:]
+    private var parents: [Int]
+    private var depth: [Int]
+    private var jumps: [[Int]] = []
     private var regions: [Int: Repetition] = [:]
     private var priority: [Int] = []
     private var semanticOrder: [Int] = []
@@ -40,14 +51,17 @@ struct Projection {
         source = snapshot
         graph = SemanticGraph(snapshot)
         self.budget = budget
-        var nearest: [Int: Int] = [:], siblings: [Int: [Int]] = [:], roles: [Int: String] = [:]
+        let count = snapshot.nodes.count
+        parents = Array(repeating: -1, count: count)
+        depth = Array(repeating: 0, count: count)
+        var nearest = parents, siblings: [Int: [Int]] = [:], roles = Array(repeating: "", count: count)
         for index in graph.order {
-            let parent = graph.parents[index].flatMap { nearest[$0] } ?? -1
+            let parent = graph.parents[index].map { nearest[$0] } ?? -1
             let node = graph.nodes[index]
             if SemanticGraph.wrapper(node) { nearest[index] = parent; continue }
             nearest[index] = index
             parents[index] = parent
-            depth[index] = parent == -1 ? 0 : (depth[parent] ?? 0) + 1
+            depth[index] = parent == -1 ? 0 : depth[parent] + 1
             siblings[parent, default: []].append(index)
             roles[index] = CompactNotation.role(node.role)
             semanticOrder.append(index)
@@ -55,7 +69,7 @@ struct Projection {
         var neighbors: Set<Int> = []
         let repeatable: Set<String> = ["row", "chk", "radio", "item", "switch", "tab"]
         for (parent, children) in siblings {
-            let kinds = Dictionary(grouping: children.filter { repeatable.contains(roles[$0]!) }) { roles[$0]! }
+            let kinds = Dictionary(grouping: children.filter { repeatable.contains(roles[$0]) }) { roles[$0] }
             for (kind, members) in kinds {
                 let collapsed = members.count > max(1, budget.listCollapseThreshold)
                 if collapsed {
@@ -79,13 +93,13 @@ struct Projection {
             if urgent.contains(index) || node.focused || node.selected || roles[index] == "edit" || neighbors.contains(index) {
                 critical.insert(index)
             }
-            if critical.contains(index), let parent = parents[index], parent != -1 { critical.insert(parent) }
+            if critical.contains(index), parents[index] != -1 { critical.insert(parents[index]) }
         }
         var hidden: Set<Int> = [], activeRegion: Set<Int> = []
-        var ranks: [Int: Int] = [:], distances: [Int: Int] = [:], positions: [Int: Int] = [:]
+        var ranks = Array(repeating: 0, count: count), distances = ranks, positions = ranks
         var lastAnchor: Int?
         for (position, index) in semanticOrder.enumerated() {
-            let node = graph.nodes[index], parent = parents[index]!, role = roles[index]!
+            let node = graph.nodes[index], parent = parents[index], role = roles[index]
             if hidden.contains(parent) || (regions[parent]?.members.contains(index) == true && !critical.contains(index)) {
                 hidden.insert(index); continue
             }
@@ -108,13 +122,23 @@ struct Projection {
         }
         var nextAnchor: Int?
         for index in candidates.reversed() {
-            let position = positions[index]!
-            if ranks[index]! <= 3 { nextAnchor = position }
-            if let nextAnchor { distances[index] = min(distances[index]!, nextAnchor - position) }
+            let position = positions[index]
+            if ranks[index] <= 3 { nextAnchor = position }
+            if let nextAnchor { distances[index] = min(distances[index], nextAnchor - position) }
         }
         priority = candidates.sorted {
-            (ranks[$0]!, ranks[$0] == 6 ? distances[$0]! : 0, positions[$0]!) <
-            (ranks[$1]!, ranks[$1] == 6 ? distances[$1]! : 0, positions[$1]!)
+            (ranks[$0], ranks[$0] == 6 ? distances[$0] : 0, positions[$0]) <
+            (ranks[$1], ranks[$1] == 6 ? distances[$1] : 0, positions[$1])
+        }
+        let maxDepth = min(depth.max() ?? 0, max(0, budget.maxRecords))
+        if maxDepth > 0 {
+            jumps.append(parents)
+            var distance = 1
+            while distance <= maxDepth / 2 {
+                let previous = jumps[jumps.count - 1]
+                jumps.append(previous.map { $0 == -1 ? -1 : previous[$0] })
+                distance *= 2
+            }
         }
     }
 
@@ -125,14 +149,17 @@ struct Projection {
             let partial = reset.map { "reset reason=" + $0 + ($0 == "partial" ? "" : " partial") } ?? "partial"
             return fit(header: prefix + " " + partial + " next=recapture")
         }
-        let first = fit(header: prefix + mode)
-        guard !first.complete else { return first }
+        if candidates.count <= max(0, budget.maxRecords) {
+            let first = fit(header: prefix + mode)
+            if first.complete { return first }
+        }
         return fit(header: prefix + (reset == nil ? " partial reason=budget" : mode + " partial"))
     }
 
     private func fit(header: String) -> Outline {
         let recordLimit = max(0, budget.maxRecords), tokenLimit = max(0, budget.maxEstimatedTokens)
-        var selected: Set<Int> = [], built: [Int: (SemanticNode, OutlineRecord)] = [:]
+        typealias Row = (SemanticNode, OutlineRecord)
+        var built: [Int: Row] = [:], pathBytes: [Int: Int] = [-1: 0]
         var shown: [Int: Int] = [:], usedBytes = header.utf8.count
         func rootSummary(_ count: Int) -> String {
             guard let region = regions[-1] else { return "" }
@@ -141,51 +168,58 @@ struct Projection {
         }
         usedBytes += rootSummary(0).utf8.count
         func build(_ index: Int, _ count: Int) -> (SemanticNode, OutlineRecord) {
-            let raw = graph.nodes[index], parent = parents[index]!
+            let raw = graph.nodes[index], parent = parents[index]
             let excerpt = raw.value.map { CompactNotation.excerpt($0, limit: budget.maxValueExcerptChars) }
             let node = CompactNotation.node(raw, parent: parent == -1 ? nil : graph.nodes[parent].ref,
                                             value: excerpt?.text, bounds: budget.includeBounds, counts: graph.complete)
             var fields = CompactNotation.fields(node, more: !node.secure && excerpt?.more == true)
             if let region = regions[index] { fields.merge(region.fields(shown: count, complete: graph.complete)) { $1 } }
-            return (node, OutlineRecord(ref: node.ref, parent: node.parentRef, depth: depth[index]!, fields: fields))
+            return (node, OutlineRecord(ref: node.ref, parent: node.parentRef, depth: depth[index], fields: fields))
         }
         for index in priority {
-            if selected.count == recordLimit { break }
-            if selected.contains(index) { continue }
-            var missing: [Int] = [], next = index
-            while next != -1 && !selected.contains(next) && missing.count < recordLimit - selected.count {
-                missing.append(next)
-                next = parents[next]!
+            if built.count == recordLimit || (usedBytes + 3) / 3 > tokenLimit { break }
+            if built[index] != nil || depth[index] >= recordLimit || (usedBytes + depth[index] + 3) / 3 > tokenLimit { continue }
+            var first = index
+            if parents[index] != -1 && built[parents[index]] == nil {
+                for level in jumps.indices.reversed() {
+                    let ancestor = jumps[level][first]
+                    if ancestor != -1 && built[ancestor] == nil { first = ancestor }
+                }
             }
-            guard next == -1 || selected.contains(next) else { continue }
-            var delta: [Int: Int] = [:]
-            for added in missing {
-                let parent = parents[added]!
-                if regions[parent]?.members.contains(added) == true { delta[parent, default: 0] += 1 }
+            guard depth[index] - depth[first] < recordLimit - built.count else { continue }
+            let anchor = parents[first]
+            var next = index, unmeasured: [Int] = [], measured: [Int: Row] = [:]
+            while pathBytes[next] == nil { unmeasured.append(next); next = parents[next] }
+            var bytes = pathBytes[next]!
+            for added in unmeasured.reversed() {
+                let row = build(added, 0)
+                measured[added] = row
+                bytes += 1 + depth[added] + row.1.body.utf8.count
+                pathBytes[added] = bytes
             }
-            var cost = usedBytes, additions: [Int: (SemanticNode, OutlineRecord)] = [:]
-            for added in missing {
-                let row = build(added, shown[added, default: 0] + delta[added, default: 0])
-                additions[added] = row
-                cost += 1 + row.1.depth + row.1.body.utf8.count
-            }
-            for (parent, extra) in delta where parent == -1 || selected.contains(parent) {
-                cost += String(shown[parent, default: 0] + extra).count - String(shown[parent, default: 0]).count
+            var cost = usedBytes + bytes - pathBytes[anchor]!
+            if let previous = shown[anchor], regions[anchor]?.members.contains(first) == true {
+                cost += String(previous + 1).utf8.count - String(previous).utf8.count
             }
             guard (cost + 2) / 3 <= tokenLimit else { continue }
             usedBytes = cost
-            selected.formUnion(missing)
-            built.merge(additions) { $1 }
-            for (parent, extra) in delta {
-                shown[parent, default: 0] += extra
-                built[parent]?.1.fields["shown"] = String(shown[parent]!)
+            next = index
+            while next != anchor {
+                var row = measured[next] ?? build(next, 0)
+                if let count = shown[next] { row.1.fields["shown"] = String(count) }
+                built[next] = row
+                let parent = parents[next]
+                if regions[parent]?.members.contains(next) == true { shown[parent, default: 0] += 1 }
+                next = parent
             }
+            if let count = shown[anchor] { built[anchor]?.1.fields["shown"] = String(count) }
         }
         let pairs = candidates.compactMap { built[$0] }, summary = rootSummary(shown[-1, default: 0])
         let fits = CompactNotation.estimate(header + summary) <= tokenLimit
-        let complete = fits && graph.complete && selected.count == candidates.count
-        let cursor = complete ? nil : priority.first { !selected.contains($0) }.map { graph.nodes[$0].ref }
+        let complete = fits && graph.complete && built.count == candidates.count
+        let cursor = complete ? nil : priority.first { built[$0] == nil }.map { graph.nodes[$0].ref }
         return Outline(header: fits ? header + summary : "", records: pairs.map(\.1), nodes: pairs.map(\.0),
-                       complete: complete, omitted: semanticOrder.count - selected.count, cursor: cursor, rootSummary: summary)
+                       complete: complete, omitted: semanticOrder.count - built.count + graph.nodes.count - graph.order.count,
+                       cursor: cursor, rootSummary: summary, byteCount: fits ? usedBytes : 0)
     }
 }

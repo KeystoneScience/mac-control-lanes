@@ -58,10 +58,12 @@ public actor TabLedger {
     private var profileContexts: [String: String] = [:]
     private var seen: Set<String>
     private var routes: [String: Route] = [:]
+    private var quarantines: [String: (parent: String, nonce: UUID)] = [:]
     private var retiring: Set<String> = []
     private var closes: [String: Task<ResultKind, Never>] = [:]
     private var teardowns: [UUID: Task<TabCloseReport, Never>] = [:]
     private var finished: [UUID: TabCloseReport] = [:]
+    private var finishedOrder: [UUID] = []
     private var live = true
     private var reader: Task<Void, Never>?
 
@@ -77,7 +79,7 @@ public actor TabLedger {
     public static func start(discovery: ChromeDiscovery, worker: HeadlessWorkerLease? = nil, coordinator: ChromeConsentCoordinator = .shared,
                              deliver: @escaping @Sendable (ScopedCDPEvent) -> Void) async throws -> TabLedger {
         if let worker {
-            guard worker.isRunning, worker.priorEndpoint != discovery.endpoint.revision,
+            guard worker.isRunning, worker.listeningURL == discovery.endpoint.webSocketURL, worker.priorEndpoint != discovery.endpoint.revision,
                   try TrustedDirectory(worker.profileRoot, privateMode: true).identity == discovery.endpoint.identity else {
                 throw fault(.securityUnverified, "Worker lease does not match endpoint root")
             }
@@ -97,7 +99,10 @@ public actor TabLedger {
             await coordinator.disconnected(transport, for: endpoint)
         }
     }
-    private func lostConnection() { live = false; routes.removeAll() }
+    private func lostConnection() {
+        live = false; routes.removeAll(); quarantines.removeAll(); clients.removeAll()
+        seen.removeAll(); profileContexts.removeAll(); finished.removeAll(); finishedOrder.removeAll()
+    }
 
     private func currentDiscovery() throws -> ChromeDiscovery {
         guard live, let endpoint else { throw fault(.securityUnverified, "No authenticated Chrome endpoint") }
@@ -314,14 +319,29 @@ public actor TabLedger {
     }
 
     private func revoke(_ id: UUID, _ handle: String) {
+        if let session = clients[id]?.tabs[handle]?.attachment { removeBranch(session) }
         clients[id]?.tabs[handle] = nil
-        routes = routes.filter { $0.value.client != id || $0.value.handle != handle }
     }
     private func removeBranch(_ session: String) {
         var pending = [session]
         while let next = pending.popLast() {
             pending += routes.compactMap { $0.value.parent == next ? $0.key : nil }
+            quarantines = quarantines.filter { $0.value.parent != next }
             routes[next] = nil
+        }
+    }
+
+    private func quarantine(_ child: String, parent: String, paused: Bool) -> Task<Void, Never> {
+        let nonce = UUID()
+        quarantines[child] = (parent, nonce)
+        return Task { [transport] in
+            guard quarantines[child]?.nonce == nonce else { return }
+            if paused {
+                _ = try? await transport.send("Runtime.runIfWaitingForDebugger", params: [:], sessionId: child)
+                guard quarantines[child]?.nonce == nonce else { return }
+            }
+            _ = try? await transport.send("Target.detachFromTarget", params: ["sessionId": .string(child)], sessionId: parent)
+            if quarantines[child]?.nonce == nonce { quarantines[child] = nil }
         }
     }
 
@@ -341,10 +361,14 @@ public actor TabLedger {
                 return Task { _ = try? await acquire(target: info.targetID, expectedURL: nil, provenance: .createdPopup, clientID: id, opener: parent.key) }
             case "Target.targetInfoChanged": if let info { seen.insert(info.targetID); return changed(info) }
             case "Target.targetDestroyed":
-                if let target = event.params["targetId"]?.stringValue, let (id, handle) = owner(of: target) { revoke(id, handle) }
+                if let target = event.params["targetId"]?.stringValue {
+                    seen.remove(target)
+                    if let (id, handle) = owner(of: target) { revoke(id, handle) }
+                }
             case "Target.detachedFromTarget":
                 if let session = event.params["sessionId"]?.stringValue, let route = routes[session], route.parent == nil {
                     removeBranch(session); clients[route.client]?.tabs[route.handle]?.attachment = nil
+                    clients[route.client]?.tabs[route.handle]?.authority = .init()
                 }
             default: break
             }
@@ -355,16 +379,23 @@ public actor TabLedger {
         if route.parent == nil { clients[route.client]?.tabs[route.handle]?.authority.observe(event, targetID: route.target) }
         switch event.method {
         case "Target.attachedToTarget":
-            guard let child = event.params["sessionId"]?.stringValue, !child.isEmpty, child != session, routes[child] == nil else { return nil }
+            guard let child = event.params["sessionId"]?.stringValue, !child.isEmpty, child != session, routes[child] == nil, quarantines[child] == nil else { return nil }
             let paused = event.params["waitingForDebugger"] == .bool(true)
             guard let info, info.type == "iframe", info.browserContextID == client.context, CDPPolicyGuard.permittedChildURL(info.url),
                   !routes.values.contains(where: { $0.target == info.targetID }) else {
-                return Task { [transport] in await CDPPolicyGuard.quarantine(child: child, parent: session, paused: paused, transport: transport) }
+                return quarantine(child, parent: session, paused: paused)
             }
-            routes[child] = Route(client: route.client, handle: route.handle, target: info.targetID, parent: session)
-            if paused { return Task { [transport] in _ = try? await transport.send("Runtime.runIfWaitingForDebugger", params: [:], sessionId: child) } }
+            let childRoute = Route(client: route.client, handle: route.handle, target: info.targetID, parent: session)
+            routes[child] = childRoute
+            if paused { return Task { [transport] in
+                guard routes[child] == childRoute else { return }
+                _ = try? await transport.send("Runtime.runIfWaitingForDebugger", params: [:], sessionId: child)
+            } }
         case "Target.detachedFromTarget":
-            if let child = event.params["sessionId"]?.stringValue, routes[child]?.parent == session { removeBranch(child) }
+            if let child = event.params["sessionId"]?.stringValue {
+                if quarantines[child]?.parent == session { quarantines[child] = nil }
+                if routes[child]?.parent == session { removeBranch(child) }
+            }
         case "Target.targetInfoChanged":
             if let info, routes.values.contains(where: { $0.handle == route.handle && $0.target == info.targetID }) { return changed(info) }
         case "Page.frameNavigated":
@@ -395,7 +426,7 @@ public actor TabLedger {
         } else if let (child, route) = routes.first(where: { $0.value.target == info.targetID }), let parent = route.parent,
                   info.type != "iframe" || info.browserContextID != clients[route.client]?.context || !CDPPolicyGuard.permittedChildURL(info.url) {
             removeBranch(child)
-            return Task { [transport] in await CDPPolicyGuard.quarantine(child: child, parent: parent, paused: false, transport: transport) }
+            return quarantine(child, parent: parent, paused: false)
         }
         return nil
     }
@@ -444,7 +475,7 @@ public actor TabLedger {
         if let report = finished[id] { return report }
         if let task = teardowns[id] { return await task.value }
         guard let client = clients.removeValue(forKey: id) else { return TabCloseReport() }
-        routes = routes.filter { $0.value.client != id }
+        for tab in client.tabs.values { if let session = tab.attachment { removeBranch(session) } }
         let work = client.tabs.values.map { tab in
             retiring.insert(tab.info.targetID)
             let shouldClose = explicit ? [.created, .createdPopup].contains(tab.provenance) : tab.provenance == .untouchedInitial
@@ -473,7 +504,11 @@ public actor TabLedger {
         teardowns[id] = task
         let report = await task.value
         for (tab, _) in work { retiring.remove(tab.info.targetID); closes[tab.key.tabHandle] = nil }
-        finished[id] = report; teardowns[id] = nil
+        if live {
+            if finishedOrder.count == 256 { finished[finishedOrder.removeFirst()] = nil }
+            finished[id] = report; finishedOrder.append(id)
+        }
+        teardowns[id] = nil
         return report
     }
 }

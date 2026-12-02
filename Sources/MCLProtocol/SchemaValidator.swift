@@ -1,9 +1,14 @@
 import Foundation
 import MCLContracts
 
+func containsProtocolControl(_ text: String) -> Bool {
+    text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || $0.value == 0x2028 || $0.value == 0x2029 }
+}
+
 public enum SchemaValidator {
     static let browserFormFieldCount = 1...16
     private typealias Fields = [String: JSONValue]
+    private static let identifiers: Set<String> = ["app", "window", "space", "ref", "root", "within", "at", "from", "to", "tab", "since", "cursor", "receipt", "requestID", "foregroundGrant", "resume", "bundleId", "id", "role", "profiles", "site", "chord", "key", "url"]
 
     public static func validate(name: String, arguments: [String: JSONValue], lane: LaneKind = .unified) throws {
         let launch = name == "launch" || (name == "manage" && ["app.launch", "launch"].contains(arguments["op"]?.stringValue))
@@ -39,20 +44,28 @@ public enum SchemaValidator {
                 throw invalid("Find needs text, role or name.")
             }
             if arguments["text"] != nil && arguments["name"] != nil { throw invalid("Supply text or name, not both.") }
+            if let query = (arguments["text"] ?? arguments["name"])?.stringValue, query.isEmpty || query.utf8.count > 2048 { throw invalid("Find text needs 1...2048 bytes.") }
             try bound(arguments["limit"], 1...20, "limit")
         case "browser_act":
             try matrix(arguments, rules: ["click": ("ref", ""), "type": ("ref text", ""), "press": ("ref key", ""),
                 "select": ("ref value", ""), "check": ("ref checked", ""), "hover": ("ref", ""), "fill_form": ("fields", "")], tag: "action", common: "action tab")
+            if let key = arguments["key"]?.stringValue, key.utf8.count > 128 { throw invalid("key exceeds 128 bytes.") }
+            try browserSelection(arguments)
             for (index, item) in (arguments["fields"]?.arrayValue ?? []).enumerated() {
                 var field = item.objectValue ?? [:]; field["action"] = field["action"] ?? .string("type")
                 try matrix(field, rules: ["type": ("ref value", ""), "select": ("ref value", ""), "check": ("ref checked", "")],
                            tag: "action", common: "action", path: "fields[\(index)]")
+                try browserSelection(field)
             }
         case "browser_evaluate": try bound(arguments["timeout_ms"], 1...5000, "timeout_ms")
         case "chrome_profile_auth_status":
             if let profiles = arguments["profiles"]?.arrayValue, !(1...64).contains(profiles.count) { throw invalid("profiles needs 1...64 names.") }
         default: break
         }
+    }
+
+    private static func browserSelection(_ fields: Fields) throws {
+        if fields["action"] == .string("select"), let value = fields["value"]?.stringValue, value.utf8.count > 4096 { throw invalid("Selection exceeds 4096 bytes.") }
     }
 
     private static func validateStep(_ fields: Fields, _ path: String) throws {
@@ -85,6 +98,7 @@ public enum SchemaValidator {
         }
         if let geometry = fields["geometry"]?.objectValue {
             guard !geometry.isEmpty else { throw invalid("geometry cannot be empty.") }
+            for key in ["x", "y"] { try bound(geometry[key], Int(Int32.min)...Int(Int32.max), "geometry.\(key)") }
             for key in ["width", "height"] { try bound(geometry[key], 1...Int(Int32.max), "geometry.\(key)") }
         }
     }
@@ -163,18 +177,20 @@ public enum SchemaValidator {
         if let values = schema["enum"]?.arrayValue {
             guard values.contains(value) else { throw invalid("Invalid \(path).") }; return
         }
-        let types = schema["type"]?.arrayValue?.compactMap(\.stringValue) ?? [schema["type"]?.stringValue ?? ""]
+        let type = schema["type"]
+        func accepts(_ name: String) -> Bool { type == .string(name) || type?.arrayValue?.contains(.string(name)) == true }
         let fits: Bool
         switch value {
         case .string(let string):
-            fits = types.contains("string")
+            fits = accepts("string")
             guard string.utf8.count <= 16_384,
                   !string.isEmpty || ["text", "value", "prefix", "suffix", "label"].contains(key) else { throw invalid("Invalid length for \(path).") }
+            if identifiers.contains(key), containsProtocolControl(string) { throw invalid("Invalid control character in \(path).") }
         case .int, .double:
-            fits = (types.contains("integer") && exactInteger(value) != nil) || (types.contains("number") && value.doubleValue?.isFinite == true)
-        case .bool: fits = types.contains("boolean")
+            fits = (accepts("integer") && exactInteger(value) != nil) || (accepts("number") && value.doubleValue?.isFinite == true)
+        case .bool: fits = accepts("boolean")
         case .object(let fields):
-            fits = types.contains("object")
+            fits = accepts("object")
             if fits {
                 let properties = schema["properties"]?.objectValue ?? [:]
                 for field in schema["required"]?.arrayValue?.compactMap(\.stringValue) ?? [] where fields[field] == nil { throw invalid("Missing \(path).\(field).") }
@@ -184,11 +200,11 @@ public enum SchemaValidator {
                 }
             }
         case .array(let items):
-            fits = types.contains("array")
+            fits = accepts("array")
             if fits, let shape = schema["items"] {
                 let min = schema["minItems"]?.intValue ?? 0, max = schema["maxItems"]?.intValue ?? 64
                 guard (min...max).contains(items.count) else { throw invalid("\(path) needs \(min)...\(max) items.") }
-                for (index, child) in items.enumerated() { try check(child, schema: shape, path: "\(path)[\(index)]", root: root) }
+                for (index, child) in items.enumerated() { try check(child, schema: shape, path: "\(path)[\(index)]", key: key, root: root) }
             }
         case .null: fits = false
         }

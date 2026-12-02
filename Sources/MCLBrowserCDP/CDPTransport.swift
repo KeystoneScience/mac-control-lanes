@@ -42,11 +42,11 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private final class WebSocketWire: CDPWire {
+final class WebSocketWire: CDPWire {
     let socket: URLSessionWebSocketTask
     let session: URLSession
 
-    init(endpoint: ChromeEndpoint, frameLimit: Int) {
+    init(endpoint: ChromeEndpoint) {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
@@ -56,8 +56,7 @@ private final class WebSocketWire: CDPWire {
         config.timeoutIntervalForRequest = 310
         self.session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         self.socket = session.webSocketTask(with: endpoint.webSocketURL)
-        socket.maximumMessageSize = frameLimit
-        socket.resume()
+        socket.maximumMessageSize = URLSessionCDPTransport.maximumMessageSize
     }
 
     func send(_ data: Data) async throws {
@@ -76,6 +75,7 @@ private final class WebSocketWire: CDPWire {
     }
 
     private func failure() -> MCLError {
+        if socket.closeCode == .messageTooBig { return fault(.invalidRequest, "Oversized CDP message") }
         if (socket.response as? HTTPURLResponse)?.statusCode == 403 {
             return fault(.permissionDenied, "Chrome declined the connection")
         }
@@ -87,6 +87,7 @@ private final class WebSocketWire: CDPWire {
 }
 
 public actor URLSessionCDPTransport: CDPTransportProtocol {
+    static let maximumMessageSize = 16 * 1024 * 1024
     struct Packet: Codable {
         var id: Int?
         var method: String?
@@ -115,7 +116,7 @@ public actor URLSessionCDPTransport: CDPTransportProtocol {
     private var pending: [Int: Pending] = [:]
     private var terminal: MCLError?
 
-    init(wire: any CDPWire, frameLimit: Int = 4 << 20, eventLimit: Int = 512,
+    init(wire: any CDPWire, frameLimit: Int = URLSessionCDPTransport.maximumMessageSize, eventLimit: Int = 512,
          sleep: @escaping CDPSleep = { try await Task.sleep(for: $0) }) {
         self.wire = wire
         self.frameLimit = frameLimit
@@ -125,7 +126,9 @@ public actor URLSessionCDPTransport: CDPTransportProtocol {
 
     static func connect(_ endpoint: ChromeEndpoint) async throws -> any CDPTransportProtocol {
         try Task.checkCancellation()
-        let transport = URLSessionCDPTransport(wire: WebSocketWire(endpoint: endpoint, frameLimit: 4 << 20))
+        let wire = WebSocketWire(endpoint: endpoint)
+        let transport = URLSessionCDPTransport(wire: wire)
+        wire.socket.resume()
         do {
             let version = try await transport.request("Browser.getVersion", [:], nil, timeout: .seconds(300))
             guard let product = version["product"]?.stringValue,
@@ -168,7 +171,7 @@ public actor URLSessionCDPTransport: CDPTransportProtocol {
                 while !Task.isCancelled {
                     let frame = try await wire.receive()
                     guard let self else { return }
-                    try await self.accept(frame)
+                    guard await self.receiveFrame(frame) else { return }
                 }
             } catch { await self?.connectionFailed(error) }
         }
@@ -189,17 +192,24 @@ public actor URLSessionCDPTransport: CDPTransportProtocol {
         startReader()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                if let terminal { continuation.resume(throwing: terminal); return }
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
                 let timer = Task { [weak self, sleep] in
                     do { try await sleep(timeout) } catch { return }
                     await self?.expire(id, reason: "CDP request timed out after dispatch")
                 }
                 let writer = Task { [weak self, wire] in
                     guard !Task.isCancelled else { return }
-                    do { try await wire.send(data) } catch { await self?.connectionFailed(error) }
+                    do { try await wire.send(data) } catch { await self?.writeFailed(id, error) }
                 }
                 pending[id] = Pending(session: session, continuation: continuation, timer: timer, writer: writer)
             }
         } onCancel: { Task { await self.expire(id, reason: "CDP request cancelled after dispatch") } }
+    }
+
+    private func receiveFrame(_ data: Data) -> Bool {
+        guard terminal == nil else { return false }
+        do { try accept(data); return true } catch { connectionFailed(error); return false }
     }
 
     private func accept(_ data: Data) throws {
@@ -227,6 +237,9 @@ public actor URLSessionCDPTransport: CDPTransportProtocol {
     }
 
     private func expire(_ id: Int, reason: String) { complete(id, .failure(fault(.outcomeUnknown, reason))) }
+    private func writeFailed(_ id: Int, _ error: any Error) {
+        if pending[id] != nil { connectionFailed(error) }
+    }
     private func connectionFailed(_ error: any Error) {
         finish(error as? MCLError ?? fault(.brokerUnavailable, "CDP stream ended"))
     }

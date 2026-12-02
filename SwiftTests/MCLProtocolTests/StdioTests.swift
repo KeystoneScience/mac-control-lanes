@@ -134,4 +134,97 @@ private actor SessionLog {
         let replies = try await log.frames.map { try JSONDecoder().decode(JSONValue.self, from: $0) }
         #expect(replies.map { $0["id"] } == [.int(0), .string("ping")])
     }
+
+    @Test func requestIDsPreserveIntegersAndDistinguishNullFromNotifications() async throws {
+        func request(_ id: String) -> String { #"{"jsonrpc":"2.0","method":"ping","id":\#(id)}"# }
+        let (frames, _) = try await session([request("9223372036854775807"), request("-9223372036854775808"), request(#""42""#),
+            request("null"), request("9007199254740993.1"), #"{"jsonrpc":"2.0","method":"ping"}"#, #"{"jsonrpc":"2.0","id":"known"}"#])
+        let replies = try frames.map { try JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(replies.map { $0["id"] } == [.int(.max), .int(.min), .string("42"), .null, .null, .string("known")])
+        #expect(replies.suffix(3).allSatisfy { $0["error"]?["code"] == .int(-32600) })
+    }
+
+    @Test func canonicallyEquivalentStringIDsCanCompleteOutOfOrder() async throws {
+        let (gate, release) = AsyncStream<Void>.makeStream(), log = SessionLog()
+        let slow = #"{"jsonrpc":"2.0","method":"slow","id":"\u00e9"}"#
+        let fast = #"{"jsonrpc":"2.0","method":"fast","id":"e\u0301"}"#
+        let server = MCPStdioServer(context: .init(clientID: "test", laneID: "d", laneKind: .desktop), methods: [
+            "slow": { _, _ in for await _ in gate { break }; return .string("slow") }, "fast": { _, _ in .string("fast") }
+        ]) { _, _, _ in .text("") }
+        let input = AsyncStream<Data> { feed in feed.yield(Data(([initialize, initialized, slow, fast].joined(separator: "\n") + "\n").utf8)); feed.finish() }
+        try await server.run(input: input) { data in
+            await log.write(data)
+            if try JSONDecoder().decode(JSONValue.self, from: data)["id"]?.stringValue != nil { release.finish() }
+        }
+        let replies = try await log.frames.map { try JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(replies.dropFirst().map { $0["result"] } == [.string("fast"), .string("slow")])
+        #expect(replies.dropFirst().map { Array(($0["id"]?.stringValue ?? "").utf8) } == [Array("e\u{301}".utf8), Array("é".utf8)])
+    }
+
+    @Test func idleStdioCancellationDoesNotCloseBorrowedHandles() async throws {
+        let input = Pipe(), output = Pipe()
+        let server = MCPStdioServer(context: .init(clientID: "c", laneID: "d", laneKind: .desktop)) { _, _, _ in .text("") }
+        let run = Task { try await server.runStdio(input: input.fileHandleForReading, output: output.fileHandleForWriting) }
+        try await Task.sleep(for: .milliseconds(30)); run.cancel()
+        let watchdog = Task { try await Task.sleep(for: .seconds(2)); try input.fileHandleForWriting.close() }; defer { watchdog.cancel() }
+        await #expect(throws: CancellationError.self) { try await run.value }
+        try input.fileHandleForWriting.write(contentsOf: Data([42])); #expect(try input.fileHandleForReading.read(upToCount: 1) == Data([42]))
+    }
+
+    @Test func closedOutputPipeReportsBrokenPipeAndRestoresFlags() async throws {
+        let input = Pipe(), output = Pipe(), fd = output.fileHandleForWriting.fileDescriptor
+        let original = fcntl(fd, F_GETNOSIGPIPE)
+        try output.fileHandleForReading.close(); try input.fileHandleForWriting.write(contentsOf: Data((ping + "\n").utf8))
+        try input.fileHandleForWriting.close()
+        let server = MCPStdioServer(context: .init(clientID: "c", laneID: "d", laneKind: .desktop)) { _, _, _ in .text("") }
+        await #expect(throws: POSIXError(.EPIPE)) { try await server.runStdio(input: input.fileHandleForReading, output: output.fileHandleForWriting) }
+        #expect(fcntl(fd, F_GETNOSIGPIPE) == original)
+    }
+
+    @Test func outputBackpressureIsCancellableWithoutDroppingOtherDescriptors() async throws {
+        let input = Pipe(), output = Pipe(), descriptor = output.fileHandleForWriting.fileDescriptor
+        let flags = fcntl(descriptor, F_GETFL); try #require(flags >= 0 && fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0)
+        let padding = Data(repeating: 0, count: Int(PIPE_BUF))
+        try padding.withUnsafeBytes { buffer in
+            while Darwin.write(descriptor, buffer.baseAddress, buffer.count) > 0 {}
+            try #require(errno == EAGAIN)
+        }
+        try #require(fcntl(descriptor, F_SETFL, flags) == 0)
+        try input.fileHandleForWriting.write(contentsOf: Data((ping + "\n").utf8))
+        let server = MCPStdioServer(context: .init(clientID: "c", laneID: "d", laneKind: .desktop)) { _, _, _ in .text("") }
+        let run = Task { try await server.runStdio(input: input.fileHandleForReading, output: output.fileHandleForWriting) }
+        try await Task.sleep(for: .milliseconds(30)); run.cancel()
+        let watchdog = Task { try await Task.sleep(for: .seconds(2)); try output.fileHandleForReading.close(); try input.fileHandleForWriting.close() }; defer { watchdog.cancel() }
+        await #expect(throws: CancellationError.self) { try await run.value }
+        #expect(try output.fileHandleForReading.read(upToCount: 1) == Data([0]))
+    }
+
+    @Test func longMethodErrorKeepsRequestIDAndRecovers() async throws {
+        let methods: [String: MCPStdioServer.MethodHandler] = ["large": { _, _ in
+            throw MCLError(code: .invalidRequest, message: String(repeating: "x", count: MCPStdioServer.maxFrameBytes))
+        }]
+        let (frames, _) = try await session([initialize, initialized, #"{"jsonrpc":"2.0","id":17,"method":"large"}"#, ping], methods: methods)
+        let replies = try frames.map { try JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(replies.count == 3 && frames.allSatisfy { $0.count <= MCPStdioServer.maxFrameBytes + 1 })
+        #expect(replies.first { $0["id"] == .int(17) }?["error"]?["code"] == .int(-32602))
+        #expect(replies.contains { $0["id"] == .string("ping") && $0["result"] == .object([:]) })
+    }
+
+    @Test func cancelledEOFDrainDoesNotWaitForAnUncooperativeMethod() async throws {
+        let (started, start) = AsyncStream<Void>.makeStream(), (hold, release) = AsyncStream<Void>.makeStream()
+        let blocked = Task { for await _ in hold {} }; defer { release.finish() }
+        let server = MCPStdioServer(context: .init(clientID: "c", laneID: "d", laneKind: .desktop), methods: ["hold": { _, _ in
+            start.finish(); await blocked.value; return .null
+        }]) { _, _, _ in .text("") }
+        let input = AsyncStream<Data> { feed in
+            feed.yield(Data(([initialize, initialized, #"{"jsonrpc":"2.0","id":2,"method":"hold"}"#].joined(separator: "\n") + "\n").utf8)); feed.finish()
+        }
+        let log = SessionLog(), run = Task { try await server.run(input: input) { await log.write($0) } }
+        for await _ in started {}; run.cancel()
+        let watchdog = Task { try await Task.sleep(for: .seconds(3)); release.finish() }; defer { watchdog.cancel() }
+        let clock = ContinuousClock(), before = clock.now
+        await #expect(throws: CancellationError.self) { try await run.value }
+        #expect(before.duration(to: clock.now) < .seconds(2))
+        #expect(await log.frames.count == 1)
+    }
 }

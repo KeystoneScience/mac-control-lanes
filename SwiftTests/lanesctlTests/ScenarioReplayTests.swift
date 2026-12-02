@@ -74,7 +74,7 @@ import Testing
         #expect(replies[6]["result"]?["state"] == document["initial_state"]?["backend"])
         let write = try #require(replies[8]["result"])
         #expect(write["structuredContent"]?["delta"]?["body"] == .string("counterfactual edit"))
-        #expect(write["content"]?.arrayValue?.first?["text"]?.stringValue?.contains("counterfactual edit") == false)
+        #expect(write["content"] == .array([]))
         #expect(replies[9]["result"]?["state"]?["notes"]?["note-17"]?["body"] == .string("counterfactual edit"))
         #expect(replies[9]["result"]?["state"]?["editCount"] == .int(1))
         let patch = try #require(replies[10]["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue)
@@ -98,5 +98,17 @@ import Testing
         #expect(!summary.contains(ref)); #expect(!summary.contains("\n"))
         #expect(try text(1).contains("Fixture calibration"))
         #expect(try text(2).contains("cursor"))
+    }
+
+    @Test func unrootedDepthLimitDoesNotExposeGrandchildren() throws {
+        var document = try #require(fixture("browser/05-password-manager-oopif-immunity").objectValue)
+        var initial = try #require(document["initial_state"]?.objectValue), nodes = try #require(initial["nodes"]?.arrayValue)
+        nodes.append(.object(["ref": .string("nested"), "role": .string("button"), "parentRef": .string("status"), "actions": .array([.string("click")])]))
+        initial["nodes"] = .array(nodes); document["initial_state"] = .object(initial)
+        let replies = try run(.object(document), [1, 2].map { depth in
+            ("tools/call", ["name": .string("browser_snapshot"), "arguments": .object(["tab": .string("fixture-page"), "depth": .int(depth)])])
+        })
+        #expect(replies[0]["result"]?["structuredContent"]?["visibleRefs"] == .array([.string("nickname"), .string("save")]))
+        #expect(replies[1]["result"]?["structuredContent"]?["visibleRefs"]?.arrayValue?.contains(.string("nested")) == true)
     }
 }

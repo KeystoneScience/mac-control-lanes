@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import MCLContracts
+import Synchronization
 
 public struct InputTarget: Hashable, Sendable {
     public let handle: String
@@ -58,6 +59,7 @@ public actor ForegroundLeaseManager {
     struct Lease: Sendable {
         let id: UUID
         let fence: InputFence
+        fileprivate let validity: LeaseValidity
     }
     private struct Held {
         let target: InputTarget
@@ -67,10 +69,15 @@ public actor ForegroundLeaseManager {
     private var held: [UUID: Held] = [:]
     private let probe: Probe
     private let minimumIdle: TimeInterval
+    private let now: @Sendable () -> ContinuousClock.Instant
 
-    public init(minimumIdle: TimeInterval = 3, probe: @escaping Probe = ActivitySample.live) {
+    public init(
+        minimumIdle: TimeInterval = 3, probe: @escaping Probe = ActivitySample.live,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) {
         self.minimumIdle = minimumIdle
         self.probe = probe
+        self.now = now
     }
 
     /// Host approval callback only; this capability is not an MCP tool.
@@ -80,7 +87,7 @@ public actor ForegroundLeaseManager {
         guard context.allowForeground, lifetime > .zero, lifetime <= .seconds(60) else {
             throw failure(.foregroundDisallowed)
         }
-        let now = ContinuousClock.now
+        let now = now()
         grants = grants.filter { $0.value.expiry > now }
         let token = UUID().uuidString
         grants[token] = Grant(scope: InputScope(context), target: target, digest: intentDigest, expiry: now + lifetime)
@@ -100,30 +107,40 @@ public actor ForegroundLeaseManager {
                 $0.target.handle == target.handle || (target.windowID != nil && $0.target.windowID == target.windowID)
             })
         else { throw failure(.busy) }
-        var fence = InputFence(checkBody: {})
+        let validity = LeaseValidity()
+        var fence = InputFence(checkBody: { try validity.check() })
         if exclusive {
             guard let token, let grant = grants[token], grant.scope == InputScope(context), grant.target == target,
-                grant.digest == digest, grant.expiry > .now
+                grant.digest == digest, grant.expiry > now()
             else { throw failure(.needsForeground) }
             let initial = probe()
             guard initial.idle.isFinite, initial.lastHardwareInput.isFinite, initial.idle >= minimumIdle else {
                 throw failure(.busy, "human_active")
             }
-            fence = InputFence { [probe] in
+            fence = InputFence { [probe, now] in
+                try validity.check()
                 let sample = probe()
                 guard sample.lastHardwareInput.isFinite,
                     abs(sample.lastHardwareInput - initial.lastHardwareInput) < 0.002
                 else {
                     throw failure(.busy, "human_intervention")
                 }
-                guard grant.expiry > .now else { throw failure(.needsForeground, "grant_expired") }
+                guard grant.expiry > now() else { throw failure(.needsForeground, "grant_expired") }
             }
             grants.removeValue(forKey: token)
         }
         let id = UUID()
         held[id] = Held(target: target, exclusive: exclusive)
-        return Lease(id: id, fence: fence)
+        return Lease(id: id, fence: fence, validity: validity)
     }
 
-    func release(_ lease: Lease) { held.removeValue(forKey: lease.id) }
+    func release(_ lease: Lease) {
+        if held.removeValue(forKey: lease.id) != nil { lease.validity.revoke() }
+    }
+}
+
+private final class LeaseValidity: Sendable {
+    let live = Mutex(true)
+    func check() throws { if !live.withLock({ $0 }) { throw failure(.staleRef) } }
+    func revoke() { live.withLock { $0 = false } }
 }

@@ -1,9 +1,70 @@
 import Foundation
+import CoreGraphics
+import CryptoKit
+import ImageIO
 import MCLContracts
 import MCLBrowserEngine
 import Testing
 
 @Suite struct CompactBrowserEngineTests {
+    @Test func leanOverviewNativeDetailAndForcedViewport() async throws {
+        let fixture = BrowserFixture(), ref = try #require(await fixture.fields().first)
+        #expect(BrowserCaptureIntent.overview.scale(forLongEdge: 1280) == 0.5 && BrowserCaptureIntent.overview.quality == 72)
+        #expect(BrowserCaptureIntent.detail.scale(forLongEdge: 1280) == 1 && BrowserCaptureIntent.detail.format == "png")
+        let viewport = RectValue(x: 10, y: 20, width: 100, height: 50)
+        #expect(BrowserCaptureIntent.detail.clip(element: .init(x: 8, y: 24, width: 24, height: 15), viewport: viewport) == .init(x: 10, y: 20, width: 30, height: 27))
+        #expect(BrowserCaptureIntent.detail.clip(element: .init(x: 4, y: 5, width: 2, height: 2), viewport: viewport) == nil)
+        let bitmap = try #require(CGContext(data: nil, width: 1280, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let image = try #require(bitmap.makeImage()), bytes = NSMutableData()
+        let writer = try #require(CGImageDestinationCreateWithData(bytes, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, image, nil); try #require(CGImageDestinationFinalize(writer))
+        await fixture.backend.setRaster(.init(png: bytes as Data, width: 1280, height: 200, pixelSHA256: SHA256.hash(data: Data())))
+        let overview = await fixture.call("browser_screenshot")
+        guard case let .image(base64, mime) = overview.content.last else { Issue.record("missing overview"); return }
+        let encoded = try #require(Data(base64Encoded: base64)), source = try #require(CGImageSourceCreateWithData(encoded as CFData, nil))
+        let thumbnail = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(mime == "image/jpeg" && thumbnail.width == 640 && thumbnail.height == 100)
+        #expect(await fixture.call("browser_screenshot").structuredContent?["same_image"] == .bool(true))
+        for args: Fields in [["ref": ref], ["force": .bool(true)]] {
+            #expect(await fixture.call("browser_screenshot", args).content.last == .image(dataBase64: (bytes as Data).base64EncodedString(), mimeType: "image/png"))
+        }
+        await fixture.backend.setRaster(.init(png: Data(count: MCLConstants.maxInlineImageBytes + 1), width: 20, height: 15, pixelSHA256: SHA256.hash(data: Data())))
+        #expect(await fixture.call("browser_screenshot", ["force": .bool(true)]).structuredContent?["error"] == .string("unsupported"))
+    }
+
+    @Test func malformedLimitsDepthCursorsAndCancelledOrMalformedWrites() async throws {
+        let fixture = BrowserFixture()
+        let args: Fields = ["role": .string("checkbox"), "limit": .int(1)]
+        let cursor = try #require(await fixture.call("browser_find", args).structuredContent?["cursor"])
+        #expect(await fixture.call("browser_find", args.merging(["cursor": cursor, "depth": .int(0)]) { _, new in new }).structuredContent?["error"] == .string("stale_ref"))
+        #expect(await fixture.call("browser_snapshot", ["depth": .int(0)]).structuredContent?["complete"] == .bool(false))
+        #expect(await fixture.call("browser_find", ["role": .string("checkbox"), "limit": .bool(true)]).isError)
+        #expect(await fixture.call("browser_evaluate", ["expression": .string("1"), "timeout_ms": .string("bad")]).isError)
+        #expect(await fixture.backend.evalCount == 0)
+        let ref = try #require(await fixture.fields().first)
+        let scoped = await fixture.call("browser_find", ["within": ref, "role": .string("textbox")])
+        let matches = try #require(scoped.structuredContent?["matches"]?.arrayValue)
+        #expect(matches.count == 1 && matches[0]["ref"] == ref && matches[0]["ancestor"] == nil)
+        let malformed: Fields = ["action": .string("fill_form"), "fields": .array([.object(["ref": ref, "action": .bool(false), "value": .string("test")])])]
+        #expect(await fixture.call("browser_act", malformed).isError)
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await fixture.call("browser_act", ["ref": ref, "action": .string("click")])
+        }.value
+        #expect(cancelled.structuredContent?["error"] == .string("cancelled"))
+        #expect(await fixture.backend.writes.isEmpty)
+    }
+
+    @Test func partialCloseDistinguishesTabReleaseAndDetachWithoutReplay() async {
+        let fixture = BrowserFixture()
+        _ = await fixture.call("browser_tabs", ["action": .string("new")])
+        await fixture.backend.setTeardownErrors(["private-created", "private-borrowed", "detach"])
+        let result = await fixture.call("browser_close")
+        #expect(result.isError && result.structuredContent == .object(["attempted": .int(2), "closed": .int(1), "failed": .int(3), "sharedReleased": .int(0), "releaseFailures": .int(1), "detachFailures": .int(1)]))
+        #expect(await fixture.call("browser_close").structuredContent?["attempted"] == .int(0))
+        #expect(await fixture.backend.closed.count == 2)
+    }
+
     @Test func tabsAreOpaqueLogicalAndProvenanceChecked() async throws {
         let fixture = BrowserFixture()
         let listed = try #require(await fixture.call("browser_tabs", ["action": .string("list")]).structuredContent?["tabs"]?.arrayValue)

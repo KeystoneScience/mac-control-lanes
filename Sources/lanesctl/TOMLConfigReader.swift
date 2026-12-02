@@ -45,12 +45,13 @@ enum TOMLConfigReader {
     static func parse(_ source: String) throws -> LaneConfig {
         var config = LaneConfig(), section = "", pending = "", firstLine = 0, brackets = 0
         var declared = Set<String>()
-        for (offset, line) in source.components(separatedBy: .newlines).enumerated() {
+        for (offset, line) in source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n").enumerated() {
             if pending.isEmpty { firstLine = offset + 1 }
-            let text = try stripComment(line, brackets: &brackets).trimmingCharacters(in: .whitespaces)
+            let error = CLIError("Invalid TOML at line \(firstLine)")
+            guard line.unicodeScalars.allSatisfy({ $0 == "\t" || ($0.value >= 32 && $0.value != 127) }) else { throw error }
+            let text = try stripComment(line, brackets: &brackets).trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             if text.isEmpty { continue }
             pending += (pending.isEmpty ? "" : " ") + text
-            let error = CLIError("Invalid TOML at line \(firstLine)")
             if brackets > 0, !pending.hasPrefix("[") { continue }
             guard brackets == 0 else { throw error }
             if pending.hasPrefix("[") {
@@ -64,8 +65,10 @@ enum TOMLConfigReader {
                 guard let equals = pending.firstIndex(of: "=") else { throw error }
                 let keys = try keyPath(String(pending[..<equals]))
                 let table = ([section].filter { !$0.isEmpty } + keys.dropLast()).joined(separator: ".")
+                var prefix = section
+                for part in keys.dropLast() { prefix += (prefix.isEmpty ? "" : ".") + part; declared.insert(prefix) }
                 let key = keys[keys.count - 1]
-                var parser = ValueParser(Array(pending[pending.index(after: equals)...]))
+                var parser = ValueParser(chars: Array(pending[pending.index(after: equals)...].unicodeScalars))
                 let value: JSONValue
                 do { value = try parser.read() } catch { throw error }
                 parser.whitespace()
@@ -76,6 +79,8 @@ enum TOMLConfigReader {
         }
         guard pending.isEmpty else { throw CLIError("Unterminated array at line \(firstLine)") }
         for name in config.tables.keys where name != "" {
+            let keys = name.components(separatedBy: ".")
+            if keys.count >= 2, ["profiles", "workers", "remotes", "vms"].contains(keys[0]), !CLIParser.validID(keys[1]) { throw CLIError("Invalid configured lane ID: \(keys[1])") }
             var prefix = ""
             for part in name.components(separatedBy: ".") {
                 guard config.tables[prefix]?[part] == nil else { throw CLIError("Conflicting TOML key/table: \(name)") }
@@ -110,7 +115,7 @@ enum TOMLConfigReader {
 
     private static func keyPath(_ text: String) throws -> [String] {
         let parts = text.components(separatedBy: ".").map { part in
-            let key = part.trimmingCharacters(in: .whitespaces)
+            let key = part.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
             if key.count > 2, key.first == key.last, key.first == "'" || key.first == "\"" { return String(key.dropFirst().dropLast()) }
             return key
         }
@@ -119,14 +124,14 @@ enum TOMLConfigReader {
     }
 
     private static func stripComment(_ line: String, brackets: inout Int) throws -> String {
-        var quote: Character?, escaped = false
-        for index in line.indices {
-            let char = line[index]
+        var quote: Unicode.Scalar?, escaped = false
+        for index in line.unicodeScalars.indices {
+            let char = line.unicodeScalars[index]
             if escaped { escaped = false; continue }
             if char == "\\", quote == "\"" { escaped = true; continue }
             if let current = quote { if char == current { quote = nil } }
             else if char == "\"" || char == "'" { quote = char }
-            else if char == "#" { return String(line[..<index]) }
+            else if char == "#" { return String(line.unicodeScalars[..<index]) }
             else if char == "[" { brackets += 1 }
             else if char == "]" { brackets -= 1; if brackets < 0 { throw CLIError("Unexpected closing bracket in TOML") } }
         }
@@ -136,10 +141,9 @@ enum TOMLConfigReader {
     private enum ParseError: Error { case invalid, incompleteArray }
 
     private struct ValueParser {
-        let chars: [Character]
+        let chars: [Unicode.Scalar]
         var index = 0
         var done: Bool { index == chars.count }
-        init(_ chars: [Character]) { self.chars = chars }
         mutating func whitespace() { while !done, chars[index] == " " || chars[index] == "\t" { index += 1 } }
         mutating func read(depth: Int = 0) throws -> JSONValue {
             whitespace()
@@ -156,22 +160,38 @@ enum TOMLConfigReader {
                 }
             }
             if char == "\"" || char == "'" {
-                index += 1; var escaped = false
+                index += 1; var value = String.UnicodeScalarView()
                 while !done {
                     let next = chars[index]; index += 1
-                    if escaped { escaped = false; continue }
-                    if next == "\\", char == "\"" { escaped = true; continue }
-                    if next == char {
-                        if char == "'" { return .string(String(chars[(start + 1)..<(index - 1)])) }
-                        let data = Data(String(chars[start..<index]).utf8)
-                        return .string(try JSONDecoder().decode(String.self, from: data))
+                    if next == char { return .string(String(value)) }
+                    if next != "\\" || char == "'" { value.append(next); continue }
+                    guard !done else { throw ParseError.invalid }; let escape = chars[index]; index += 1
+                    switch escape {
+                    case "\"", "\\": value.append(escape)
+                    case "b": value.append("\u{8}")
+                    case "t": value.append("\t")
+                    case "n": value.append("\n")
+                    case "f": value.append("\u{c}")
+                    case "r": value.append("\r")
+                    case "u", "U":
+                        let width = escape == "u" ? 4 : 8
+                        guard chars.count - index >= width else { throw ParseError.invalid }
+                        let digits = String(String.UnicodeScalarView(chars[index..<index + width]))
+                        guard digits.wholeMatch(of: /[0-9a-fA-F]+/) != nil, let code = UInt32(digits, radix: 16), let scalar = Unicode.Scalar(code) else { throw ParseError.invalid }; value.append(scalar); index += width
+                    default: throw ParseError.invalid
                     }
                 }
                 throw ParseError.invalid
             }
-            while !done, !chars[index].isWhitespace, ![",", "]"].contains(chars[index]) { index += 1 }
-            let atom = String(chars[start..<index]); if atom == "true" { return .bool(true) }; if atom == "false" { return .bool(false) }
-            guard atom.wholeMatch(of: /[+\-]?(0|[1-9](_?[0-9])*)/) != nil, let number = Int64(atom.replacingOccurrences(of: "_", with: "")) else { throw ParseError.invalid }; return .int(number)
+            while !done, ![" ", "\t", ",", "]"].contains(chars[index]) { index += 1 }
+            let atom = String(String.UnicodeScalarView(chars[start..<index])); if atom == "true" { return .bool(true) }; if atom == "false" { return .bool(false) }
+            let radix: Int
+            if atom.wholeMatch(of: /[+\-]?(0|[1-9](_?[0-9])*)/) != nil { radix = 10 }
+            else if atom.wholeMatch(of: /0x[0-9a-fA-F](_?[0-9a-fA-F])*/) != nil { radix = 16 }
+            else if atom.wholeMatch(of: /0o[0-7](_?[0-7])*/) != nil { radix = 8 }
+            else if atom.wholeMatch(of: /0b[01](_?[01])*/) != nil { radix = 2 }
+            else { throw ParseError.invalid }
+            guard let number = Int64(atom.dropFirst(radix == 10 ? 0 : 2).replacingOccurrences(of: "_", with: ""), radix: radix) else { throw ParseError.invalid }; return .int(number)
         }
     }
 }

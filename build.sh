@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
+unset CDPATH
 umask 022
 
-root=$(cd "$(dirname "$0")" && pwd -P)
+root=$(cd -- "$(dirname -- "$0")" && pwd -P)
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $# -le 2 ]] || fail 'Usage: ./build.sh [dev|release] [output_dir]'
 mode=${1:-dev}
@@ -79,7 +80,9 @@ sign_code --entitlements "$root/packaging/App.entitlements" "$app"
 /usr/bin/codesign --verify --strict --deep --all-architectures "$app"
 if [[ $mode == release ]]; then
   WITH_VM="$vm" "$root/scripts/v2/verify-release-code.sh" "$app"
-  [[ $(git -C "$root" rev-parse HEAD) == "$commit" && -z $(git -C "$root" status --porcelain --untracked-files=normal) ]] || fail 'Source changed during release build.'
+  end_commit=$(git -C "$root" rev-parse HEAD)
+  end_tree=$(git -C "$root" status --porcelain --untracked-files=normal)
+  [[ $end_commit == "$commit" && -z $end_tree ]] || fail 'Source changed during release build.'
 fi
 /usr/bin/python3 -IB "$audit" manifest "$app" "$arch" "$vm" "$commit" "$dirty" "$config" "$(xcrun swift --version)" > "$stage/manifest.json"
 rm -rf -- "$out/$name.app"

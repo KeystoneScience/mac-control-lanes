@@ -10,6 +10,7 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
         let frame: String, loader: String, url: String
     }
     let ledger: TabLedger, client: UUID
+    let isolatedWorker: Bool
     private let stop: @Sendable () async -> Void
     private var retired = false, released = Set<String>()
     private var revisions: [String: (Document?, UInt64)] = [:]
@@ -17,7 +18,8 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
     static let stale = MCLError(code: .staleRef, message: "The browser document or node is no longer current.")
     static let protected = MCLError(code: .privilegedFrameDenied, message: "A single ordinary frame could not be verified.")
 
-    init(ledger: TabLedger, client: UUID, stop: @escaping @Sendable () async -> Void) {
+    init(ledger: TabLedger, client: UUID, isolatedWorker: Bool = false, stop: @escaping @Sendable () async -> Void) {
+        self.isolatedWorker = isolatedWorker
         self.ledger = ledger; self.client = client; self.stop = stop
     }
 
@@ -113,9 +115,15 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
         }
         let timeout = ContinuousClock.now + .seconds(4)
         repeat {
-            let after = try await frame(tab.id)
+            let after: Document
+            do { after = try await frame(tab.id) }
+            catch let error as MCLError where error.code == .staleRef {
+                try await Task.sleep(for: .milliseconds(50)); continue
+            }
+            guard after.frame == before.frame else { throw Self.stale }
             if Self.web(after.url), after.loader != before.loader, committedLoader.map({ $0 == after.loader }) ?? true { return .committed }
             if after.loader == before.loader, after.url != before.url, after.url == destination { return .sameDocument }
+            if case .url = navigation, committedLoader == nil, after.url == destination, after.loader == before.loader { return .sameDocument }
             try await Task.sleep(for: .milliseconds(50))
         } while ContinuousClock.now < timeout
         return .timedOut

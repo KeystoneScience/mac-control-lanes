@@ -2,16 +2,27 @@ import CryptoKit
 import Darwin
 import Foundation
 import MCLContracts
+import Synchronization
 
 private func networkBytes<Integer: FixedWidthInteger>(_ value: Integer) -> Data {
     withUnsafeBytes(of: value.bigEndian) { Data($0) }
 }
 
 public final class VMStream: Sendable {
-    public let descriptor: Int32
+    private let descriptorBox: Mutex<Int32>
+    public var descriptor: Int32 { descriptorBox.withLock { $0 } }
+    private let onRelease: (@Sendable () -> Void)?
+    private let timeoutSeconds: Int
 
-    public init(taking descriptor: Int32, timeoutSeconds: Int = 10) throws {
+    public convenience init(taking descriptor: Int32, timeoutSeconds: Int = 10) throws {
+        try self.init(taking: descriptor, timeoutSeconds: timeoutSeconds, onRelease: nil)
+    }
+
+    init(taking descriptor: Int32, timeoutSeconds: Int = 10, onRelease: (@Sendable () -> Void)?) throws {
         guard descriptor >= 0 else { throw posixFailure("open socket") }
+        guard (0...Int(Int32.max) / 1000).contains(timeoutSeconds) else {
+            close(descriptor); throw posixFailure("invalid socket timeout", EINVAL)
+        }
         var enabled: Int32 = 1
         var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
@@ -20,19 +31,57 @@ public final class VMStream: Sendable {
               setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else {
             let error = posixFailure("configure socket"); close(descriptor); throw error
         }
-        self.descriptor = descriptor
+        self.descriptorBox = Mutex(descriptor)
+        self.onRelease = onRelease
+        self.timeoutSeconds = timeoutSeconds
     }
 
-    deinit { close(descriptor) }
-    public func invalidate() { shutdown(descriptor, SHUT_RDWR) }
+    public func closeNow() {
+        let fd = descriptorBox.withLock { current -> Int32 in
+            let previous = current
+            current = -1
+            return previous
+        }
+        if fd >= 0 {
+            Darwin.close(fd)
+            onRelease?()
+        }
+    }
 
-    private func readExactly(_ count: Int) throws -> Data {
+    deinit { closeNow() }
+    public func invalidate() {
+        let fd = descriptor
+        if fd >= 0 { shutdown(fd, SHUT_RDWR) }
+    }
+
+    private var deadline: UInt64? { timeoutSeconds == 0 ? nil : DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds) * 1_000_000_000 }
+
+    private func remaining(_ deadline: UInt64?) throws -> Int32 {
+        guard let deadline else { return -1 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now < deadline else { throw posixFailure("socket frame timed out", ETIMEDOUT) }
+        return Int32(clamping: (deadline - now + 999_999) / 1_000_000)
+    }
+
+    private func wait(for events: Int16, until deadline: UInt64?) throws {
+        var item = pollfd(fd: descriptor, events: events, revents: 0)
+        while true {
+            let ready = poll(&item, 1, try remaining(deadline))
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { throw posixFailure("wait for socket", ready == 0 ? ETIMEDOUT : errno) }
+            return
+        }
+    }
+
+    private func readExactly(_ count: Int, until deadline: UInt64?) throws -> Data {
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { buffer in
             var offset = 0
             while offset < count {
-                let received = recv(descriptor, buffer.baseAddress!.advanced(by: offset), count - offset, 0)
+                _ = try remaining(deadline)
+                let received = recv(descriptor, buffer.baseAddress!.advanced(by: offset), count - offset, MSG_DONTWAIT)
                 if received < 0 && errno == EINTR { continue }
+                if received < 0 && errno == EAGAIN { try wait(for: Int16(POLLIN), until: deadline); continue }
                 guard received > 0 else { throw posixFailure("receive frame", received == 0 ? ECONNRESET : errno) }
                 offset += received
             }
@@ -41,30 +90,39 @@ public final class VMStream: Sendable {
     }
 
     public func readPacket(limit: Int) throws -> Data {
-        let header = try readExactly(4)
+        let deadline = deadline
+        let header = try readExactly(4, until: deadline)
         let count = header.reduce(0) { ($0 << 8) | Int($1) }
-        guard count > 0, count <= limit else { throw MCLError(code: .invalidRequest, message: "Invalid frame length") }
-        return try readExactly(count)
+        guard count > 0, count <= min(limit, VsockAuthChannel.maxMessageBytes + 16) else { throw MCLError(code: .invalidRequest, message: "Invalid frame length") }
+        return try readExactly(count, until: deadline)
     }
 
     public func writePacket(_ data: Data, limit: Int) throws {
-        guard !data.isEmpty, data.count <= limit, let length = UInt32(exactly: data.count) else {
+        guard !data.isEmpty, data.count <= min(limit, VsockAuthChannel.maxMessageBytes + 16), let length = UInt32(exactly: data.count) else {
             throw MCLError(code: .invalidRequest, message: "Invalid frame length")
         }
-        let packet = networkBytes(length) + data
+        let packet = networkBytes(length) + data, deadline = deadline
         try packet.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count {
-                let sent = send(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, 0)
+                _ = try remaining(deadline)
+                let sent = send(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, MSG_DONTWAIT)
                 if sent < 0 && errno == EINTR { continue }
-                guard sent > 0 else { throw posixFailure("send frame") }
+                if sent < 0 && errno == EAGAIN { try wait(for: Int16(POLLOUT), until: deadline); continue }
+                guard sent > 0 else { throw posixFailure("send frame", sent == 0 ? EPIPE : errno) }
                 offset += sent
             }
         }
     }
 }
 
-public enum VsockPeerRole: String, Sendable { case host, guest }
+public enum VsockPeerRole: String, Sendable {
+    case host, guest
+
+    func nonce(sequence: UInt64) throws -> ChaChaPoly.Nonce {
+        try ChaChaPoly.Nonce(data: networkBytes(UInt32(self == .host ? 0 : 1)) + networkBytes(sequence))
+    }
+}
 
 public final class VsockAuthChannel: Sendable {
     public static let maxMessageBytes = 2 * 1024 * 1024
@@ -72,27 +130,31 @@ public final class VsockAuthChannel: Sendable {
     private let outgoing: Direction
     private let incoming: Direction
 
-    private final class Direction: @unchecked Sendable {
+    final class Direction: @unchecked Sendable {
         let key: SymmetricKey
+        let sender: VsockPeerRole
         private let lock = NSLock()
-        private var sequence: UInt64 = 0
+        private var sequence: UInt64
 
-        init(_ key: SymmetricKey) { self.key = key }
+        init(_ key: SymmetricKey, sender: VsockPeerRole, sequence: UInt64 = 0) {
+            self.key = key; self.sender = sender; self.sequence = sequence
+        }
 
         func next<Result>(_ body: (ChaChaPoly.Nonce, Data) throws -> Result) throws -> Result {
             try lock.withLock {
                 guard sequence < UInt64.max else { throw MCLError(code: .unauthorized, message: "Session expired") }
-                let counter = networkBytes(sequence)
+                let counter = networkBytes(sequence), nonce = try sender.nonce(sequence: sequence)
                 sequence += 1
-                return try body(ChaChaPoly.Nonce(data: Data(repeating: 0, count: 4) + counter), counter)
+                do { return try body(nonce, counter) }
+                catch { sequence = .max; throw error }
             }
         }
     }
 
-    private init(stream: VMStream, send: SymmetricKey, receive: SymmetricKey) {
+    private init(stream: VMStream, role: VsockPeerRole, send: SymmetricKey, receive: SymmetricKey) {
         self.stream = stream
-        outgoing = Direction(send)
-        incoming = Direction(receive)
+        outgoing = Direction(send, sender: role)
+        incoming = Direction(receive, sender: role == .host ? .guest : .host)
     }
 
     public static func authenticate(stream: VMStream, role: VsockPeerRole, laneID: String,
@@ -113,7 +175,7 @@ public final class VsockAuthChannel: Sendable {
                 try stream.writePacket(local, limit: 32)
             }
             let shared = try ephemeral.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: remote))
-            let transcript = Data("mcl-vsock/1\0\(laneID)\0".utf8) + (isHost ? own + peer + local + remote : peer + own + remote + local)
+            let transcript = Data("mcl-vsock/2\0\(laneID)\0".utf8) + (isHost ? own + peer + local + remote : peer + own + remote + local)
             let hostProof = Data("host\0".utf8) + transcript
             let guestProof = Data("guest\0".utf8) + transcript
             func verify(_ message: Data) throws {
@@ -133,7 +195,7 @@ public final class VsockAuthChannel: Sendable {
             func key(_ label: String) -> SymmetricKey {
                 shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: Data(label.utf8), outputByteCount: 32)
             }
-            let channel = VsockAuthChannel(stream: stream, send: key(isHost ? "h2g" : "g2h"), receive: key(isHost ? "g2h" : "h2g"))
+            let channel = VsockAuthChannel(stream: stream, role: role, send: key(isHost ? "h2g" : "g2h"), receive: key(isHost ? "g2h" : "h2g"))
             let confirmation = Data("authenticated".utf8)
             if isHost {
                 guard try channel.open() == confirmation else { throw MCLError(code: .unauthorized, message: "Missing key confirmation") }

@@ -68,11 +68,12 @@ actor ScenarioFixture {
             case "browser_close", "browser_tabs":
                 guard command.name == "browser_close" || command.args["action"] == .string("list") else { throw fixtureError("Unsupported tab action", .unsupported) }
                 let fields = try backing.tabs(session: session, closing: command.name == "browser_close")
-                return .text(command.name == "browser_close" ? "Disconnected" : "Tabs", structured: .object(fields))
+                return MCPCallResult(content: [], structuredContent: .object(fields))
             default: throw fixtureError("Not implemented by this fixture", .unsupported)
             }
         } catch let refusal as MCLError {
-            return .text(refusal.message, isError: true, structured: .object(["error": .string(refusal.code.rawValue),
+            let guidance: [MCPContentBlock] = refusal.code == .foregroundDisallowed ? [] : [.text(refusal.message)]
+            return MCPCallResult(content: guidance, isError: true, structuredContent: .object(["error": .string(refusal.code.rawValue),
                 "outcome": .string(ActionOutcome.refusedBeforeDispatch.rawValue), "retryable": .bool(refusal.retryable), "dispatchCount": .int(0)]))
         }
     }
@@ -121,6 +122,10 @@ actor ScenarioFixture {
         if view.mode == "full", let newline = text.firstIndex(of: "\n") {
             let prefix = "\(context.laneID) \(backing.revision)"
             if text[..<newline] == prefix || text[..<newline] == prefix + " full" { text.removeSubrange(...newline) }
+        }
+        if view.mode == "full", let first = nodes.first, text.hasPrefix(first.ref + " "),
+           (nodes.count == 1 && facts["field"] == .string(first.ref)) || facts["parent"] == .string(first.ref) {
+            text.removeFirst(first.ref.count + 1)
         }
         return .text(text, structured: .object(facts))
     }
@@ -196,7 +201,7 @@ actor ScenarioFixture {
         }
         try next.advance(); backing = next
         let view = try await project(seen.scope, since: seen.receipt, context: context, session: session)
-        var facts: FixtureFields = ["revision": .string(backing.revision), "outcome": .string(ActionOutcome.verifiedEffect.rawValue), "effectCount": .int(Int64(count))]
+        var facts: FixtureFields = ["outcome": .string(ActionOutcome.verifiedEffect.rawValue), "effectCount": .int(Int64(count))]
         let steps = args["steps"]?.arrayValue ?? [args["steps"] ?? .null]
         let step = steps.first
         let echoedWrite = steps.count == 1 && step?["op"] == .string("set_value") && delta.count == 1 &&
@@ -213,7 +218,15 @@ actor ScenarioFixture {
             facts["saveCount"] = next.backend["saveCount"]
             if facts["delta"] == nil { facts["status"] = delta["status"] ?? delta["save-status"] }
         }
-        return .text(command.diff && (selectionChanged || view.mode == "reset") ? view.compactText : "Applied", structured: .object(facts))
+        var content: [MCPContentBlock] = []
+        if command.diff && (selectionChanged || view.mode == "reset") {
+            var text = view.compactText
+            let header = "\(context.laneID) \(base)>\(backing.revision)\n"
+            if view.mode == "diff", args["receipt"] == .string(base), text.hasPrefix(header) { text.removeFirst(header.count) }
+            content.append(.text(text))
+        }
+        if command.name == "act" || facts["baseRevision"] != nil || !content.isEmpty { facts["revision"] = .string(backing.revision) }
+        return MCPCallResult(content: content, structuredContent: .object(facts))
     }
 
     private func image(_ command: ScenarioCommand, session: String) async throws -> MCPCallResult {
@@ -232,7 +245,7 @@ actor ScenarioFixture {
         var facts: FixtureFields = ["revision": .string(backing.revision), "imageID": .string(delivered.imageID), "sha256": .string(delivered.sha256),
             "width": .int(Int64(delivered.width)), "height": .int(Int64(delivered.height)), "sameImage": .bool(delivered.sameImage)]
         facts["cropOrigin"] = try rect.map(WireJSON.value)
-        var content: [MCPContentBlock] = [.text(delivered.sameImage ? "Unchanged" : "Image")]
+        var content: [MCPContentBlock] = []
         if let data = delivered.dataBase64 { content.append(.image(dataBase64: data, mimeType: delivered.mimeType)) }
         return MCPCallResult(content: content, structuredContent: .object(facts))
     }

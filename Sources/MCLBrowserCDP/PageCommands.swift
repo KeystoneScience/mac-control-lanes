@@ -30,6 +30,7 @@ extension CDPPolicyGuard {
             let allowed = method == "DOM.describeNode" ? ["backendNodeId", "depth", "pierce"] : ["backendNodeId"]
             guard Set(fields.keys).isSubset(of: allowed), positiveID(fields["backendNodeId"]),
                   fields["depth"].map({ $0 == .int(0) }) ?? true, fields["pierce"].map({ $0 == .bool(false) }) ?? true else { throw invalid }
+            if method == "DOM.describeNode" { fields["depth"] = .int(0); fields["pierce"] = .bool(false) }
             return
         }
         switch method {
@@ -42,14 +43,20 @@ extension CDPPolicyGuard {
         case "Page.navigateToHistoryEntry":
             guard Set(fields.keys) == ["entryId"], positiveID(fields["entryId"]) else { throw invalid }
         case "Page.captureScreenshot":
-            guard Set(fields.keys).isSubset(of: ["format", "fromSurface", "captureBeyondViewport", "clip"]),
-                  fields["format"].map({ $0 == .string("png") }) ?? true,
+            let format = fields["format"] ?? .string("png")
+            guard Set(fields.keys).isSubset(of: ["format", "quality", "fromSurface", "captureBeyondViewport", "clip"]),
+                  format == .string("png") || format == .string("jpeg"),
                   fields["fromSurface"].map({ $0 == .bool(true) }) ?? true,
                   fields["captureBeyondViewport"].map({ $0 == .bool(false) }) ?? true else { throw invalid }
+            if let quality = fields["quality"] {
+                guard format == .string("jpeg"), case let .int(value) = quality, (1...100).contains(value) else { throw invalid }
+            }
             if let clip = fields["clip"] {
                 guard let rect = clip.objectValue, Set(rect.keys) == ["x", "y", "width", "height", "scale"],
-                      coordinate(rect["x"]), coordinate(rect["y"]), coordinate(rect["width"], positive: true),
-                      coordinate(rect["height"], positive: true), rect["scale"]?.doubleValue == 1 else { throw invalid }
+                      coordinate(rect["x"]), coordinate(rect["y"]), let width = rect["width"]?.doubleValue, let height = rect["height"]?.doubleValue,
+                      width > 0, height > 0, width <= 16_384, height <= 16_384,
+                      let scale = rect["scale"]?.doubleValue, scale > 0, scale <= 1,
+                      width * height * scale * scale <= 16_777_216 else { throw invalid }
             }
             fields["captureBeyondViewport"] = .bool(false)
         case "Input.dispatchMouseEvent":
@@ -101,8 +108,8 @@ extension CDPPolicyGuard {
         return (1...Int64(Int32.max)).contains(number)
     }
 
-    private static func coordinate(_ value: JSONValue?, positive: Bool = false) -> Bool {
+    private static func coordinate(_ value: JSONValue?) -> Bool {
         guard let value = value?.doubleValue else { return false }
-        return (0...1_000_000).contains(value) && (!positive || value > 0)
+        return (0...1_000_000).contains(value)
     }
 }

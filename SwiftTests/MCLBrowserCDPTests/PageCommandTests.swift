@@ -7,6 +7,46 @@ import MCLContracts
     private let root = URL(fileURLWithPath: "/offline")
     private let pageURL = "https://example.test/"
 
+    @Test func jpegOverviewAndNativeDetailValidateFormatQualityAndScale() async throws {
+        let wire = FakeCDP(), ledger = TabLedger(root: root, transport: wire, initialTargetIDs: [])
+        let owner = try await ledger.openSession(profileBinding: "Default", browserContextID: "ctx")
+        let tab = try await ledger.record(target("page"), attachment: "attached", as: .created, clientID: owner)
+        await wire.reply("Page.getFrameTree", .success(tree()))
+        func capture(_ fields: CDPFields) async throws { _ = try await ledger.send(clientID: owner, tabHandle: tab.tabHandle, method: "Page.captureScreenshot", params: fields) }
+        func clip(_ scale: JSONValue) -> JSONValue { .object(["x": .int(0), "y": .int(0), "width": .int(1280), "height": .int(720), "scale": scale]) }
+        try await capture(["format": .string("jpeg"), "quality": .int(72), "fromSurface": .bool(true), "clip": clip(.double(0.5))])
+        try await capture(["format": .string("png"), "clip": clip(.int(1))])
+        for invalid: CDPFields in [["format": .string("webp")], ["format": .string("png"), "quality": .int(72)], ["quality": .int(72)],
+                                   ["format": .string("jpeg"), "quality": .int(0)], ["format": .string("jpeg"), "quality": .int(101)],
+                                   ["format": .string("jpeg"), "quality": .double(72.5)], ["clip": clip(.double(-0.1))], ["clip": clip(.int(0))],
+                                   ["clip": clip(.double(1.01))], ["format": .string("jpeg"), "captureBeyondViewport": .bool(true)], ["fromSurface": .bool(false)]] {
+            await expectCode(.invalidRequest) { try await capture(invalid) }
+        }
+        let screenshots = await wire.calls.filter { $0.method == "Page.captureScreenshot" }
+        #expect(screenshots.count == 2 && screenshots.allSatisfy { $0.session == "attached" && $0.params["captureBeyondViewport"] == .bool(false) })
+        #expect(screenshots.first?.params["quality"] == .int(72) && screenshots.first?.params["clip"] == clip(.double(0.5)))
+    }
+
+    @Test func domWitnessCannotSurviveFrameChurnAndScreenshotClipIsBounded() async throws {
+        let wire = FakeCDP(), ledger = TabLedger(root: root, transport: wire, initialTargetIDs: [])
+        let owner = try await ledger.openSession(profileBinding: "Default", browserContextID: "ctx")
+        let page = try await ledger.record(target("page"), attachment: "attached", as: .created, clientID: owner)
+        let node: CDPFields = ["backendNodeId": .int(42)]
+        await wire.reply("Page.getFrameTree", .success(tree()))
+        await wire.reply("Accessibility.getFullAXTree", .success(["nodes": .array([.object(["backendDOMNodeId": .int(42)])])]))
+        await wire.reply("DOM.describeNode", .success(["node": .object(node)]))
+        _ = try await ledger.send(clientID: owner, tabHandle: page.tabHandle, method: "Accessibility.getFullAXTree")
+        _ = try await ledger.send(clientID: owner, tabHandle: page.tabHandle, method: "DOM.describeNode", params: node)
+        let call = try #require(await wire.calls.first { $0.method == "DOM.describeNode" })
+        #expect(call.params["depth"] == .int(0) && call.params["pierce"] == .bool(false))
+        _ = await ledger.route(CDPEvent("Page.frameAttached", ["frameId": .string("iframe")], sessionId: "attached"))
+        _ = await ledger.route(CDPEvent("Page.frameDetached", ["frameId": .string("iframe"), "reason": .string("remove")], sessionId: "attached"))
+        await expectCode(.staleRef) { _ = try await ledger.send(clientID: owner, tabHandle: page.tabHandle, method: "DOM.focus", params: node) }
+        let clip: CDPFields = ["x": .int(0), "y": .int(0), "width": .int(16384), "height": .int(16384), "scale": .int(1)]
+        await expectCode(.invalidRequest) { _ = try await ledger.send(clientID: owner, tabHandle: page.tabHandle, method: "Page.captureScreenshot", params: ["clip": .object(clip)]) }
+        #expect(await wire.calls.allSatisfy { !["DOM.focus", "Page.captureScreenshot"].contains($0.method) })
+    }
+
     private func tree(child: Bool = false, url: String = "https://example.test/") -> CDPFields {
         var tree: CDPFields = ["frame": .object(["id": .string("page"), "loaderId": .string("loader"), "url": .string(url), "securityOrigin": .string("https://example.test")])]
         if child { tree["childFrames"] = .array([.object(["frame": .object(["url": .string("chrome-extension://hidden/")])])]) }

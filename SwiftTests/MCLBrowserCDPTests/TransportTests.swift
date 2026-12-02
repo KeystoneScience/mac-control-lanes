@@ -21,16 +21,67 @@ private actor FrameQueue {
 private final class MemoryWire: CDPWire {
     let writes = LockedList<URLSessionCDPTransport.Packet>(), count = Counter(), pings = Counter()
     let frames = FrameQueue()
+    let replies = LockedList<@Sendable (Bool) -> Void>()
+    private let afterWrite: @Sendable (String?) async throws -> Void
+    init(afterWrite: @escaping @Sendable (String?) async throws -> Void = { _ in }) { self.afterWrite = afterWrite }
     func send(_ data: Data) async throws {
-        writes.append(try JSONDecoder().decode(URLSessionCDPTransport.Packet.self, from: data)); await count.increment()
+        let packet = try JSONDecoder().decode(URLSessionCDPTransport.Packet.self, from: data)
+        writes.append(packet); await count.increment(); try await afterWrite(packet.method)
     }
     func receive() async throws -> Data { try await frames.receive() }
-    func ping(_ reply: @escaping @Sendable (Bool) -> Void) { Task { await pings.increment() } }
+    func ping(_ reply: @escaping @Sendable (Bool) -> Void) { replies.append(reply); Task { await pings.increment() } }
     func cancel() { Task { await frames.finish() } }
     func put(_ packet: URLSessionCDPTransport.Packet) async throws { await frames.put(try JSONEncoder().encode(packet)) }
 }
 
 @Suite struct TransportTests {
+    @Test func productionSocketAndDecoderAcceptMultiMiBMessages() async throws {
+        let temp = try Scratch(), socket = WebSocketWire(endpoint: try temp.discovery().endpoint)
+        #expect(socket.socket.state == .suspended)
+        #expect(socket.socket.maximumMessageSize == 16 * 1024 * 1024)
+        socket.cancel()
+        let wire = MemoryWire(), transport = URLSessionCDPTransport(wire: wire)
+        let request = Task { try await transport.send("Page.captureScreenshot", sessionId: "page") }
+        await wire.count.wait(for: 1)
+        let size = 9 * 1024 * 1024
+        try await wire.put(.init(id: wire.writes.values.first?.id, sessionId: "page", result: ["data": .string(String(repeating: "A", count: size))]))
+        #expect(try await request.value["data"]?.stringValue?.utf8.count == size)
+        await transport.shutdown()
+    }
+
+    @Test func disconnectDrainsAllWaitersAndIgnoresLateTimeoutPongAndShutdown() async throws {
+        let wire = MemoryWire(), timers = TestTimers(), transport = URLSessionCDPTransport(wire: wire, sleep: timers.sleep)
+        let requests = (0..<12).map { number in Task { try await transport.send("Read", sessionId: "page-\(number)") } }
+        await wire.count.wait(for: 12); await timers.rpc.wait(for: 12)
+        await transport.startHeartbeat(); await timers.callers.wait(for: 1); await timers.fire(.seconds(25)); await wire.pings.wait(for: 1)
+        await wire.frames.finish()
+        for request in requests { await expectCode(.outcomeUnknown) { _ = try await request.value }; request.cancel() }
+        await transport.shutdown(); wire.replies.values.first?(false); await timers.fire(.seconds(15)); await timers.fire(.seconds(25))
+        await expectCode(.brokerUnavailable) { _ = try await transport.send("Next") }
+        var events = transport.events.makeAsyncIterator()
+        #expect(await events.next() == nil)
+        #expect(wire.writes.values.count == 12 && wire.replies.values.count == 1)
+    }
+
+    @Test func cancelledWriterCannotPoisonAnUnrelatedPendingRequest() async throws {
+        let failed = Counter()
+        let wire = MemoryWire { method in
+            if method == "Cancelled" {
+                do { try await Task.sleep(for: .seconds(60)) } catch { await failed.increment(); throw error }
+            }
+        }
+        let transport = URLSessionCDPTransport(wire: wire)
+        let cancelled = Task { try await transport.send("Cancelled") }
+        await wire.count.wait(for: 1)
+        let live = Task { try await transport.send("Survivor") }; await wire.count.wait(for: 2)
+        cancelled.cancel(); await expectCode(.outcomeUnknown) { _ = try await cancelled.value }
+        await failed.wait(for: 1)
+        let survivor = try #require(wire.writes.values.first { $0.method == "Survivor" }?.id)
+        try await wire.put(.init(id: survivor, result: ["ok": .bool(true)]))
+        #expect(try await live.value == ["ok": .bool(true)])
+        await transport.shutdown()
+    }
+
     @Test func multiplexesOutOfOrderRepliesAndEvents() async throws {
         let wire = MemoryWire(), transport = URLSessionCDPTransport(wire: wire)
         let first = Task { try await transport.send("First", sessionId: "A") }

@@ -8,10 +8,10 @@ import unittest
 
 from catalog import catalog_metrics, load_frozen, normalize_catalog
 from mcp_stdio import FixtureMCP
-from run_bench import BASELINE_DIR, compare_catalog, load_budgets, main, read_json
+from run_bench import BASELINE_DIR, aggregate_report, compare_catalog, load_budgets, main, read_json
 from scenario_format import prepare_scenario
 from tokenizer import canonical_json, measure, self_test
-from transcript import replay_scenario
+from transcript import efficiency_gates, replay_scenario
 
 
 FROZEN = {
@@ -224,6 +224,55 @@ class BenchmarkTests(unittest.TestCase):
         duplicate = replay_scenario(script, "desktop", self.desktop, CATALOG, self.budgets)
         self.assertFalse(duplicate["gates"]["image_dedup"])
         self.assertFalse(duplicate["gates"]["v2_oracle"])
+
+    def test_recorded_baseline_checks_turns_never_invents_state(self):
+        document, _ = suite_scenario()
+        document["oracle"]["v1"] = [{"path": "/turns/t2/imageBlockCount", "equals": 0}]
+        path = self.directory / "suite.json"
+        def run():
+            return replay_scenario(prepare_scenario(document, "desktop", path), "desktop", self.desktop, None, self.budgets, self.fake_lanesctl())
+        row = run()
+        self.assertTrue(row["gates"]["v1_oracle"])
+        self.assertEqual(row["v1_source"], "recorded_baseline")
+        self.assertFalse(any("independent_evidence" in c for c in row["v1"]["oracle"]))
+        document["oracle"]["v1"][0]["equals"] = 1
+        document["oracle"]["shared"][0]["equals"] = 2
+        row = run()
+        self.assertFalse(row["gates"]["v1_oracle"])
+        self.assertFalse(row["gates"]["v2_oracle"])
+
+    def test_class_thresholds_including_one_token_regression(self):
+        def turn(cold, warm, decisions):
+            return {"cold": {"o200k_base": cold}, "warm": {"o200k_base": warm}, "decision_round_trips": decisions}
+        def gates(name, cold, warm, decisions):
+            return efficiency_gates(turn(1000, 100, 2), turn(cold, warm, decisions), "o200k_base", self.budgets["classes"][name])
+        for name, cold, warm, decisions, failing in (
+            ("batchable", 900, 50, 1, set()), ("batchable", 900, 51, 2, {"warm_token_reduction", "decision_round_trips"}),
+            ("large_lookup", 250, 100, 2, set()), ("large_lookup", 251, 101, 2, {"cold_token_reduction", "warm_token_reduction"}),
+            ("safety_recovery_isolation", 250, 101, 2, set()), ("safety_recovery_isolation", 251, 101, 2, {"cold_token_reduction"}),
+        ):
+            with self.subTest(name=name, warm=warm, cold=cold):
+                self.assertEqual({k for k, v in gates(name, cold, warm, decisions).items() if not v}, failing)
+
+    def test_aggregate_rejects_single_token_missing_case_and_recorded_pass(self):
+        def metric(value): return {"o200k_base": value}
+        row = {"v1": {"cold": metric(100), "warm": metric(100)}, "v2": {"cold": metric(15), "warm": metric(20),
+               "oracle": [{"passed": True}], "duplicate_images": 0}, "gates": {"live_v2_state": True}}
+        tasks = {name: copy.deepcopy(row) for name in self.budgets["scenarios"]}
+        catalog = {name: {"v1": metric(100), "v2": metric(10)} for name in FROZEN}
+        def gate(): return aggregate_report({"catalog": catalog, "tasks": tasks}, self.budgets, True)
+        self.assertTrue(gate()["passed"])
+        changed = next(iter(tasks.values()))
+        for temp in ("cold", "warm"): changed["v2"][temp]["o200k_base"] += 1
+        catalog["chrome"]["v2"]["o200k_base"] += 1
+        changed["gates"]["live_v2_state"] = False
+        changed["v2"]["duplicate_images"] = 1
+        self.assertEqual({k for k, v in gate()["gates"].items() if not v}, {"cold", "warm", "combined_catalog", "live_v2_oracle", "image_dedup"})
+        changed["gates"]["live_v2_state"] = True
+        changed["v2"]["oracle"][0]["passed"] = False
+        self.assertFalse(gate()["gates"]["live_v2_oracle"])
+        tasks.popitem()
+        self.assertFalse(gate()["gates"]["scenario_inventory"])
 
     def test_all_writes_reproducible_report_and_reports_missing_scenarios(self):
         exported = self.json_file("export.json", {lane: CATALOG for lane in FROZEN})

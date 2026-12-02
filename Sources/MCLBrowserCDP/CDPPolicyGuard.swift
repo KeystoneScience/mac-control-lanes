@@ -74,8 +74,4 @@ public enum CDPPolicyGuard {
         return Command(method: method, params: fields)
     }
 
-    static func quarantine(child: String, parent: String, paused: Bool, transport: any CDPTransportProtocol) async {
-        if paused { _ = try? await transport.send("Runtime.runIfWaitingForDebugger", params: [:], sessionId: child) }
-        _ = try? await transport.send("Target.detachFromTarget", params: ["sessionId": .string(child)], sessionId: parent)
-    }
 }

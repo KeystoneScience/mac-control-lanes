@@ -8,6 +8,84 @@ import MCLContracts
         -> PreparedInput
 }
 
+struct WindowGeometryEdit {
+    let old: CGRect, desired: CGRect
+    init(_ fields: InputArguments, old: CGRect) throws {
+        try fields.keysOnly("x", "y", "width", "height")
+        guard !fields.isEmpty, [old.origin.x, old.origin.y, old.size.width, old.size.height].allSatisfy(\.isFinite),
+            old.size.width > 0, old.size.height > 0
+        else { throw failure(.invalidRequest) }
+        for key in fields.keys {
+            _ = try fields.integer(
+                key, range: (["width", "height"].contains(key) ? 1 : Int(Int32.min))...Int(Int32.max), default: 0)
+        }
+        self.old = old
+        desired = CGRect(
+            x: fields["x"]?.doubleValue ?? old.origin.x, y: fields["y"]?.doubleValue ?? old.origin.y,
+            width: fields["width"]?.doubleValue ?? old.width, height: fields["height"]?.doubleValue ?? old.height)
+    }
+
+    @MainActor func plan(
+        check: @escaping PreparedInput.Check, bounds: @escaping @MainActor @Sendable () throws -> CGRect?,
+        move: @escaping @MainActor @Sendable (CGPoint) throws -> Void,
+        resize: @escaping @MainActor @Sendable (CGSize) throws -> Void
+    ) -> PreparedInput {
+        let gate: PreparedInput.Check = {
+            try check()
+            guard try bounds() == old else { throw failure(.staleRef) }
+        }
+        return PreparedInput(check: gate) { fence in
+            if desired.origin != old.origin { try move(desired.origin) }
+            if desired.size != old.size {
+                if desired.origin != old.origin {
+                    guard
+                        try await settledInput(
+                            fence,
+                            matches: {
+                                try check()
+                                guard let current = try bounds(), current.size == old.size else {
+                                    throw failure(.staleRef)
+                                }
+                                return current.origin == desired.origin
+                            })
+                    else { return InputEffect(false) }
+                }
+                try check()
+                guard try bounds() == CGRect(origin: desired.origin, size: old.size) else { throw failure(.staleRef) }
+                try fence.check()
+                try resize(desired.size)
+            }
+            return try await InputEffect(
+                settledInput(fence) {
+                    try check(); return try bounds() == desired
+                })
+        }
+    }
+}
+
+@MainActor func clipboardWritePlan(
+    text: String, check: @escaping PreparedInput.Check,
+    changeCount: @escaping @MainActor @Sendable () -> Int, clear: @escaping @MainActor @Sendable () -> Int,
+    set: @escaping @MainActor @Sendable (String) -> Bool, read: @escaping @MainActor @Sendable () -> String?
+) -> PreparedInput {
+    let original = changeCount()
+    return PreparedInput(check: {
+        try check()
+        guard changeCount() == original else { throw failure(.busy, "human_intervention") }
+    }) { fence in
+        let version = clear()
+        try check()
+        try fence.check()
+        guard changeCount() == version else { throw failure(.busy, "human_intervention") }
+        guard set(text) else { return InputEffect(false) }
+        let written = changeCount()
+        try check()
+        try fence.check()
+        let matches = read()?.utf16.elementsEqual(text.utf16) == true
+        return InputEffect(matches && changeCount() == written)
+    }
+}
+
 extension LiveMacOSInputDriver {
     func protected(_ bundle: String) throws {
         if router.isProtectedSurface(bundleID: bundle, role: nil, subrole: nil, windowTitle: nil) {
@@ -132,18 +210,13 @@ extension LiveMacOSInputDriver {
         case "clipboard.write":
             guard context.allowClipboard, context.allowForeground else { throw failure(.permissionDenied) }
             let text = try args.string("text", empty: true, max: 16384)
-            return .init(check: check) { fence in
-                let board = NSPasteboard.general
-                board.clearContents()
-                try fence.check()
-                try check()
-                let accepted = board.setString(text, forType: .string)
-                guard accepted, #available(macOS 15.4, *), board.accessBehavior == .alwaysAllow else {
-                    return InputEffect(false)
-                }
-                try fence.check()
-                try check()
-                return InputEffect(board.string(forType: .string)?.utf16.elementsEqual(text.utf16) == true)
+            let board = NSPasteboard.general
+            return clipboardWritePlan(
+                text: text, check: check, changeCount: { board.changeCount },
+                clear: { board.clearContents() }, set: { board.setString($0, forType: .string) }
+            ) {
+                guard #available(macOS 15.4, *), board.accessBehavior == .alwaysAllow else { return nil }
+                return board.string(forType: .string)
             }
         case "app.launch":
             let bundle = try args.string("app")
@@ -176,9 +249,12 @@ extension LiveMacOSInputDriver {
             guard let proc = target.process, let app = NSRunningApplication(processIdentifier: proc.pid) else {
                 throw failure(.staleRef)
             }
-            return .init(check: check) { _ in
-                _ = app.terminate()
-                return InputEffect(app.isTerminated)
+            return .init(check: check) { fence in
+                guard app.terminate() else { return InputEffect(false) }
+                return try await InputEffect(
+                    settledInput(fence) {
+                        try self.sessionCheck(context: context); return app.isTerminated
+                    })
             }
         default: break
         }
@@ -219,73 +295,71 @@ extension LiveMacOSInputDriver {
                 guard NSRunningApplication(processIdentifier: proc.pid)?.activate(options: []) == true else {
                     throw failure(.outcomeUnknown)
                 }
-                try fence.check()
-                try focused()
-                return InputEffect(
-                    NSWorkspace.shared.frontmostApplication?.processIdentifier == proc.pid,
-                    interference: .expectedForeground)
+                return try await InputEffect(
+                    settledInput(fence) {
+                        try focused()
+                        return NSWorkspace.shared.frontmostApplication?.processIdentifier == proc.pid
+                    }, interference: .expectedForeground)
             }
         case "window.minimize", "window.restore":
             let desired = operation == "window.minimize"
             guard try canSet(win.ax, kAXMinimizedAttribute) else { throw failure(.unsupported) }
-            return .init(check: gate) { _ in
+            return .init(check: gate) { fence in
                 try self.write(win.ax, kAXMinimizedAttribute, NSNumber(value: desired))
-                try gate()
-                return InputEffect(self.read(win.ax, kAXMinimizedAttribute) as? Bool == desired)
+                return try await InputEffect(
+                    settledInput(fence) {
+                        try gate()
+                        return self.read(win.ax, kAXMinimizedAttribute) as? Bool == desired
+                    })
             }
         case "window.close", "window.zoom":
             let attr = operation == "window.close" ? kAXCloseButtonAttribute : kAXZoomButtonAttribute
-            guard let button = element(win.ax, attr), try advertises(button, kAXPressAction) else {
-                throw failure(.unsupported)
-            }
+            guard let button = element(win.ax, attr) else { throw failure(.unsupported) }
             let original = try row(target).flatMap(bounds)
-            return .init(check: {
+            guard
+                let plan = try advertisedAction(
+                    check: {
                 try gate()
-                guard let current = self.element(win.ax, attr), CFEqual(current, button),
-                    self.read(button, kAXEnabledAttribute) as? Bool == true
-                else { throw failure(.staleRef) }
-            }) { _ in
+                        guard let current = self.element(win.ax, attr), CFEqual(current, button) else {
+                            throw failure(.staleRef)
+                        }
+                    }, enabled: { self.read(button, kAXEnabledAttribute) as? Bool == true },
+                    advertised: { try self.advertises(button, kAXPressAction) },
+                    perform: {
                 guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else {
                     throw failure(.outcomeUnknown)
                 }
-                try self.sessionCheck(context: context)
-                let row = try self.row(target)
-                if operation == "window.close" { return InputEffect(row == nil) }
+                    },
+                    witness: {
+                        let row = try self.windowEvidence(target.handle, context: context).1
+                        if operation == "window.close" { return row == nil }
                 try gate()
-                return InputEffect(
-                    original != nil && row.flatMap(self.bounds) != nil && original != row.flatMap(self.bounds))
-            }
+                        guard let original, let current = row.flatMap(self.bounds) else { return false }
+                        return original != current
+                    })
+            else { throw failure(.unsupported) }
+            return plan
         case "window.geometry":
             guard let geometry = args["geometry"]?.objectValue, let old = try row(target).flatMap(bounds) else {
                 throw failure(.visibilityUnverified)
             }
-            let position = geometry["x"] != nil || geometry["y"] != nil
-            let resize = geometry["width"] != nil || geometry["height"] != nil
-            if position, try !canSet(win.ax, kAXPositionAttribute) { throw failure(.unsupported) }
-            if resize, try !canSet(win.ax, kAXSizeAttribute) { throw failure(.unsupported) }
-            let desired = CGRect(
-                x: geometry["x"]?.doubleValue ?? old.minX, y: geometry["y"]?.doubleValue ?? old.minY,
-                width: geometry["width"]?.doubleValue ?? old.width,
-                height: geometry["height"]?.doubleValue ?? old.height)
-            return .init(check: {
-                try gate()
-                guard try self.row(target).flatMap(self.bounds) == old else { throw failure(.staleRef) }
-            }) { fence in
-                if position {
-                    var origin = desired.origin
+            let edit = try WindowGeometryEdit(geometry, old: old)
+            if edit.desired.origin != old.origin, try !canSet(win.ax, kAXPositionAttribute) {
+                throw failure(.unsupported)
+            }
+            if edit.desired.size != old.size, try !canSet(win.ax, kAXSizeAttribute) { throw failure(.unsupported) }
+            return edit.plan(
+                check: gate, bounds: { try self.row(target).flatMap(self.bounds) },
+                move: { point in
+                    var origin = point
                     guard let value = AXValueCreate(.cgPoint, &origin) else { throw failure(.internalError) }
                     try self.write(win.ax, kAXPositionAttribute, value)
-                }
-                if resize {
-                    try fence.check()
-                    try gate()
-                    var size = desired.size
+                },
+                resize: { dimensions in
+                    var size = dimensions
                     guard let value = AXValueCreate(.cgSize, &size) else { throw failure(.internalError) }
                     try self.write(win.ax, kAXSizeAttribute, value)
-                }
-                try gate()
-                return InputEffect(try self.row(target).flatMap(self.bounds) == desired)
-            }
+                })
         default: throw failure(.unsupported)
         }
     }

@@ -1,6 +1,26 @@
 import Foundation
 import MCLContracts
 
+struct SemanticScope: Hashable {
+    let client: String
+    let target: String
+
+    static func == (left: Self, right: Self) -> Bool {
+        CompactNotation.equal(left.client, right.client) && CompactNotation.equal(left.target, right.target)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        func add(_ string: String) {
+            var value = string
+            value.withUTF8 { bytes in
+                hasher.combine(bytes.count)
+                hasher.combine(bytes: UnsafeRawBufferPointer(bytes))
+            }
+        }
+        add(client); add(target)
+    }
+}
+
 struct SemanticGraph {
     let nodes: [SemanticNode]
     let byRef: [String: Int]
@@ -15,14 +35,16 @@ struct SemanticGraph {
             if index.updateValue(offset, forKey: node.ref) != nil || node.ref.isEmpty { ambiguous.insert(node.ref) }
         }
         for ref in ambiguous { index.removeValue(forKey: ref) }
-        nodes = snapshot.nodes.map {
-            $0.secure ? CompactNotation.node($0, parent: $0.parentRef, value: nil, bounds: true) : $0
+        var sanitized = snapshot.nodes
+        for (offset, node) in snapshot.nodes.enumerated() where node.secure {
+            sanitized[offset] = CompactNotation.node(node, parent: node.parentRef, value: nil, bounds: true)
         }
+        nodes = sanitized
         var children = Array(repeating: [Int](), count: nodes.count), roots: [Int] = []
         var parents = Array<Int?>(repeating: nil, count: nodes.count)
         var valid = ambiguous.isEmpty
         for (offset, node) in nodes.enumerated() where index[node.ref] != nil {
-            if let ref = node.parentRef, let parent = index[ref] {
+            if let ref = node.parentRef, let parent = index[ref], CompactNotation.equal(ref, nodes[parent].ref) {
                 parents[offset] = parent
                 children[parent].append(offset)
             } else if let ref = node.parentRef, ambiguous.contains(ref) {
@@ -35,9 +57,10 @@ struct SemanticGraph {
         var stack = Array(roots.reversed()), order: [Int] = []
         while let next = stack.popLast() {
             order.append(next)
+            if let expected = nodes[next].childCount, expected != children[next].count { valid = false }
             stack.append(contentsOf: children[next].reversed())
         }
-        self.byRef = Dictionary(uniqueKeysWithValues: order.map { (snapshot.nodes[$0].ref, $0) })
+        self.byRef = order.count == nodes.count ? index : Dictionary(uniqueKeysWithValues: order.lazy.map { (snapshot.nodes[$0].ref, $0) })
         self.children = children
         self.parents = parents
         self.order = order
@@ -46,7 +69,7 @@ struct SemanticGraph {
 
     static func wrapper(_ node: SemanticNode) -> Bool {
         ["axgroup", "axsplitgroup", "generic", "div", "presentation"].contains(node.role.lowercased()) &&
-        [node.subrole, node.label, node.value, node.identifier].allSatisfy { $0?.isEmpty != false } &&
+        node.subrole?.isEmpty != false && node.label?.isEmpty != false && node.value?.isEmpty != false && node.identifier?.isEmpty != false &&
         node.actions.isEmpty && !node.focused && !node.selected && node.enabled && node.visible &&
         !node.secure && node.checked == nil && node.extraState?.isEmpty != false
     }

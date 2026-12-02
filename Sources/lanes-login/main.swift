@@ -4,7 +4,16 @@ import Foundation
 import MCLContracts
 
 enum LoginBundle {
-    static func enclosing(_ executable: URL, identify: (URL) -> String? = { Bundle(url: $0)?.bundleIdentifier }) throws -> URL {
+    private static func brokerIdentifier(_ app: URL) -> String? {
+        let expected = app.appendingPathComponent("Contents/MacOS/MacControlLanes")
+        guard let bundle = Bundle(url: app), bundle.executableURL?.resolvingSymlinksInPath() == expected,
+              FileManager.default.isExecutableFile(atPath: expected.path),
+              let agent = bundle.object(forInfoDictionaryKey: "LSUIElement") as? NSNumber,
+              CFGetTypeID(agent) == CFBooleanGetTypeID(), agent.boolValue else { return nil }
+        return bundle.bundleIdentifier
+    }
+
+    static func enclosing(_ executable: URL, identify: (URL) -> String? = brokerIdentifier) throws -> URL {
         let path = executable.standardizedFileURL
         let helpers = path.deletingLastPathComponent(), contents = helpers.deletingLastPathComponent()
         let app = contents.deletingLastPathComponent()

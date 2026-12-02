@@ -6,8 +6,9 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
 
     private struct Scope: Hashable {
         let client: String, lane: String
+        let kind: LaneKind
         let generation: UInt64
-        init(_ context: SessionContext) { client = context.clientID; lane = context.laneID; generation = context.generation }
+        init(_ context: SessionContext) { client = context.clientID; lane = context.laneID; kind = context.laneKind; generation = context.generation }
     }
 
     private final class Session {
@@ -42,7 +43,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
         func assertCurrent(_ tab: BrowserBackendTab, isolation: isolated (any Actor)? = #isolation) async throws {
             guard let current = try await refresh().first(where: { $0.id == tab.id }),
                   current.documentGeneration == tab.documentGeneration, current.provenance == tab.provenance,
-                  current.url == tab.url, ordinaryURL(current.url) != nil else { throw failure(.staleRef) }
+                  current.url == tab.url, current.evaluationAllowed == tab.evaluationAllowed, ordinaryURL(current.url) != nil else { throw failure(.staleRef) }
         }
     }
 
@@ -88,32 +89,28 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             case "browser_snapshot", "browser_find": return try await observe(name, args, tab, session, context)
             case "browser_act": return try await act(args, tab, session)
             case "browser_screenshot":
+                guard args["force"] == nil || args["force"]?.boolValue != nil else { throw failure(.invalidRequest) }
                 let binding = try args["ref"].map { try resolve($0, tab, session) }
                 if let binding { try await session.backend.validate(binding: binding, action: nil) }
-                let raster = try await session.backend.captureViewport(tab: tab, clip: binding)
+                let force = args["force"] == .bool(true)
+                let intent: BrowserCaptureIntent = binding != nil ? .detail : force ? .nativeViewport : .overview
+                let raster = try await session.backend.captureViewport(tab: tab, clip: binding, intent: intent)
                 try await session.assertCurrent(tab)
-                guard !raster.png.isEmpty, raster.png.count <= MCLConstants.maxInlineImageBytes, raster.width > 0, raster.height > 0 else { throw failure(.unsupported) }
-                let hash = raster.pixelSHA256.map { String(format: "%02x", $0) }.joined(), handle = session.views[tab.id]!.handle
-                let receipt = RasterReceipt(hash: hash, width: raster.width, height: raster.height, crop: raster.cropOrigin, imageID: "img-" + String(hash.prefix(20)))
-                let samePixels = session.views[tab.id]?.image == receipt && args["force"] != .bool(true)
-                let payload = ImagePayload(imageID: receipt.imageID, sha256: hash, mimeType: "image/png", width: raster.width, height: raster.height, cropOrigin: raster.cropOrigin, dataBase64: raster.png.base64EncodedString())
-                let reply = await projector.deduplicateImage(clientID: session.namespace + "/\(tab.documentGeneration)", targetHandle: handle, payload: payload, force: args["force"]?.boolValue == true)
-                try await session.assertCurrent(tab)
-                let response: MCPCallResult
-                if reply.sameImage || samePixels {
-                    response = wire("same_image \(receipt.imageID)", ["same_image": .bool(true), "image": .string(receipt.imageID)])
-                } else {
-                    guard let bytes = reply.dataBase64 else { throw failure(.outcomeUnknown) }
-                    response = MCPCallResult(content: [.text("image"), .image(dataBase64: bytes, mimeType: reply.mimeType)],
-                                             structuredContent: .object(["image": .string(receipt.imageID)]))
+                guard !raster.data.isEmpty, raster.data.count <= MCLConstants.maxInlineImageBytes, raster.width > 0, raster.height > 0,
+                      raster.mimeType == "image/png" || (intent == .overview && raster.mimeType == "image/jpeg") else { throw failure(.unsupported) }
+                let hash = raster.pixelSHA256.map { String(format: "%02x", $0) }.joined()
+                let receipt = RasterReceipt(hash: hash, mimeType: raster.mimeType, width: raster.width, height: raster.height, crop: raster.cropOrigin, imageID: "img-" + String(hash.prefix(20)))
+                if !force, session.views[tab.id]?.image == receipt {
+                    return wire("same_image \(receipt.imageID)", ["same_image": .bool(true), "image": .string(receipt.imageID)])
                 }
                 session.views[tab.id]?.image = receipt
-                return response
+                return MCPCallResult(content: [.text("image"), .image(dataBase64: raster.data.base64EncodedString(), mimeType: raster.mimeType)],
+                                     structuredContent: .object(["image": .string(receipt.imageID)]))
             case "browser_evaluate":
                 guard webOwned(tab.provenance), tab.evaluationAllowed else { throw failure(.permissionDenied) }
                 guard let expression = (args["expression"] ?? args["function"])?.stringValue, !expression.isEmpty, expression.utf8.count <= 16384 else { throw failure(.invalidRequest) }
                 let timeout = integer(args["timeout_ms"]) ?? 2000
-                guard (1...5000).contains(timeout) else { throw failure(.invalidRequest) }
+                guard args["timeout_ms"] == nil || integer(args["timeout_ms"]) != nil, (1...5000).contains(timeout) else { throw failure(.invalidRequest) }
                 let backend = session.backend
                 let result = try await EvaluationDeadline().run(timeoutMS: timeout) {
                     try await backend.evaluateValue(tab: tab, expression: expression, timeoutMS: timeout, maxBytes: 16384)
@@ -199,17 +196,24 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
         let root = (args["root"] ?? args["within"])?.stringValue, depth = integer(args["depth"])
         guard depth == nil || (0...128).contains(depth!) else { throw failure(.invalidRequest) }
         let nodes = try BrowserAccessibility.scoped(snapshot, root: root, depth: depth)
+        let refs = depth == nil ? Set<String>() : Set(nodes.map(\.ref))
+        let depthLimited = depth != nil && snapshot.nodes.contains { node in
+            !refs.contains(node.ref) && node.parentRef.map(refs.contains) == true
+        }
+        let truncated = depthLimited ? "depth" : snapshot.truncatedBy
         let cursor = args["cursor"]?.stringValue
         if name == "browser_find" {
             let text = (args["text"] ?? args["name"] ?? args["query"])?.stringValue, role = args["role"]?.stringValue
-            guard text?.isEmpty == false || role?.isEmpty == false, (text?.utf8.count ?? 0) <= 2048 else { throw failure(.invalidRequest) }
+            for key in ["text", "name", "query", "role"] where args[key] != nil && args[key]?.stringValue == nil { throw failure(.invalidRequest) }
+            guard text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false || role?.isEmpty == false,
+                  (text?.utf8.count ?? 0) <= 2048, (role?.utf8.count ?? 0) <= 128 else { throw failure(.invalidRequest) }
             let limit = integer(args["limit"]) ?? 8
-            guard (1...20).contains(limit) else { throw failure(.invalidRequest) }
+            guard args["limit"] == nil || integer(args["limit"]) != nil, (1...20).contains(limit) else { throw failure(.invalidRequest) }
             let previous = cursor.flatMap { state.findCursors[$0] }
-            if cursor != nil { guard let previous, previous.revision == snapshot.revision, previous.root == root, previous.text == text, previous.role == role, previous.limit == limit else { throw failure(.staleRef) } }
+            if cursor != nil { guard let previous, previous.revision == snapshot.revision, previous.root == root, previous.depth == depth, previous.text == text, previous.role == role, previous.limit == limit else { throw failure(.staleRef) } }
             let query = FindQuery(text: text, role: role, withinRef: root, limit: limit, cursor: previous?.cursor)
             let scoped = SemanticSnapshot(laneAlias: context.laneID, targetHandle: state.handle, revision: snapshot.revision, generation: state.generation,
-                                          complete: snapshot.complete, truncatedBy: snapshot.truncatedBy, nodes: BrowserAccessibility.page(nodes))
+                                          complete: snapshot.complete && !depthLimited, truncatedBy: truncated, nodes: BrowserAccessibility.page(nodes))
             let result = await projector.find(snapshot: scoped, query: query)
             try await session.assertCurrent(tab)
             let matches: [JSONValue] = result.matches.prefix(limit).map { match in
@@ -222,7 +226,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             if let next = result.cursor {
                 let token = UUID().uuidString
                 if state.findCursors.count >= 64 { state.findCursors.removeAll() }
-                state.findCursors[token] = SearchPosition(revision: snapshot.revision, root: root, text: text, role: role, limit: limit, cursor: next)
+                state.findCursors[token] = SearchPosition(revision: snapshot.revision, root: root, depth: depth, text: text, role: role, limit: limit, cursor: next)
                 fields["cursor"] = .string(token)
             }
             session.views[tab.id] = state
@@ -239,7 +243,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             page = BrowserAccessibility.page(Array(nodes.dropFirst(offset).prefix(size)))
             hasMore = offset + page.count < nodes.count
             let scoped = SemanticSnapshot(laneAlias: context.laneID, targetHandle: state.handle, revision: snapshot.revision, generation: state.generation,
-                                          complete: snapshot.complete && !hasMore, truncatedBy: hasMore ? "page" : snapshot.truncatedBy, nodes: page)
+                                          complete: snapshot.complete && !hasMore && !depthLimited, truncatedBy: hasMore ? "page" : truncated, nodes: page)
             let scopeID = "\(session.namespace)/\(state.handle)/\(root ?? "-")/\(depth ?? -1)/\(offset)/\(size)"
             result = await projector.project(snapshot: scoped, clientID: scopeID, sinceReceipt: args["since"]?.stringValue,
                         budget: ProjectionBudget(maxRecords: 80, maxEstimatedTokens: 2048, listCollapseThreshold: cursor == nil ? 12 : 81))
@@ -248,7 +252,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             size = max(1, page.count / 2)
         }
         try await session.assertCurrent(tab)
-        var fields: Arguments = ["receipt": .string(result.receipt), "mode": .string(result.mode), "text": .string(result.compactText), "complete": .bool(result.complete && !hasMore)]
+        var fields: Arguments = ["receipt": .string(result.receipt), "mode": .string(result.mode), "text": .string(result.compactText), "complete": .bool(result.complete && snapshot.complete && !depthLimited && !hasMore)]
         let omitted = result.omittedCount + nodes.count - offset - page.count
         if omitted > 0 { fields["omitted"] = .int(Int64(omitted)) }
         if hasMore || (cursor == nil && result.omittedCount > 0 && !page.isEmpty) {
@@ -269,7 +273,7 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
     }
 
     private func close(scopes: [Scope], explicit: Bool) async -> MCPCallResult {
-        var attempted = 0, closed = 0, failed = 0, released = 0
+        var attempted = 0, closed = 0, failed = 0, released = 0, releaseFailures = 0, listFailures = 0, detachFailures = 0
         for scope in scopes {
             guard let session = sessions[scope] else { continue }
             do {
@@ -277,19 +281,25 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
                     do {
                         if explicit && webOwned(tab.provenance) { attempted += 1; try await session.backend.closeCreatedTab(id: tab.id); closed += 1 }
                         else { try await session.backend.releaseTab(id: tab.id); if tab.provenance == .borrowed { released += 1 } }
-                    } catch { failed += 1 }
+                    } catch { failed += 1; if !explicit || !webOwned(tab.provenance) { releaseFailures += 1 } }
                 }
-            } catch { failed += 1 }
-            do { try await session.backend.detachSession() } catch { failed += 1 }
+            } catch { failed += 1; listFailures += 1 }
+            do { try await session.backend.detachSession() } catch { failed += 1; detachFailures += 1 }
             sessions.removeValue(forKey: scope)
         }
-        return wire(failed > 0 ? "\(failed) failed" : "\(closed) closed", ["attempted": .int(Int64(attempted)), "closed": .int(Int64(closed)), "failed": .int(Int64(failed)), "sharedReleased": .int(Int64(released))], error: failed > 0)
+        var fields: Arguments = ["attempted": .int(Int64(attempted)), "closed": .int(Int64(closed)), "failed": .int(Int64(failed)), "sharedReleased": .int(Int64(released))]
+        if releaseFailures > 0 { fields["releaseFailures"] = .int(Int64(releaseFailures)) }
+        if listFailures > 0 { fields["listFailures"] = .int(Int64(listFailures)) }
+        if detachFailures > 0 { fields["detachFailures"] = .int(Int64(detachFailures)) }
+        return wire(failed > 0 ? "\(failed) failed" : "\(closed) closed", fields, error: failed > 0)
     }
 }
 
 extension CompactBrowserEngine {
     private func nodeAction(_ args: Arguments, fill: Bool) throws -> BrowserNodeAction {
-        let verb = (args["action"] ?? args["kind"] ?? args["type"])?.stringValue ?? (fill ? "type" : "")
+        let discriminator = args["action"] ?? args["kind"] ?? args["type"]
+        guard discriminator == nil || discriminator?.stringValue != nil else { throw failure(.invalidRequest) }
+        let verb = discriminator?.stringValue ?? (fill ? "type" : "")
         switch verb {
         case "click" where !fill: return .click
         case "hover" where !fill: return .hover
@@ -321,6 +331,7 @@ extension CompactBrowserEngine {
         var prepared: [(BrowserNodeBinding, BrowserNodeAction)] = []
         for (index, field) in fields.enumerated() {
             do {
+                guard !Task.isCancelled else { throw failure(.cancelled) }
                 guard let row = field.objectValue, row["submit"] == nil || row["submit"] == .bool(false) else { throw failure(.invalidRequest) }
                 let binding = try resolve(row["ref"], tab, session), action = try nodeAction(row, fill: fill)
                 try await session.backend.validate(binding: binding, action: action)
@@ -332,6 +343,7 @@ extension CompactBrowserEngine {
                 do {
                     try await session.assertCurrent(tab)
                     try await session.backend.validate(binding: step.0, action: step.1)
+                    guard !Task.isCancelled else { throw failure(.cancelled) }
                 } catch { statuses[index] = "failed"; code = (error as? MCLError)?.code ?? .staleRef; break }
                 let outcome: BrowserWriteOutcome
                 do { outcome = try await session.backend.perform(binding: step.0, action: step.1) }

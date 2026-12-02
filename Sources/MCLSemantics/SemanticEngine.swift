@@ -18,15 +18,15 @@ public actor SemanticEngine: SemanticProjectorProtocol {
     public func project(snapshot: SemanticSnapshot, clientID: String, sinceReceipt: String? = nil,
                         budget: ProjectionBudget = ProjectionBudget()) -> ProjectedView {
         let time = now(), key = ViewCache.Key(client: clientID, target: snapshot.targetHandle)
-        cache.expire(at: time)
         let projection = Projection(snapshot, budget: budget)
         var outline = projection.outline(), mode = "full", text: String?
         var baseline = Baseline(snapshot, budget: budget, outline: outline)
         if let sinceReceipt {
             let prior = cache.lookup(sinceReceipt, for: key, now: time)
-            switch prior.map({ SemanticDiff.compare($0, baseline, fullText: outline.text) }) ?? .reset("unknown_receipt") {
+            switch prior.map({ SemanticDiff.compare($0, baseline, fullBytes: outline.byteCount) }) ?? .reset("unknown_receipt") {
             case .same:
-                mode = "same"; text = CompactNotation.atom(snapshot.laneAlias) + " " + CompactNotation.atom(snapshot.revision) + " same"
+                let unchanged = CompactNotation.atom(snapshot.laneAlias) + " " + CompactNotation.atom(snapshot.revision) + " same"
+                if CompactNotation.estimate(unchanged) <= budget.maxEstimatedTokens { mode = "same"; text = unchanged }
             case .delta(let patch): mode = "diff"; text = patch
             case .reset(let reason):
                 mode = "reset"; outline = projection.outline(reset: reason)
@@ -43,11 +43,11 @@ public actor SemanticEngine: SemanticProjectorProtocol {
     }
 
     public func deduplicateImage(clientID: String, targetHandle: String, payload: ImagePayload, force: Bool = false) -> ImagePayload {
-        images.check(client: clientID, target: targetHandle, payload: payload, pixels: nil, force: force)
+        images.check(client: clientID, target: targetHandle, payload: payload, pixels: nil, force: force, now: now())
     }
 
     public func deduplicateImage(clientID: String, targetHandle: String, payload: ImagePayload, canonicalPixels: Data,
                                  force: Bool = false) -> ImagePayload {
-        images.check(client: clientID, target: targetHandle, payload: payload, pixels: canonicalPixels, force: force)
+        images.check(client: clientID, target: targetHandle, payload: payload, pixels: canonicalPixels, force: force, now: now())
     }
 }

@@ -38,7 +38,7 @@ struct RuntimePaths {
         if let state = state ?? environment["MCL_STATE_DIR"] { return (state as NSString).appendingPathComponent("broker.sock") }
         let suffix = "mcl-\(geteuid())/broker.sock"
         let candidate = ((environment["TMPDIR"] ?? "/tmp") as NSString).appendingPathComponent(suffix)
-        return Self.validSocketPath(candidate) ? candidate : "/tmp/" + suffix
+        return candidate.hasPrefix("/") && candidate.utf8.count > MCLConstants.maxSocketPathBytes ? "/tmp/" + suffix : candidate
     }
 
     static func validSocketPath(_ path: String) -> Bool {
@@ -48,6 +48,10 @@ struct RuntimePaths {
 
     static func metadata(_ path: String) -> stat? {
         var info = Darwin.stat(); return Darwin.lstat(path, &info) == 0 ? info : nil
+    }
+
+    static func regularFile(_ path: String) -> Bool {
+        var info = Darwin.stat(); return fstatat(AT_FDCWD, path, &info, 0) == 0 && info.st_mode & S_IFMT == S_IFREG
     }
 
     static func privateDirectory(_ path: String) -> Bool {
@@ -68,7 +72,7 @@ struct RuntimePaths {
     var vmHelper: String? {
         let directory = binary.deletingLastPathComponent()
         return [directory.appendingPathComponent("lanes-vm"), directory.appendingPathComponent("../Helpers/lanes-vm")]
-            .map(\.standardizedFileURL.path).first(where: FileManager.default.isExecutableFile(atPath:))
+            .map(\.standardizedFileURL.path).first { Self.regularFile($0) && FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     func compat(_ args: [String], named lane: String? = nil) throws -> Invocation {

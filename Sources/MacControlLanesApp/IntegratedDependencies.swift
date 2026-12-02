@@ -12,11 +12,11 @@ import MCLVirtualization
 extension BrokerDependencies {
     @MainActor static func integrated(directory: URL, role: BrokerRole) throws -> Self {
         try integrated(directory: directory, role: role, oracle: SessionOracle(), permissions: PermissionProbe(),
-                       vmRoot: VMManifestStore.defaultRoot)
+                       vmRoot: VMManifestStore.defaultRoot, stagingWorker: ProcessInfo.processInfo.environment["MCL_HEADLESS_WORKER"])
     }
 
     @MainActor static func integrated(directory: URL, role: BrokerRole, oracle: SessionOracle,
-                                      permissions: PermissionProbe, vmRoot: URL) throws -> Self {
+                                      permissions: PermissionProbe, vmRoot: URL, stagingWorker: String? = nil) throws -> Self {
         let store = try PairingStore(directory: directory)
         defer { withExtendedLifetime(store) {} }
         let projector = SemanticEngine(), router = AppRoutingRegistry()
@@ -25,7 +25,7 @@ extension BrokerDependencies {
                                                 oracle: oracle, permissions: permissions)
         let context = SessionContext(clientID: "broker-status", laneID: "desktop", laneKind: .desktop, allowForeground: role == .host)
         let observer = DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions)
-        let config = role == .host ? try BrowserLaneBindings.load(directory: directory) : .empty
+        let config = role == .host ? try BrowserLaneBindings.load(directory: directory, stagingWorker: stagingWorker) : .empty
         let browser = CompactBrowserEngine(projector: projector, authReader: config.authReader) { context in
             guard role == .host else { throw BrokerState.denied }
             return try await config.open(context: context)

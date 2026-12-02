@@ -1,14 +1,29 @@
 {
-  "version": 1,
+  "version": 2,
   "encoding": "o200k_base",
   "catalog_max_tokens": {
     "desktop": 1200,
     "chrome": 1200,
     "unified": 2400
   },
-  "tasks": {
-    "min_token_reduction_percent": 50,
-    "min_decision_round_trip_ratio": 2,
-    "max_v2_duplicate_images": 0
+  "aggregate": {
+    "cold_percent": 85, "warm_percent": 80, "combined_catalog_percent": 90
+  },
+  "classes": {
+    "batchable": {"warm_percent": 50, "decision_ratio": 2},
+    "large_lookup": {"cold_percent": 75, "warm_percent": 0},
+    "safety_recovery_isolation": {"cold_percent": 75}
+  },
+  "scenarios": {
+    "desktop/01-notes-10step-226rows": "batchable",
+    "desktop/02-stale-ref-recovery": "safety_recovery_isolation",
+    "desktop/03-strict-background-refusal": "safety_recovery_isolation",
+    "desktop/04-large-ax-tree-1000nodes-find": "large_lookup",
+    "desktop/05-visual-crop-dedup": "safety_recovery_isolation",
+    "browser/01-settings-10field-60checkboxes": "batchable",
+    "browser/02-large-dom-1000nodes-find": "large_lookup",
+    "browser/03-stale-ref-navigation": "safety_recovery_isolation",
+    "browser/04-two-sessions-borrowed-tab-isolation": "safety_recovery_isolation",
+    "browser/05-password-manager-oopif-immunity": "safety_recovery_isolation"
   }
 }

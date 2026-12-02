@@ -6,6 +6,42 @@ import MCLContracts
 @Suite struct PolicyLedgerTests {
     private let root = URL(fileURLWithPath: "/unused/offline-fixture")
 
+    @Test func childDetachedDuringQuarantineCannotTriggerStaleCleanupOrUnblockFrame() async throws {
+        let wire = FakeCDP(), events = LockedList<ScopedCDPEvent>(), entered = Counter(), resume = Counter()
+        let ledger = TabLedger(root: root, transport: wire, initialTargetIDs: [], deliver: events.append)
+        let id = try await ledger.openSession(profileBinding: "Default", browserContextID: "ctx")
+        let page = try await ledger.record(target("page"), attachment: "parent", as: .created, clientID: id)
+        await wire.pauseNext("Runtime.runIfWaitingForDebugger", entered: entered, resume: resume)
+        let attachment = CDPEvent("Target.attachedToTarget", ["targetInfo": fields(target("frame", url: "chrome-extension://fixture/", type: "iframe")), "sessionId": .string("child"), "waitingForDebugger": .bool(true)], sessionId: "parent")
+        let effect = await ledger.route(attachment)
+        await entered.wait(for: 1)
+        _ = await ledger.route(CDPEvent("Target.detachedFromTarget", ["sessionId": .string("child")], sessionId: "parent"))
+        await resume.increment(); await effect?.value
+        _ = await ledger.route(CDPEvent("Page.loadEventFired", sessionId: "child"))
+        #expect(events.values.isEmpty)
+        await expectCode(.privilegedFrameDenied) { _ = try await ledger.send(clientID: id, tabHandle: page.tabHandle, method: "Page.captureScreenshot") }
+        #expect(await wire.calls.map(\.method) == ["Runtime.runIfWaitingForDebugger"])
+        _ = await ledger.route(CDPEvent("Page.frameDetached", ["frameId": .string("frame"), "reason": .string("remove")], sessionId: "parent"))
+        await wire.reply("Page.getFrameTree", .success(["frameTree": .object(["frame": .object(["id": .string("page"), "loaderId": .string("loader"), "url": .string("https://example.test/"), "securityOrigin": .string("https://example.test")])])]))
+        _ = try await ledger.send(clientID: id, tabHandle: page.tabHandle, method: "Page.getFrameTree")
+    }
+
+    @Test func alreadyDetachedErrorDuringDetachNeverForwardsOrDetachesParent() async throws {
+        let wire = FakeCDP(), events = LockedList<ScopedCDPEvent>(), entered = Counter(), resume = Counter()
+        let ledger = TabLedger(root: root, transport: wire, initialTargetIDs: [], deliver: events.append)
+        let id = try await ledger.openSession(profileBinding: "Default", browserContextID: "ctx")
+        _ = try await ledger.record(target("page"), attachment: "parent", as: .created, clientID: id)
+        await wire.pauseNext("Target.detachFromTarget", entered: entered, resume: resume)
+        let effect = await ledger.route(CDPEvent("Target.attachedToTarget", ["targetInfo": fields(target("frame", url: "devtools://fixture/", type: "iframe")), "sessionId": .string("child")], sessionId: "parent"))
+        await entered.wait(for: 1)
+        _ = await ledger.route(CDPEvent("Target.detachedFromTarget", ["sessionId": .string("child")], sessionId: "parent"))
+        await wire.reply("Target.detachFromTarget", .failure(fault(.invalidRequest, "Session already detached")))
+        await resume.increment(); await effect?.value
+        _ = await ledger.route(CDPEvent("Page.loadEventFired", sessionId: "child")); _ = await ledger.route(CDPEvent("Page.loadEventFired", sessionId: "parent"))
+        #expect(events.values.count == 1)
+        #expect(await wire.calls == [WireCall(method: "Target.detachFromTarget", params: ["sessionId": .string("child")], session: "parent")])
+    }
+
     @Test func discoveryAndConsentShareOneLiveLedgerWithIsolatedClientHandles() async throws {
         let temp = try Scratch(), discovery = try temp.discovery(), wire = FakeCDP(), events = Counter()
         let broker = ChromeConsentCoordinator(connect: { _ in wire })

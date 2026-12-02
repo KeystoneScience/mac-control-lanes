@@ -60,6 +60,43 @@ private func observe(_ service: DesktopObserverService, image: Bool = false) asy
 }
 
 extension MCLDesktopObserveTests {
+    @Test func hotProjectionSurvivesLRUEvictionButCannotRestoreStaleAuthority() async throws {
+        let backend = BoundFixture(), service = backend.service()
+        let (first, oldEvidence) = try await observe(service)
+        func next(_ baseline: String? = nil) async throws -> (String, String?) {
+            let result = try await service.observeWindow(windowHandle: oldEvidence.window.handle, sinceReceipt: baseline, context: fixtureContext)
+            return (try #require(result.structuredContent?["receipt"]?.stringValue), result.structuredContent?["mode"]?.stringValue)
+        }
+        let (second, _) = try await next()
+        for _ in 2..<64 { _ = try await next() }
+        #expect(try await next(first).1 == "same")
+        #expect(try await next(second).1 == "full")
+        #expect(try await next(first).1 == "same")
+        await expectCode(.staleRef) { _ = try await service.lastObservationEvidence(for: first, context: fixtureContext) }
+        await expectCode(.staleRef) { _ = try await resolved(oldEvidence, first, "r1") }
+    }
+
+    @Test func evictingTheColdestReferenceTableAndRevokingALeaseReleaseBindings() {
+        final class Token: Sendable {}
+        var cache = ObservationLRU<Int, Token>(capacity: 2)
+        cache.insert(Token(), for: 1); cache.insert(Token(), for: 2)
+        weak var cold: Token?, hot: Token?
+        cold = cache.value(for: 2); hot = cache.value(for: 1)
+        cache.insert(Token(), for: 3)
+        #expect(cold == nil && hot != nil && cache.value(for: 2) == nil)
+        let lease = ObservationLease { .now }
+        weak var held: Token?
+        do {
+            let token = Token()
+            held = token
+            lease.bind { _ in withExtendedLifetime(token) { AXUIElementCreateApplication(.max) } }
+        }
+        #expect(held != nil)
+        lease.revoke()
+        #expect(held == nil)
+        #expect(throws: MCLError.self) { try lease.check() }
+    }
+
     @Test func receiptResolvesOnlyItsCapturedRefAndImageGeometry() async throws {
         let backend = BoundFixture(), service = backend.service()
         let (receipt, evidence) = try await observe(service, image: true)

@@ -110,7 +110,12 @@ struct FixtureSession {
         let result: JSONValue
         switch method {
         case "initialize":
-            guard !initialized else { return try error(id, -32600, "Already initialized") }; initialized = true
+            guard !initialized else { return try error(id, -32600, "Already initialized") }
+            guard params["protocolVersion"]?.stringValue != nil, params["capabilities"]?.objectValue != nil,
+                  params["clientInfo"]?["name"]?.stringValue != nil, params["clientInfo"]?["version"]?.stringValue != nil else {
+                return try error(id, -32602, "Expected protocolVersion, capabilities and clientInfo")
+            }
+            initialized = true
             result = .object(["protocolVersion": .string(MCLConstants.mcpProtocolVersion), "capabilities": .object(["tools": .object([:])]), "serverInfo": .object(["name": .string("lanesctl-fixture"), "version": .string(MCLConstants.contractVersion)]), "instructions": .string(CompactCatalog.instructions)])
         case "ping": result = .object([:])
         case "benchmark/prepareTurn", "benchmark/state":

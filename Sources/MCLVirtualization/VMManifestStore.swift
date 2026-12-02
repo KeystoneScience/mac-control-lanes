@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import MCLContracts
+import Synchronization
 
 public struct VMManifest: Codable, Sendable, Equatable {
     public var id: String
@@ -30,8 +31,8 @@ public struct VMManifest: Codable, Sendable, Equatable {
     func validate() throws {
         try VMManifestStore.validateID(id)
         guard (1...1024).contains(cpuCount), (1...4_194_304).contains(memoryMiB),
-              (1...1_048_576).contains(diskGiB), (1...16_384).contains(displayWidth),
-              (1...16_384).contains(displayHeight), vsockPort > 1023, vsockPort != UInt32.max,
+              (1...1_048_576).contains(diskGiB), displayWidth == 1440,
+              displayHeight == 900, vsockPort > 1023, vsockPort != UInt32.max,
               backend == "virtualization" else { throw MCLError(code: .invalidRequest, message: "Invalid VM configuration") }
     }
 }
@@ -58,22 +59,37 @@ func posixFailure(_ operation: String, _ code: Int32 = errno) -> NSError {
 
 public final class VMFileLock: Sendable {
     let owner: URL
-    private let descriptor: Int32
+    private let descriptor: Mutex<Int32>
 
     init(_ url: URL) throws {
         owner = url
-        let descriptor = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { throw posixFailure("open lock") }
-        if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { throw posixFailure("open lock") }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_nlink == 1, info.st_mode & 0o077 == 0 else {
+            close(fd); throw MCLError(code: .permissionDenied, message: "Unsafe VM writer lock")
+        }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let code = errno
-            close(descriptor)
+            if code == EINTR { continue }
+            close(fd)
             if code == EWOULDBLOCK { throw MCLError(code: .busy, message: "VM already has a writer", retryable: true) }
             throw posixFailure("flock", code)
         }
-        self.descriptor = descriptor
+        self.descriptor = Mutex(fd)
     }
 
-    deinit { close(descriptor) }
+    public func release() {
+        let fd = descriptor.withLock { current -> Int32 in
+            let previous = current
+            current = -1
+            return previous
+        }
+        if fd >= 0 { close(fd) }
+    }
+
+    deinit { release() }
 }
 
 public struct VMManifestStore: Sendable {
@@ -81,12 +97,32 @@ public struct VMManifestStore: Sendable {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/mac-control-lanes/vms", isDirectory: true)
     }
     public let root: URL
+    private let availableBytes: @Sendable (URL) throws -> UInt64
 
     public init(root: URL = defaultRoot) throws {
+        try self.init(root: root, availableBytes: Self.freeBytes)
+    }
+
+    init(root: URL, availableBytes: @escaping @Sendable (URL) throws -> UInt64) throws {
         self.root = root.standardizedFileURL
+        self.availableBytes = availableBytes
         try FileManager.default.createDirectory(at: self.root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try Self.requireDirectory(self.root, privateMode: false)
-        guard chmod(self.root.path, 0o700) == 0 else { throw posixFailure("protect VM root") }
+        try Self.requireDirectory(self.root)
+    }
+
+    static func freeBytes(at directory: URL) throws -> UInt64 {
+        var stats = statfs()
+        guard statfs(directory.path, &stats) == 0 else { throw posixFailure("check saved-state volume capacity") }
+        return UInt64(stats.f_bavail) * UInt64(stats.f_bsize)
+    }
+
+    func preflightSave(_ manifest: VMManifest, in directory: URL) throws {
+        let ram = UInt64(manifest.memoryMiB) << 20
+        let required = ram + max(512 << 20, ram / 16)
+        let available = try availableBytes(directory)
+        guard available >= required else {
+            throw posixFailure("Suspend needs \(required) free bytes on the VM volume; \(available) available", ENOSPC)
+        }
     }
 
     public static func validateID(_ id: String) throws {
@@ -142,9 +178,27 @@ public struct VMManifestStore: Sendable {
     }
 
     public func load(_ id: String) throws -> VMManifest {
-        let paths = try paths(id)
+        try Self.load(id, paths: paths(id))
+    }
+
+    static func privateData(_ url: URL, limit: Int) throws -> Data {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posixFailure("open \(url.lastPathComponent)") }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              info.st_mode & 0o077 == 0, info.st_nlink == 1, info.st_size > 0, info.st_size <= limit else {
+            throw MCLError(code: .permissionDenied, message: "Expected a private, bounded \(url.lastPathComponent)")
+        }
+        let data = try file.read(upToCount: limit + 1) ?? Data()
+        guard data.count == info.st_size else { throw MCLError(code: .invalidRequest, message: "VM metadata changed while reading") }
+        return data
+    }
+
+    static func load(_ id: String, paths: VMPaths) throws -> VMManifest {
         try Self.requireDirectory(paths.directory)
-        let manifest = try JSONDecoder().decode(VMManifest.self, from: Data(contentsOf: paths.manifest))
+        let manifest = try JSONDecoder().decode(VMManifest.self, from: privateData(paths.manifest, limit: 64 << 10))
         guard manifest.id == id else { throw MCLError(code: .invalidRequest, message: "VM directory and manifest disagree") }
         try manifest.validate()
         return manifest
@@ -155,7 +209,9 @@ public struct VMManifestStore: Sendable {
         try manifest.validate()
         let paths = try paths(manifest.id)
         try Self.requireDirectory(paths.directory)
-        try Self.publish(JSONEncoder().encode(manifest), to: paths.manifest)
+        let data = try JSONEncoder().encode(manifest)
+        guard data.count <= 64 << 10 else { throw MCLError(code: .invalidRequest, message: "VM manifest exceeds size limit") }
+        try Self.publish(data, to: paths.manifest)
     }
 
     public func listIDs() throws -> [String] {
@@ -173,8 +229,11 @@ public struct VMManifestStore: Sendable {
     }
 
     public func diskAllocation(_ id: String) throws -> VMAllocation {
+        let paths = try paths(id)
+        try Self.requireDirectory(paths.directory)
         var info = stat()
-        guard lstat(try paths(id).disk.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw posixFailure("stat disk") }
+        guard lstat(paths.disk.path, &info) == 0 else { throw posixFailure("stat disk") }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw MCLError(code: .permissionDenied, message: "Expected a regular VM disk") }
         return VMAllocation(logicalBytes: info.st_size, allocatedBytes: info.st_blocks * 512)
     }
 
@@ -189,8 +248,9 @@ public struct VMManifestStore: Sendable {
         try publishFile(temp, to: url)
     }
 
-    static func publishFile(_ temp: URL, to url: URL) throws {
-        guard rename(temp.path, url.path) == 0 else { throw posixFailure("publish file") }
+    static func publishFile(_ temp: URL, to url: URL, replacing: Bool = true) throws {
+        let published = replacing ? rename(temp.path, url.path) : renamex_np(temp.path, url.path, UInt32(RENAME_EXCL))
+        guard published == 0 else { throw posixFailure("publish file") }
         let directory = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard directory >= 0 else { throw posixFailure("open parent directory") }
         defer { close(directory) }
@@ -198,8 +258,14 @@ public struct VMManifestStore: Sendable {
     }
 
     static func digest(_ url: URL) throws -> String {
-        let file = try FileHandle(forReadingFrom: url)
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else { throw posixFailure("open file for digest") }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1 else {
+            throw MCLError(code: .permissionDenied, message: "Invalid VM fingerprint source")
+        }
         var hash = SHA256()
         while let chunk = try file.read(upToCount: 1 << 20), !chunk.isEmpty { hash.update(data: chunk) }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()

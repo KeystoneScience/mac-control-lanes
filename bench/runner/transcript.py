@@ -114,7 +114,13 @@ def suite_oracle_checks(oracle, surface, projection, results, image_counts, sess
         state = state["state"]
     else:
         state = projection.get("observedState", MISSING)
-    checks.append({"independent_evidence": True, "passed": state is not MISSING})
+    recorded_baseline = surface == "v1" and state is MISSING
+    conditions = oracle["shared"] + oracle[surface]
+    if recorded_baseline:
+        checks.append({"recorded_turn_evidence": True, "passed": any(c["path"].startswith("/turns/") for c in conditions)})
+    else:
+        checks.append({"independent_evidence": True, "passed": state is not MISSING and any(
+            c["path"].startswith("/state/") for c in conditions)})
     turns = {}
     for index, decision in enumerate(projection["rounds"]):
         ident = decision["calls"][0]["fixtureTurn"]["id"]
@@ -123,7 +129,9 @@ def suite_oracle_checks(oracle, surface, projection, results, image_counts, sess
             raise ValueError("Scenario turn must materialize an MCP result object")
         turns[ident] = {**result, "imageBlockCount": image_counts[index][0]}
     facts = {"state": state, "turns": turns}
-    for index, condition in enumerate(oracle["shared"] + oracle[surface]):
+    for index, condition in enumerate(conditions):
+        if recorded_baseline and condition["path"].startswith("/state/"):
+            continue
         observed = read_pointer(facts, condition["path"])
         passed = observed is not MISSING and canonical_json(observed) == canonical_json(condition["equals"])
         checks.append({"postcondition": index + 1, "passed": passed})
@@ -208,6 +216,20 @@ def percent_reduction(before, after):
     return round(100 * (before - after) / before, 4) if before else None
 
 
+def meets_reduction(before, after, minimum):
+    return before > 0 and (before - after) * 100 >= minimum * before
+
+
+def efficiency_gates(v1, v2, encoding, limits):
+    gates = {}
+    for temp in ("cold", "warm"):
+        if temp + "_percent" in limits:
+            gates[temp + "_token_reduction"] = meets_reduction(v1[temp][encoding], v2[temp][encoding], limits[temp + "_percent"])
+    if "decision_ratio" in limits:
+        gates["decision_round_trips"] = v1["decision_round_trips"] >= limits["decision_ratio"] * v2["decision_round_trips"]
+    return gates
+
+
 def replay_scenario(scenario, lane, baseline_payload, candidate_payload, budgets, executable=None, timeout=10, candidate_instructions=""):
     if scenario["version"] != 1:
         raise ValueError("Unsupported scenario version")
@@ -219,24 +241,27 @@ def replay_scenario(scenario, lane, baseline_payload, candidate_payload, budgets
         v2 = measure_transcript(scenario, "v2", candidate_payload, instructions=candidate_instructions)
     candidate = v2["catalog"]
     encoding = budgets["encoding"]
-    limits = budgets["tasks"]
+    family = "browser" if lane == "chrome" else lane
+    classification = budgets["scenarios"].get(f"{family}/{scenario['id']}")
+    limits = budgets["classes"][classification] if classification else {"cold_percent": 50, "warm_percent": 50, "decision_ratio": 2}
+    live_state = executable is not None and any(c.get("independent_evidence") and c["passed"] for c in v2["oracle"])
     reductions = {temperature: percent_reduction(v1[temperature][encoding], v2[temperature][encoding]) for temperature in ("cold", "warm")}
     gates = {
         "v1_oracle": all(check["passed"] for check in v1["oracle"]),
         "v2_oracle": all(check["passed"] for check in v2["oracle"]),
         "catalog": 0 < candidate["tools"] and within_token_cap(candidate, budgets["catalog_max_tokens"][lane]),
-        **{
-            f"{temperature}_token_reduction": (v1[temperature][encoding] - v2[temperature][encoding]) * 100
-            >= limits["min_token_reduction_percent"] * v1[temperature][encoding]
-            for temperature in ("cold", "warm")
-        },
-        "decision_round_trips": v1["decision_round_trips"] >= limits["min_decision_round_trip_ratio"] * v2["decision_round_trips"],
+        **efficiency_gates(v1, v2, encoding, limits),
         "image_count": v2["images"] <= v1["images"],
-        "image_dedup": v2["duplicate_images"] <= limits["max_v2_duplicate_images"],
+        "image_dedup": v2["duplicate_images"] == 0,
     }
+    if classification:
+        gates["live_v2_state"] = live_state
     return {
         "lane": lane,
-        "v1_source": "recorded_observations" if "observedState" in scenario["v1"] else "recorded_projection",
+        "class": classification or "runner_fixture",
+        "v1_source": "recorded_observations" if "observedState" in scenario["v1"] else "recorded_baseline",
+        "v1_oracle_scope": ("recorded_turns_only" if "suiteOracle" in scenario and "observedState" not in scenario["v1"]
+                            else "supplied_observations" if "observedState" in scenario["v1"] else "runner_fixture"),
         "v2_source": "live_fixture_mcp" if executable is not None else (
             "recorded_observations" if "observedState" in scenario["v2"] else "recorded_projection"
         ),

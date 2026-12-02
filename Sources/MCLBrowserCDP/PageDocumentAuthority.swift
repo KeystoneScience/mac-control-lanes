@@ -47,8 +47,10 @@ struct PageDocumentAuthority {
     var objects: Set<String> = []
 
     mutating func invalidate() {
-        revision = UUID(); document = nil; nodes.removeAll(); objects.removeAll(); realm = nil
+        invalidateWitnesses(); document = nil; realm = nil
     }
+
+    private mutating func invalidateWitnesses() { revision = UUID(); nodes.removeAll(); objects.removeAll() }
 
     mutating func observe(_ event: CDPEvent, targetID: String) {
         switch event.method {
@@ -65,18 +67,19 @@ struct PageDocumentAuthority {
         case "Runtime.executionContextDestroyed":
             if let realm, event.params["executionContextUniqueId"] == .string(realm.uniqueID) || event.params["executionContextId"] == realm.numericID { invalidate() }
         case "Runtime.executionContextsCleared": invalidate()
-        case "DOM.documentUpdated": revision = UUID(); nodes.removeAll(); objects.removeAll()
+        case "DOM.documentUpdated", "Page.navigatedWithinDocument": invalidateWitnesses()
         case "Page.frameAttached":
-            if let id = event.params["frameId"]?.stringValue { childIDs.insert(id); revision = UUID() }
+            if let id = event.params["frameId"]?.stringValue { childIDs.insert(id); invalidateWitnesses() }
         case "Page.frameDetached":
-            if event.params["reason"] == .string("remove"), let id = event.params["frameId"]?.stringValue { childIDs.remove(id); revision = UUID() }
+            if event.params["reason"] == .string("remove"), let id = event.params["frameId"]?.stringValue { childIDs.remove(id) }
+            invalidateWitnesses()
         case "Page.frameNavigated":
             if event.params["frame"]?["parentId"] == nil { invalidate() }
-            else if let id = event.params["frame"]?["id"]?.stringValue { childIDs.insert(id); revision = UUID() }
+            else if let id = event.params["frame"]?["id"]?.stringValue { childIDs.insert(id); invalidateWitnesses() }
         case "Target.attachedToTarget":
             let info = event.params["targetInfo"]
             if !["service_worker", "shared_worker", "worker"].contains(info?["type"]?.stringValue ?? "") {
-                childIDs.insert(info?["targetId"]?.stringValue ?? ""); revision = UUID()
+                childIDs.insert(info?["targetId"]?.stringValue ?? ""); invalidateWitnesses()
             }
         default: break
         }
@@ -106,7 +109,10 @@ struct PageDocumentAuthority {
                     fields["arguments"] = .array([.object(["objectId": .string(id)])] + (fields["arguments"]?.arrayValue ?? []))
                     fields["functionDeclaration"] = .string("function(node,...args){return Reflect.apply((\n\(function)\n),node,args)}")
                 }
-            } else if method == "DOM.resolveNode" { fields["executionContextId"] = realm.numericID }
+            } else if method == "DOM.resolveNode" {
+                guard objects.count < 4096 else { throw fault(.busy, "Too many outstanding DOM objects") }
+                fields["executionContextId"] = realm.numericID
+            }
             else { fields["uniqueContextId"] = .string(realm.uniqueID) }
         }
         return fields

@@ -11,7 +11,7 @@ from catalog import LANES, catalog_metrics, load_frozen, normalize_catalog
 from mcp_stdio import FixtureMCP
 from scenario_format import prepare_scenario
 from tokenizer import TOKENIZER_VERSION, self_test, within_token_cap
-from transcript import percent_reduction, replay_scenario
+from transcript import meets_reduction, percent_reduction, replay_scenario
 
 
 BENCH_DIR = Path(__file__).resolve().parents[1]
@@ -27,20 +27,20 @@ def read_json(path):
 
 def load_budgets():
     budgets = read_json(BASELINE_DIR / "budgets.json")
-    if budgets["version"] != 1 or budgets["encoding"] != "o200k_base":
+    if budgets["version"] != 2 or budgets["encoding"] != "o200k_base":
         raise ValueError("Unsupported benchmark budgets")
     catalog = budgets["catalog_max_tokens"]
-    tasks = budgets["tasks"]
     if any(type(catalog[lane]) is not int or catalog[lane] <= 0 for lane in LANES):
         raise ValueError("Invalid catalog budgets")
-    if any(type(tasks[key]) is not int for key in (
-        "min_token_reduction_percent", "min_decision_round_trip_ratio", "max_v2_duplicate_images",
-    )) or not (
-        0 <= tasks["min_token_reduction_percent"] <= 100
-        and tasks["min_decision_round_trip_ratio"] >= 1
-        and tasks["max_v2_duplicate_images"] >= 0
-    ):
-        raise ValueError("Invalid task budgets")
+    expected = {"batchable": {"warm_percent", "decision_ratio"}, "large_lookup": {"warm_percent", "cold_percent"},
+                "safety_recovery_isolation": {"cold_percent"}}
+    if ({name: set(limits) for name, limits in budgets["classes"].items()} != expected or len(budgets["scenarios"]) != 10 or
+            set(budgets["scenarios"].values()) != set(expected) or set(budgets["aggregate"]) != {"warm_percent", "cold_percent", "combined_catalog_percent"}):
+        raise ValueError("Invalid suite budget inventory")
+    for limits in [budgets["aggregate"], *budgets["classes"].values()]:
+        for name, value in limits.items():
+            if type(value) is not int or not (value >= 1 if name == "decision_ratio" else 0 <= value <= 100):
+                raise ValueError("Invalid efficiency budget")
     return budgets
 
 
@@ -78,9 +78,37 @@ def compare_catalog(lane, v1, v2, budgets):
     }
 
 
+def aggregate_report(report, budgets, suite):
+    limits, encoding = budgets["aggregate"], budgets["encoding"]
+    gates, metrics = {}, {}
+
+    def reduction(name, counts, minimum):
+        before, after = counts
+        metrics[name] = {"v1": before, "v2": after, "reduction_percent": percent_reduction(before, after), "minimum_percent": minimum}
+        gates[name] = meets_reduction(before, after, minimum)
+
+    if "catalog" in report:
+        catalogs = report["catalog"]
+        gates["catalog_inventory"] = set(catalogs) == set(LANES)
+        reduction("combined_catalog", [sum(catalogs[lane][s][encoding] for lane in ("desktop", "chrome") if lane in catalogs)
+                                       for s in ("v1", "v2")], limits["combined_catalog_percent"])
+    if suite and "tasks" in report:
+        tasks = report["tasks"]
+        gates["scenario_inventory"] = set(tasks) == set(budgets["scenarios"])
+        for temp in ("warm", "cold"):
+            reduction(temp, [sum(row[s][temp][encoding] for row in tasks.values()) for s in ("v1", "v2")], limits[temp + "_percent"])
+        checks = [check for row in tasks.values() for check in row["v2"]["oracle"]]
+        metrics["v2_oracle"] = {"passed": sum(c["passed"] for c in checks), "total": len(checks)}
+        gates["live_v2_oracle"] = bool(checks) and all(c["passed"] for c in checks) and all(
+            row["gates"].get("live_v2_state", False) for row in tasks.values())
+        metrics["duplicate_images"] = sum(row["v2"]["duplicate_images"] for row in tasks.values())
+        gates["image_dedup"] = metrics["duplicate_images"] == 0
+    return {"metrics": metrics, "gates": gates, "passed": all(gates.values())}
+
+
 def run(args):
     report = {
-        "version": 1, "mode": args.mode, "transcript_projection": "lanes-model-text-jsonl-v1",
+        "version": 2, "mode": args.mode, "transcript_projection": "lanes-model-text-jsonl-v1",
         "tokenizer": {"name": "tiktoken", "version": TOKENIZER_VERSION}, "errors": [],
     }
     try:
@@ -94,6 +122,7 @@ def run(args):
     executable = discover_executable(args.lanesctl)
     candidates = {}
     instructions = {}
+    suite = args.scenarios_dir.resolve() == (BENCH_DIR / "scenarios").resolve()
     if args.mode in ("catalog", "all"):
         report["catalog_source"] = "export" if args.v2_catalog is not None else "live_fixture_mcp"
         report["catalog"] = {}
@@ -125,6 +154,7 @@ def run(args):
                     evidence = read_json(evidence_path) if evidence_path is not None and evidence_path.is_file() else None
                     scenario = prepare_scenario(read_json(path), family, path, evidence)
                     ident = scenario["id"]
+                    suite |= "suiteOracle" in scenario or f"{family}/{ident}" in budgets["scenarios"]
                     if not isinstance(ident, str) or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", ident) is None or ident in seen:
                         raise ValueError("Invalid or duplicate scenario ID")
                     seen.add(ident)
@@ -134,7 +164,10 @@ def run(args):
                     )
                 except BENCH_ERRORS as exc:
                     report["errors"].append(f"Task {path.relative_to(args.scenarios_dir)}: {exc}")
-    report["passed"] = not report["errors"] and all(
+    report["aggregate"] = aggregate_report(report, budgets, suite)
+    if "tasks" in report:
+        report["task_scope"] = "benchmark_suite" if suite else "runner_fixture_only"
+    report["passed"] = not report["errors"] and report["aggregate"]["passed"] and all(
         row["passed"] for section in ("catalog", "tasks") for row in report.get(section, {}).values()
     )
     return report
@@ -173,6 +206,18 @@ def markdown(report):
             failed = ", ".join(gate for gate, passed in row["gates"].items() if not passed)
             outcome = f"FAIL: {failed}" if failed else "PASS"
             lines.append(f"| {name} | {cold} | {warm} | {turns} | {images} | {outcome} |")
+    if aggregate := report.get("aggregate"):
+        lines.append("")
+        for name, metric in aggregate["metrics"].items():
+            if isinstance(metric, dict) and "reduction_percent" in metric:
+                lines.append(f"- {name}: {metric['v1']:,} → {metric['v2']:,} ({metric['reduction_percent']}% reduction; minimum {metric['minimum_percent']}%)")
+            elif name == "v2_oracle":
+                lines.append(f"- v2 oracle: {metric['passed']}/{metric['total']} assertions passed")
+            else:
+                lines.append(f"- {name}: {metric}")
+        failed = [gate for gate, passed in aggregate["gates"].items() if not passed]
+        if failed:
+            lines.append("- Failed aggregate gates: " + ", ".join(failed))
     if report["errors"]:
         lines += ["", *(f"- {error}" for error in report["errors"])]
     return "\n".join(lines)

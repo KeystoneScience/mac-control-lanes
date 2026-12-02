@@ -196,6 +196,11 @@ extension InputAction {
 }
 
 extension JSONValue {
+    func matchesInputScalar(_ other: JSONValue?) -> Bool {
+        if case .string(let expected) = self { return other?.stringValue?.utf16.elementsEqual(expected.utf16) == true }
+        return self == other
+    }
+
     var isScalar: Bool {
         switch self {
         case .string(let value): value.utf16.count <= 16384

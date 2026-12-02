@@ -91,15 +91,19 @@ extension MCLDesktopObserveTests {
                     RectValue(x: 0, y: 0, width: .infinity, height: 2), RectValue(x: 110, y: 0, width: 11, height: 2)] {
             #expect(throws: MCLError.self) { try WindowCapturer.geometry(bounds: bounds, crop: bad, maxEdge: nil) }
         }
-        #expect(try WindowCapturer.geometry(bounds: bounds, crop: nil, maxEdge: nil).edge == 768)
+        #expect(try WindowCapturer.geometry(bounds: bounds, crop: nil, maxEdge: nil).edge == 640)
         #expect(try WindowCapturer.geometry(bounds: bounds, crop: nil, maxEdge: Int.max).edge == 1600)
     }
 
     @Test func highEntropyImageFitsTransportCeiling() throws {
         let frame = try makeFrame(width: 1600, height: 1200, noise: true)
+        let png = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, frame, nil)
+        #expect(CGImageDestinationFinalize(destination) && png.length > MCLConstants.maxInlineImageBytes)
         let payload = try WindowCapturer().encode(frame, bounds: RectValue(x: 0, y: 0, width: 1600, height: 1200), crop: nil, maxEdge: 9999)
         let bytes = try #require(payload.dataBase64.flatMap { Data(base64Encoded: $0) })
-        #expect(bytes.count <= 512 * 1024 && payload.width <= 1600 && payload.height <= 1200)
+        #expect(bytes.count <= 512 * 1024 && payload.width < frame.width && payload.height < frame.height)
         #expect(abs(Double(payload.width) / Double(payload.height) - 4.0 / 3.0) < 0.01)
         #expect(payload.mimeType == "image/jpeg")
     }

@@ -22,6 +22,7 @@ enum CompactNotation {
 
     static func quote(_ value: String) -> String {
         var output = "\""
+        output.reserveCapacity(value.utf8.count + 2)
         for scalar in value.unicodeScalars {
             switch scalar.value {
             case 0x22: output += "\\\""
@@ -37,7 +38,8 @@ enum CompactNotation {
                 }
             }
         }
-        return output + "\""
+        output.append("\"")
+        return output
     }
 
     static func atom(_ value: String) -> String {
@@ -58,9 +60,43 @@ enum CompactNotation {
 
     static func estimate(_ text: String) -> Int { (text.utf8.count + 2) / 3 }
 
+    private static let alphabet = Array("0123456789abcdef".utf8)
+
+    static func hex(_ bytes: some Sequence<UInt8>) -> String {
+        var result: [UInt8] = []
+        result.reserveCapacity(64)
+        for byte in bytes { result.append(alphabet[Int(byte >> 4)]); result.append(alphabet[Int(byte & 15)]) }
+        return String(decoding: result, as: UTF8.self)
+    }
+
+    static func equal(_ left: String?, _ right: String?) -> Bool {
+        if let left, let right { return left.utf8.elementsEqual(right.utf8) }
+        return left == nil && right == nil
+    }
+
     static func excerpt(_ value: String, limit: Int) -> (text: String, more: Bool) {
         let end = value.index(value.startIndex, offsetBy: max(0, limit), limitedBy: value.endIndex) ?? value.endIndex
-        return end == value.endIndex ? (value, false) : (String(value[..<end]) + "…", true)
+        guard end != value.endIndex else { return (value, false) }
+        var cut = end
+        if value.utf8[..<end].contains(0xe2) {
+            var open: [String.Index] = [], isolates: [Int] = []
+            let scalars = value.unicodeScalars[..<end]
+            scan: for position in scalars.indices {
+                switch scalars[position].value {
+                case 0x2066...0x2068: isolates.append(open.count); open.append(position)
+                case 0x202a, 0x202b, 0x202d, 0x202e: open.append(position)
+                case 0x202c:
+                    guard open.count > (isolates.last.map { $0 + 1 } ?? 0) else { cut = position; break scan }
+                    open.removeLast()
+                case 0x2069:
+                    guard let isolate = isolates.popLast() else { cut = position; break scan }
+                    open.removeSubrange(isolate...)
+                default: break
+                }
+            }
+            cut = open.first ?? cut
+        }
+        return (String(value[..<cut]) + "…", true)
     }
 
     static func node(_ source: SemanticNode, parent: String?, value: String?, bounds: Bool, counts: Bool = true) -> SemanticNode {
@@ -69,10 +105,10 @@ enum CompactNotation {
             label = label?.replacingOccurrences(of: secret, with: "<redacted>")
         }
         return SemanticNode(ref: source.ref, parentRef: parent, role: source.role, subrole: source.subrole,
-                     label: label, value: source.secure ? "<redacted>" : value, focused: source.focused,
+                     label: label, value: source.secure ? "<redacted>" : value, identifier: source.secure ? nil : source.identifier, focused: source.focused,
                      selected: source.selected, enabled: source.enabled, checked: source.checked,
                      secure: source.secure, visible: source.visible, actions: source.actions,
-                     bounds: bounds ? source.bounds : nil, childCount: counts ? source.childCount : nil,
+                     bounds: bounds ? source.bounds.flatMap { [$0.x, $0.y, $0.width, $0.height].allSatisfy(\.isFinite) ? $0 : nil } : nil, childCount: counts ? source.childCount : nil,
                      extraState: source.secure ? nil : source.extraState)
     }
 
@@ -88,18 +124,22 @@ enum CompactNotation {
         else if let value = node.value { fields["value"] = atom(value) }
         if more { fields["more"] = "text" }
         if let subrole = node.subrole, !subrole.isEmpty { fields["kind"] = atom(subrole) }
+        if let identifier = node.identifier { fields["id"] = atom(identifier) }
         if !node.actions.isEmpty { fields["actions"] = node.actions.sorted().map(atom).joined(separator: ",") }
         if let state = node.extraState, !state.isEmpty {
             fields["state"] = state.keys.sorted().map { quote($0) + ":" + quote(state[$0]!) }.joined(separator: ",")
         }
         if let box = node.bounds {
-            fields["box"] = [box.x, box.y, box.width, box.height].map { String($0) }.joined(separator: ",")
+            fields["box"] = [box.x, box.y, box.width, box.height].map {
+                let number = String($0)
+                return number.hasSuffix(".0") ? number.dropLast(2) : number[...]
+            }.joined(separator: ",")
         }
         return fields
     }
 
     static let fieldOrder = ["role", "label", "rows", "items", "seen", "total", "shown", "focused", "selected",
-                             "enabled", "visible", "checked", "value", "more", "kind", "actions", "state", "box"]
+                             "enabled", "visible", "checked", "value", "more", "kind", "id", "actions", "state", "box"]
 
     static func field(_ key: String, _ value: String?) -> String {
         switch key {
@@ -123,7 +163,10 @@ enum CompactNotation {
         }
         let prefix = escapedBytes(previous), next = escapedBytes(current)
         guard prefix.count >= 8, next.count > prefix.count, next.starts(with: prefix) else { return nil }
-        return "+=\"" + String(decoding: next.dropFirst(prefix.count), as: UTF8.self) + "\""
+        let suffix = next.dropFirst(prefix.count)
+        guard let last = prefix.last, last < 128, last != 0x7d, let first = suffix.first, first < 128,
+              !suffix.starts(with: "\\u".utf8), !(previous.hasSuffix("\\r\"") && suffix.starts(with: "\\n".utf8)) else { return nil }
+        return "+=\"" + String(decoding: suffix, as: UTF8.self) + "\""
     }
 
     static func outlineFields(_ fields: [String: String]) -> [String] {
@@ -145,9 +188,12 @@ struct OutlineRecord: Equatable {
     let depth: Int
     var fields: [String: String]
 
+    static func == (left: Self, right: Self) -> Bool {
+        left.depth == right.depth && CompactNotation.equal(left.ref, right.ref) && CompactNotation.equal(left.parent, right.parent) &&
+        left.fields.count == right.fields.count && left.fields.allSatisfy { CompactNotation.equal($0.value, right.fields[$0.key]) }
+    }
+
     var body: String {
         ([CompactNotation.atom(ref)] + CompactNotation.outlineFields(fields)).joined(separator: " ")
     }
-
-    var line: String { String(repeating: " ", count: depth) + body }
 }

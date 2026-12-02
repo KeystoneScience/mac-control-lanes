@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import MCLBrowserEngine
 import MCLContracts
 import SQLite3
@@ -20,6 +21,80 @@ import Testing
     }
     private let cookieSchema = "CREATE TABLE cookies(host_key TEXT, expires_utc INTEGER, last_access_utc INTEGER, is_persistent INTEGER)"
     private let historySchema = "CREATE TABLE urls(url TEXT, last_visit_time INTEGER)"
+
+    @Test(arguments: [false, true]) func exclusiveWALFallsBackToCommittedCookieAndHistoryWithoutRetainedDescriptors(staleSHM: Bool) throws {
+        let folder = try directory(); defer { try? FileManager.default.removeItem(at: folder) }
+        let network = folder.appendingPathComponent("Network")
+        try FileManager.default.createDirectory(at: network, withIntermediateDirectories: true)
+        try execute(folder.appendingPathComponent("Cookies"), cookieSchema)
+        try Data().write(to: network.appendingPathComponent("NetworkDataMigrated"))
+        let cookies = network.appendingPathComponent("Cookies"), history = folder.appendingPathComponent("History")
+        var writers: [OpaquePointer] = []
+        defer { for writer in writers { sqlite3_close_v2(writer) } }
+        for (file, schema, insert) in [(cookies, cookieSchema, "INSERT INTO cookies VALUES('example.test',0,\(ticks),0)"),
+                                      (history, historySchema, "INSERT INTO urls VALUES('https://example.test/account/',\(ticks))")] {
+            var handle: OpaquePointer?
+            try #require(sqlite3_open(file.path, &handle) == SQLITE_OK); let writer = try #require(handle); writers.append(writer)
+            try #require(sqlite3_exec(writer, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \(schema); PRAGMA wal_checkpoint(TRUNCATE); \(insert); BEGIN IMMEDIATE; \(insert)", nil, nil, nil) == SQLITE_OK)
+            try #require(sqlite3_db_cacheflush(writer) == SQLITE_OK)
+            #expect(!FileManager.default.fileExists(atPath: file.path + "-shm"))
+            if staleSHM {
+                try Data().write(to: URL(fileURLWithPath: file.path + "-shm"))
+                var blocked: OpaquePointer?
+                defer { sqlite3_close_v2(blocked) }
+                try #require(sqlite3_open_v2(file.path, &blocked, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+                #expect(sqlite3_exec(blocked, "SELECT count(*) FROM sqlite_schema", nil, nil, nil) == SQLITE_BUSY)
+            }
+        }
+        let reader = ChromeProfileAuthReader(profiles: [.init(name: "WAL", directory: folder)], now: { instant })
+        for _ in 0..<8 {
+            let row = try #require(reader.report(site: "example.test")["profiles"]?.arrayValue?.first)
+            #expect(row["status"] == .string("likely_signed_in"))
+            #expect(row["cookie_count"] == .int(1) && row["history_match_count"] == .int(1))
+        }
+        #expect(FileManager.default.fileExists(atPath: history.path + "-shm") == staleSHM)
+        #expect(FileManager.default.fileExists(atPath: cookies.path + "-shm") == staleSHM)
+        let canonical = try #require(realpath(folder.path, nil)); defer { free(canonical) }
+        let resolved = String(cString: canonical) + "/"
+        func databaseDescriptors() throws -> [Int32] {
+            try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap(Int32.init).filter { descriptor in
+                var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                return fcntl(descriptor, F_GETPATH, &path) == 0 && String(decoding: path.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self).hasPrefix(resolved)
+            }
+        }
+        #expect(try databaseDescriptors().count >= writers.count)
+        while let writer = writers.popLast() { #expect(sqlite3_close(writer) == SQLITE_OK) }
+        #expect(try databaseDescriptors().isEmpty)
+    }
+
+    @Test func migrationCheckpointSelectsAuthoritativeStoreAndDoesNotResurrectLegacyMetadata() throws {
+        let folder = try directory(); defer { try? FileManager.default.removeItem(at: folder) }
+        let network = folder.appendingPathComponent("Network"), legacy = folder.appendingPathComponent("Cookies"), current = network.appendingPathComponent("Cookies")
+        try FileManager.default.createDirectory(at: network, withIntermediateDirectories: true)
+        try execute(legacy, "\(cookieSchema); INSERT INTO cookies VALUES('example.test',0,\(ticks),0);")
+        try execute(current, cookieSchema)
+        let reader = ChromeProfileAuthReader(profiles: [.init(name: "Test", directory: folder)], now: { instant })
+        func count() throws -> JSONValue? { try reader.report(site: "example.test")["profiles"]?.arrayValue?.first?["cookie_count"] }
+        #expect(try count() == .int(1))
+        try Data().write(to: network.appendingPathComponent("NetworkDataMigrated"))
+        #expect(try count() == .int(0))
+        try FileManager.default.removeItem(at: current)
+        #expect(try count() == nil)
+    }
+
+    @Test func rejectsLinkedSidecarsWithoutReadingOrReplacingThem() throws {
+        let folder = try directory(); defer { try? FileManager.default.removeItem(at: folder) }
+        let cookies = folder.appendingPathComponent("Cookies"), other = folder.appendingPathComponent("unrelated")
+        try execute(cookies, cookieSchema); try Data([1, 2, 3]).write(to: other)
+        let reader = ChromeProfileAuthReader(profiles: [.init(name: "Test", directory: folder)])
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = URL(fileURLWithPath: cookies.path + suffix)
+            try FileManager.default.createSymbolicLink(at: sidecar, withDestinationURL: other)
+            #expect(try reader.report(site: "example.test")["profiles"]?.arrayValue?.first?["status"] == .string("unavailable"))
+            try FileManager.default.removeItem(at: sidecar)
+        }
+        #expect(try Data(contentsOf: other) == Data([1, 2, 3]))
+    }
 
     @Test func offlineRouteUsesMetadataOnlyAndNeverOpensBackend() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }

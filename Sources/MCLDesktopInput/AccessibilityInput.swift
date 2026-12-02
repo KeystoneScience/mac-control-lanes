@@ -4,7 +4,7 @@ import MCLContracts
 
 struct TextSplice {
     let expected: String, caret: NSRange
-    init(source: String, range: NSRange, insertion: String) throws {
+    static func validate(_ range: NSRange, in source: String) throws {
         guard source.utf16.count <= 262144, range.location >= 0, range.length >= 0,
             range.location <= source.utf16.count, range.length <= source.utf16.count - range.location,
             Range(range, in: source) != nil
@@ -15,35 +15,42 @@ struct TextSplice {
                 throw failure(.staleRef)
             }
         }
-        expected = utf16.replacingCharacters(in: range, with: insertion)
+    }
+
+    init(source: String, range: NSRange, insertion: String) throws {
+        try Self.validate(range, in: source)
+        guard insertion.utf16.count <= 262144 - (source.utf16.count - range.length) else {
+            throw failure(.unsupported)
+        }
+        expected = (source as NSString).replacingCharacters(in: range, with: insertion)
         caret = NSRange(location: range.location + insertion.utf16.count, length: 0)
+    }
+
+    static func edit(source: String, selected: NSRange, replaceAll: Bool, insertion: String) throws -> TextSplice {
+        if replaceAll { try validate(selected, in: source) }
+        return try TextSplice(
+            source: source, range: replaceAll ? NSRange(location: 0, length: source.utf16.count) : selected,
+            insertion: insertion)
     }
 
     static func selection(source: String, fields: InputArguments) throws -> NSRange {
         let text = source as NSString
         let needle = try fields.string("text", max: 16384)
         let prefix = fields["prefix"]?.stringValue ?? ""
-        let suffix = fields["suffix"]?.stringValue ?? ""
+        let pattern = prefix + needle + (fields["suffix"]?.stringValue ?? "")
+        let prefixLength = prefix.utf16.count, length = needle.utf16.count
         var hit: NSRange?
         var start = 0
         while start < text.length {
             let found = text.range(
-                of: needle, options: .literal, range: NSRange(location: start, length: text.length - start))
+                of: pattern, options: .literal, range: NSRange(location: start, length: text.length - start))
             if found.location == NSNotFound { break }
-            let end = NSMaxRange(found)
-            let before = prefix.utf16.count
-            let after = suffix.utf16.count
-            if found.location >= before, end <= text.length - after,
-                text.substring(with: NSRange(location: found.location - before, length: before)).utf16.elementsEqual(
-                    prefix.utf16),
-                text.substring(with: NSRange(location: end, length: after)).utf16.elementsEqual(suffix.utf16)
-            {
-                guard hit == nil else { throw failure(.ambiguousTarget) }
-                hit = found
-            }
+            guard hit == nil else { throw failure(.ambiguousTarget) }
+            hit = NSRange(location: found.location + prefixLength, length: length)
             start = found.location + 1
         }
         guard let hit else { throw failure(.staleRef) }
+        try validate(hit, in: source)
         switch fields["edge"]?.stringValue {
         case "before": return .init(location: hit.location, length: 0)
         case "after": return .init(location: NSMaxRange(hit), length: 0)
@@ -52,26 +59,63 @@ struct TextSplice {
     }
 }
 
+@MainActor func settledInput(
+    _ fence: InputFence, clock: InputClock = .init(),
+    matches: () throws -> Bool
+) async throws -> Bool {
+    let deadline = clock.now() + 0.10
+    for attempt in 0...5 {
+        try fence.check()
+        if attempt > 0 && clock.now() > deadline { break }
+        if try matches() { try fence.check(); return true }
+        let remaining = deadline - clock.now()
+        if attempt == 5 || remaining <= 0 { break }
+        try await clock.sleep(min(0.02, remaining))
+    }
+    return false
+}
+
 enum TextWriteRoute {
     case selectedText, plainValue
 
     static func choose(
         selectedSettable: Bool, wholeSelection: Bool, replaceAll: Bool, plainValueAvailable: Bool, notes: Bool
     ) -> Self? {
-        if selectedSettable { return !replaceAll || wholeSelection ? .selectedText : nil }
+        if selectedSettable && (!replaceAll || wholeSelection) { return .selectedText }
         return plainValueAvailable && !notes ? .plainValue : nil
     }
 
     func plan(
-        check: @escaping PreparedInput.Check, splice: TextSplice, insertion: String,
+        check: @escaping PreparedInput.Check, splice: TextSplice, insertion: String, clock: InputClock = .init(),
         write: @escaping @MainActor @Sendable (TextWriteRoute, String) throws -> Void,
-        readback: @escaping @MainActor @Sendable () throws -> (String, NSRange?)
+        readback: @escaping @MainActor @Sendable () throws -> (String?, NSRange?)
     ) -> PreparedInput {
-        PreparedInput(check: check) { _ in
+        PreparedInput(check: check) { fence in
             try write(self, self == .selectedText ? insertion : splice.expected)
-            let (observed, caret) = try readback()
-            return InputEffect(observed.utf16.elementsEqual(splice.expected.utf16) && caret == splice.caret)
+            return try await InputEffect(
+                settledInput(fence, clock: clock) {
+                    let (observed, caret) = try readback()
+                    return observed?.utf16.elementsEqual(splice.expected.utf16) == true && caret == splice.caret
+                })
         }
+    }
+}
+
+@MainActor func advertisedAction(
+    check: @escaping PreparedInput.Check,
+    enabled: @escaping @MainActor @Sendable () -> Bool,
+    advertised: @escaping @MainActor @Sendable () throws -> Bool,
+    perform: @escaping @MainActor @Sendable () throws -> Void,
+    witness: @escaping @MainActor @Sendable () throws -> Bool
+) throws -> PreparedInput? {
+    guard try advertised() else { return nil }
+    let gate: PreparedInput.Check = {
+        try check()
+        guard enabled(), try advertised() else { throw failure(.staleRef) }
+    }
+    return PreparedInput(check: gate) { fence in
+        try perform()
+        return try await InputEffect(settledInput(fence, matches: witness))
     }
 }
 
@@ -125,19 +169,25 @@ extension LiveMacOSInputDriver {
             if action.intent == .selectText {
                 guard try canSet(node, kAXSelectedTextRangeAttribute) else { return nil }
                 let range = try TextSplice.selection(source: source, fields: action.fields)
-                return PreparedInput(check: sameText) { _ in
+                return PreparedInput(check: sameText) { fence in
                     var nativeRange = CFRange(location: range.location, length: range.length)
                     guard let value = AXValueCreate(.cfRange, &nativeRange) else { throw failure(.internalError) }
                     try self.write(node, kAXSelectedTextRangeAttribute, value)
-                    try sameText()
-                    return InputEffect(self.selectedRange(node) == range)
+                    return try await InputEffect(
+                        settledInput(fence) {
+                            try sameText()
+                            let matches = self.selectedRange(node) == range
+                            try check()
+                            return matches
+                        })
                 }
             }
             guard let selected = selectedRange(node) else { throw failure(.staleRef) }
             let replacement = try action.fields.string("text", empty: true, max: 16384)
             let replaceAll = action.fields["mode"]?.stringValue == "replace"
-            let affected = replaceAll ? NSRange(location: 0, length: source.utf16.count) : selected
-            let splice = try TextSplice(source: source, range: affected, insertion: replacement)
+            let wholeSelection = selected == NSRange(location: 0, length: source.utf16.count)
+            let splice = try TextSplice.edit(
+                source: source, selected: selected, replaceAll: replaceAll, insertion: replacement)
             let useSelection = try canSet(node, kAXSelectedTextAttribute)
             let pre: PreparedInput.Check = {
                 try sameText()
@@ -148,12 +198,14 @@ extension LiveMacOSInputDriver {
             }
             let notes = observed.descriptor.process.bundleID == "com.apple.Notes"
             var plain = false
-            if !useSelection, !notes, let ref = action.ref, observed.plainTextRefs.contains(ref) {
+            if (!useSelection || (replaceAll && !wholeSelection)), !notes, let ref = action.ref,
+                observed.plainTextRefs.contains(ref)
+            {
                 plain = try canSet(node, kAXValueAttribute)
             }
             guard
                 let route = TextWriteRoute.choose(
-                    selectedSettable: useSelection, wholeSelection: selected == affected, replaceAll: replaceAll,
+                    selectedSettable: useSelection, wholeSelection: wholeSelection, replaceAll: replaceAll,
                     plainValueAvailable: plain, notes: notes)
             else { return nil }
             return route.plan(check: pre, splice: splice, insertion: replacement) { route, text in
@@ -161,7 +213,7 @@ extension LiveMacOSInputDriver {
                     node, route == .selectedText ? kAXSelectedTextAttribute : kAXValueAttribute, text as CFString)
             } readback: {
                 try check()
-                let result = (try self.boundedText(node), self.selectedRange(node))
+                let result = (try? self.boundedText(node), self.selectedRange(node))
                 try check()
                 return result
             }
@@ -172,7 +224,7 @@ extension LiveMacOSInputDriver {
             return PreparedInput(check: check) { _ in
                 try self.write(node, kAXValueAttribute, self.native(value))
                 try check()
-                return InputEffect(self.scalar(self.read(node, kAXValueAttribute)) == value)
+                return InputEffect(value.matchesInputScalar(self.scalar(self.read(node, kAXValueAttribute))))
             }
         case .click, .menu, .ax:
             guard action.ref != nil else { return nil }
@@ -186,18 +238,17 @@ extension LiveMacOSInputDriver {
                 throw failure(.staleRef)
             }
             let name = action.fields["name"]?.stringValue ?? kAXPressAction
-            guard try advertises(node, name) else { return nil }
-            return PreparedInput(check: {
-                try check()
-                guard self.read(node, kAXEnabledAttribute) as? Bool == true, try self.advertises(node, name) else {
-                    throw failure(.staleRef)
-                }
-            }) { _ in
+            return try advertisedAction(
+                check: check, enabled: { self.read(node, kAXEnabledAttribute) as? Bool == true },
+                advertised: { try self.advertises(node, name) },
+                perform: {
                 guard AXUIElementPerformAction(node, name as CFString) == .success else {
                     throw failure(.outcomeUnknown)
                 }
+                }
+            ) {
                 try check()
-                return InputEffect(observed.witness(action))
+                return observed.witness(action)
             }
         default: return nil
         }

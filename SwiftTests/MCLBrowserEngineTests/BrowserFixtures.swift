@@ -15,17 +15,20 @@ actor FixtureBackend: BrowserBackendSessionProtocol {
     var writes: [BrowserNodeAction] = [], validated: [Int] = [], closed: [String] = [], released: [String] = []
     var failAt: Int?, unknownAt: Int?, navigateAt: Int?, staleNode: Int?, captures: [BrowserNodeBinding?] = []
     var evalCount = 0, detached = false, frameGeneration: UInt64 = 1
+    var rasterOverride: BrowserRaster?, teardownErrors = Set<String>()
+    func setRaster(_ raster: BrowserRaster?) { rasterOverride = raster }
+    func setTeardownErrors(_ errors: Set<String>) { teardownErrors = errors }
     func simulate(fail: Int? = nil, unknown: Int? = nil, navigate: Int? = nil, stale: Int? = nil) { failAt = fail; unknownAt = unknown; navigateAt = navigate; staleNode = stale }
     func changeFrame() { frameGeneration += 1 }
     func navigation(_ outcome: BrowserNavigationOutcome) { nav = outcome }
-    func tabs() -> [BrowserBackendTab] { pages }
+    func tabs() throws -> [BrowserBackendTab] { if teardownErrors.contains("list") { throw failure(.busy) }; return pages }
     func createTab(url: URL?) -> BrowserBackendTab {
         let tab = BrowserBackendTab(id: UUID().uuidString, provenance: .created, url: url?.absoluteString ?? "about:blank", documentGeneration: 1, evaluationAllowed: true)
         pages.append(tab); return tab
     }
-    func closeCreatedTab(id: String) { closed.append(id); pages.removeAll { $0.id == id } }
-    func releaseTab(id: String) { released.append(id); pages.removeAll { $0.id == id } }
-    func detachSession() { detached = true }
+    func closeCreatedTab(id: String) throws { closed.append(id); if teardownErrors.contains(id) { throw failure(.outcomeUnknown) }; pages.removeAll { $0.id == id } }
+    func releaseTab(id: String) throws { released.append(id); if teardownErrors.contains(id) { throw failure(.outcomeUnknown) }; pages.removeAll { $0.id == id } }
+    func detachSession() throws { detached = true; if teardownErrors.contains("detach") { throw failure(.outcomeUnknown) } }
     func navigate(tab: BrowserBackendTab, to: BrowserNavigation) -> BrowserNavigationOutcome {
         if nav == .committed, let index = pages.firstIndex(where: { $0.id == tab.id }) {
             let url: String
@@ -67,6 +70,7 @@ actor FixtureBackend: BrowserBackendSessionProtocol {
     }
     func captureViewport(tab: BrowserBackendTab, clip: BrowserNodeBinding?) -> BrowserRaster {
         captures.append(clip)
+        if let rasterOverride { return rasterOverride }
         let sample = Data([0x89, 0x50, 0x4e, 0x47, UInt8(truncatingIfNeeded: captures.count)])
         return .init(png: sample, width: 20, height: 15, pixelSHA256: SHA256.hash(data: Data(repeating: 0, count: 20 * 15 * 4)))
     }
@@ -88,7 +92,8 @@ actor FixtureProjector: SemanticProjectorProtocol {
         lastLimit = query.limit
         let nodes = snapshot.nodes.filter { (query.role == nil || $0.role == query.role) && (query.text == nil || $0.label?.contains(query.text!) == true) }
         let start = Int(query.cursor ?? "0")!, page = nodes.dropFirst(start).prefix(query.limit)
-        return .init(receipt: snapshot.revision, matches: page.map { .init(node: $0, ancestorContext: "Billing", score: 1) }, coverage: "loaded", cursor: start + page.count < nodes.count ? String(start + page.count) : nil, compactText: "matches")
+        let labels = Dictionary(uniqueKeysWithValues: snapshot.nodes.compactMap { node in node.label.map { (node.ref, $0) } })
+        return .init(receipt: snapshot.revision, matches: page.map { .init(node: $0, ancestorContext: $0.parentRef.flatMap { labels[$0] }, score: 1) }, coverage: "loaded", cursor: start + page.count < nodes.count ? String(start + page.count) : nil, compactText: "matches")
     }
     func deduplicateImage(clientID: String, targetHandle: String, payload: ImagePayload, force: Bool) -> ImagePayload {
         let key = clientID + targetHandle

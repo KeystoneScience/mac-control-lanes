@@ -98,6 +98,12 @@ class DevArtifactTests(unittest.TestCase):
         shim = DEV / "bin/lanesctl"
         self.assertEqual(shim.resolve(strict=True), self.contents / "Helpers/lanesctl")
 
+    def test_lanesctl_has_no_desktop_capture_or_vm_framework_dependency(self):
+        dependencies = self.run_tool("/usr/bin/otool", "-L", self.contents / "Helpers/lanesctl").stdout.decode().splitlines()[1:]
+        self.assertTrue(any(line.lstrip().startswith("/usr/lib/") for line in dependencies))
+        for line in dependencies:
+            self.assertNotRegex(line, r"/(?:AppKit|ScreenCaptureKit|Virtualization)\.framework/")
+
     def test_inside_out_signatures_and_entitlement_isolation(self):
         main = self.contents / "MacOS/MacControlLanes"
         expected = {main: AUTOMATION, **{helper: None for helper in self.nested_helpers()}}

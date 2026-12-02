@@ -4,6 +4,48 @@ import MCLContracts
 import Testing
 
 @Suite("lanesctl commands") struct CLICommandsTests {
+    @Test func escapedStringsCommentsArraysAndIntegerBases() throws {
+        let harness = try CLIHarness(); defer { harness.cleanup() }
+        let source = #"""
+        engine = "\U0000006Eative" # decoded engine name
+        note = "quote \"# kept\", slash \\" # comment after escaped backslash
+        literal = '# [ ] \n'
+        mask = [0x7f_Ff, 0o7_7, 0b1_0, -9_223_372_036_854_775_808, [+0, false],] # nested
+        desktop = false
+        [remotes.studio]
+        ssh_host = "studio"
+        timeout = +1_0
+        profiles = [ # open array
+          "\u006dain", # comment with ]
+          'work',
+        ]
+        """#
+        let config = try harness.file("strings.toml", source.replacingOccurrences(of: "\n", with: "\r\n"))
+        let report = try harness.run(["status", "--json", "--config", config.path]).json()
+        #expect(report["engine"] == .string("native")); #expect(report["desktop"] == .bool(false))
+        #expect(report["lanes"]?.arrayValue?.contains(.string("chrome-studio-main")) == true)
+        #expect(report["lanes"]?.arrayValue?.contains(.string("chrome-studio-work")) == true)
+    }
+
+    @Test(arguments: ["01", "0_1", "1__0", "0x_1", "-0b1", "1_", "9223372036854775808", "True", "falsey", #""bad\/slash""#, #""\uD800\uDC00""#, #""\U00110000""#, "'raw\u{7f}'", "[true false]", "[1,,2]", "[1,\n# still open"])
+    func invalidConfigAtomsAreNotCoerced(_ atom: String) throws {
+        let harness = try CLIHarness(); defer { harness.cleanup() }
+        let config = try harness.file("invalid.toml", "value = " + atom)
+        let result = try harness.run(["status", "--config", config.path]); #expect(result.code != 0); #expect(result.out.isEmpty)
+    }
+
+    @Test func optionalCapabilitiesReportStagingNotLoading() throws {
+        let harness = try CLIHarness(); defer { harness.cleanup() }
+        _ = try harness.file("v1/tab-groups-extension/manifest.json", #"{"manifest_version":3,"permissions":["tabGroups","nativeMessaging"],"background":{"service_worker":"worker.js"}}"#)
+        _ = try harness.file("v1/tab-groups-extension/worker.js", "")
+        for cmd in ["status", "doctor"] {
+            let checks = try #require(harness.run([cmd, "--json"]).json()["checks"]?.arrayValue)
+            let companion = checks.first { $0["name"] == .string("tab_groups_extension") }
+            #expect(companion?["state"] == .string("tab_groups_staged")); #expect(companion?["next_step"]?.stringValue?.contains("load unpacked") == true)
+            let vm = checks.first { $0["name"] == .string("vm_support") }; #expect(vm?["next_step"]?.stringValue?.isEmpty == false)
+        }
+    }
+
     @Test func configExampleAndV2Tables() throws {
         let harness = try CLIHarness(); defer { harness.cleanup() }
         let example = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("config.example.toml")
@@ -42,6 +84,7 @@ import Testing
         #expect(try harness.run(["--self-test"]).json()["ok"] == .bool(true)); #expect(try harness.run(["--help"]).code == 0)
         let long = "/" + String(repeating: "a", count: 109)
         let report = try harness.run(["status", "--json"], env: ["TMPDIR": long]).json(); #expect(report["broker_socket"] == .string("/tmp/mcl-\(geteuid())/broker.sock"))
+        let invalid = try harness.run(["status", "--json"], env: ["TMPDIR": "relative"]).json(); #expect(invalid["state"] == .string("broker_error")); #expect(invalid["broker_socket"] != report["broker_socket"])
         let tooLong = try harness.run(["mcp", "--lane", "desktop", "--socket", "/" + String(repeating: "é", count: 50)])
         #expect(tooLong.code != 0); #expect(tooLong.out.isEmpty); #expect(tooLong.err.contains("too-long"))
     }

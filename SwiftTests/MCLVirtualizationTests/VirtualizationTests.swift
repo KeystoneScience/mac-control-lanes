@@ -9,8 +9,12 @@ private struct Fixture {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("mcl-vm-test-\(UUID())")
     let store: VMManifestStore
     let id = "studio"
-    init() throws { store = try VMManifestStore(root: root) }
-    func create() throws { try store.create(VMManifest(id: id), lock: store.lock(id)) }
+    init(availableBytes: UInt64 = .max) throws { store = try VMManifestStore(root: root) { _ in availableBytes } }
+    func create() throws {
+        let lock = try store.lock(id)
+        defer { lock.release() }
+        try store.create(VMManifest(id: id), lock: lock)
+    }
     func cleanup() { try? FileManager.default.removeItem(at: root) }
 }
 
@@ -38,6 +42,7 @@ private struct Fixture {
     func gracefulShutdown() throws { events.append("requestStop"); machineState = .stopped }
     func probeGuest() throws -> VMGuestReadiness { guest }
     func showConsole(onClose: @escaping @Sendable () -> Void) throws { consoleClose = onClose }
+    func closeConsole() { consoleClose?(); consoleClose = nil }
     func connectGuest() throws -> VMGuestConnection { throw failure }
     var failure: MCLError { MCLError(code: .unsupported, message: "fixture failure") }
 }
@@ -63,7 +68,13 @@ private struct AuthPair: Sendable {
     }
 }
 
-@Suite struct MCLVirtualizationTests {
+private final class TestBundleMarker: NSObject {}
+
+private var lanesVMExecutable: URL {
+    Bundle(for: TestBundleMarker.self).bundleURL.deletingLastPathComponent().appendingPathComponent("lanes-vm")
+}
+
+@Suite(.serialized) struct MCLVirtualizationTests {
     @Test func manifestCRUDAndSparseAllocation() throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let store = fixture.store, id = fixture.id, lock = try store.lock(id)
@@ -166,6 +177,32 @@ private struct AuthPair: Sendable {
         #expect(target.events == ["validate", "restore", "resume"])
     }
 
+    @MainActor @Test func oldWindowCloseCannotReleaseNewConsoleLease() async throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }; try fixture.create()
+        let machine = FakeMachine(), supervisor = VMSupervisor(store: fixture.store) { _, _ in machine }
+        _ = try await supervisor.start(id: fixture.id); try await supervisor.login(id: fixture.id)
+        let oldClose = try #require(machine.consoleClose)
+        machine.machineState = .stopped
+        _ = try await supervisor.start(id: fixture.id); #expect(machine.consoleClose == nil)
+        try await supervisor.login(id: fixture.id)
+        oldClose(); await Task.yield()
+        await #expect(throws: MCLError.self) { try await supervisor.suspendToDisk(id: fixture.id) }
+        await #expect(throws: MCLError.self) { try await supervisor.prepareForTermination() }
+    }
+
+    @MainActor @Test func suspendNeverClobbersUncommittedCheckpoint() async throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }; try fixture.create()
+        let machine = FakeMachine(), supervisor = VMSupervisor(store: fixture.store) { _, _ in machine }
+        _ = try await supervisor.start(id: fixture.id)
+        let paths = try fixture.store.paths(fixture.id), marker = Data("previous checkpoint".utf8)
+        try marker.write(to: paths.saved)
+        await #expect(throws: MCLError.self) { try await supervisor.suspendToDisk(id: fixture.id) }
+        let temp = paths.directory.appendingPathComponent("new-checkpoint")
+        try Data([1, 2, 3]).write(to: temp)
+        #expect(throws: (any Error).self) { try VMManifestStore.publishFile(temp, to: paths.saved, replacing: false) }
+        #expect(try Data(contentsOf: paths.saved) == marker); #expect(machine.machineState == .running)
+    }
+
     @MainActor @Test(arguments: ["bytes", "config", "disk", "framework"]) func incompatibleRestoreNeverColdBoots(damage: String) async throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }; try fixture.create()
         let id = fixture.id, store = fixture.store, machine = FakeMachine(), supervisor = VMSupervisor(store: store) { _, _ in machine }
@@ -200,6 +237,165 @@ private struct AuthPair: Sendable {
     }
 
     @Test func authenticatedSocketpairRoundTrip() async throws { try await VMChannelSelfTest.run() }
+
+    @Test func simultaneousFullDuplexUsesDisjointNonces() async throws {
+        let pair = try AuthPair(), (host, guest) = try await pair.handshake()
+        let payload = String(repeating: "x", count: 4096)
+        @Sendable func lines(_ prefix: String) -> [Data] {
+            (0..<64).map { Data("{\"jsonrpc\":\"2.0\",\"id\":\"\(prefix)-\($0)\",\"method\":\"\(payload)\"}\n".utf8) }
+        }
+        var nonces = Set<Data>()
+        for counter in Array(UInt64(0)...64) + [UInt64.max - 1] {
+            for role in [VsockPeerRole.host, .guest] {
+                let nonce = try role.nonce(sequence: counter)
+                #expect(nonces.insert(nonce.withUnsafeBytes { Data($0) }).inserted)
+            }
+        }
+        let requests = lines("host"), responses = lines("guest")
+        async let sendHost: Void = backgroundIO { for line in requests { try host.sendLine(line) } }
+        async let sendGuest: Void = backgroundIO { for line in responses { try guest.sendLine(line) } }
+        async let readHost = backgroundIO { try responses.map { _ in try host.receiveLine() } }
+        async let readGuest = backgroundIO { try requests.map { _ in try guest.receiveLine() } }
+        let (_, _, toHost, toGuest) = try await (sendHost, sendGuest, readHost, readGuest)
+        #expect(toHost == responses); #expect(toGuest == requests)
+    }
+
+    @Test func encryptedFrameArrivesOneByteAtATime() async throws {
+        let pair = try AuthPair(), (host, guest) = try await pair.handshake()
+        let line = Data("{\"jsonrpc\":\"2.0\",\"method\":\"fragmented\"}\n".utf8)
+        try host.sendLine(line)
+        let ciphertext = try pair.guest.readPacket(limit: 256)
+        let packet = withUnsafeBytes(of: UInt32(ciphertext.count).bigEndian) { Data($0) } + ciphertext
+        async let received = backgroundIO { try guest.receiveLine() }
+        try await backgroundIO {
+            for var byte in packet {
+                guard Darwin.write(pair.host.descriptor, &byte, 1) == 1 else { throw posixFailure("write test fragment") }
+                usleep(1000)
+            }
+        }
+        let delivered = try await received
+        #expect(delivered == line)
+    }
+
+    @Test func ciphertextUnderAnotherSessionKeyIsRejected() async throws {
+        let original = try AuthPair(), other = try AuthPair()
+        let (host, _) = try await original.handshake(), (_, guest) = try await other.handshake()
+        try host.sendLine(Data("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n".utf8))
+        try other.host.writePacket(original.guest.readPacket(limit: 256), limit: 256)
+        #expect(throws: CryptoKitError.self) { try guest.receiveLine() }
+        #expect(throws: (any Error).self) { try guest.receiveLine() }
+    }
+
+    @Test func nonceCounterCannotWrapOrContinueAfterFailure() throws {
+        let key = SymmetricKey(size: .bits256)
+        let expiring = VsockAuthChannel.Direction(key, sender: .host, sequence: .max - 1)
+        _ = try expiring.next { _, counter in counter }
+        #expect(throws: MCLError.self) { try expiring.next { _, _ in Issue.record("nonce wrapped") } }
+        let broken = VsockAuthChannel.Direction(key, sender: .guest)
+        #expect(throws: CryptoKitError.self) { try broken.next { _, _ in throw CryptoKitError.authenticationFailure } }
+        #expect(throws: MCLError.self) { try broken.next { _, _ in Issue.record("reused failed direction") } }
+    }
+
+    @Test func oversizedCiphertextHeaderIsRejectedBeforeReadingPayload() async throws {
+        let pair = try AuthPair(), (_, guest) = try await pair.handshake()
+        var length = UInt32.max.bigEndian
+        #expect(Darwin.write(pair.host.descriptor, &length, 4) == 4)
+        #expect(throws: MCLError.self) { try guest.receiveLine() }
+    }
+
+    @Test func vmDescriptorReleasedOnlyAfterStreamDeinit() throws {
+        let descriptorsReleased = DispatchSemaphore(value: 0)
+        let pair = try AuthPair()
+        var stream: VMStream? = try VMStream(taking: dup(pair.host.descriptor), onRelease: { descriptorsReleased.signal() })
+        var retained = stream
+        stream = nil
+        #expect(descriptorsReleased.wait(timeout: .now()) == .timedOut)
+        try retained?.writePacket(Data([42]), limit: 1)
+        #expect(try pair.guest.readPacket(limit: 1) == Data([42]))
+        retained = nil
+        #expect(descriptorsReleased.wait(timeout: .now() + 1) == .success)
+    }
+
+    @MainActor @Test func saveSpacePreflightRefusesBeforePauseOrFileCreation() async throws {
+        let required = UInt64(8192 + 512) << 20
+        let fixture = try Fixture(availableBytes: required - 1); defer { fixture.cleanup() }; try fixture.create()
+        let machine = FakeMachine(), supervisor = VMSupervisor(store: fixture.store) { _, _ in machine }
+        _ = try await supervisor.start(id: fixture.id)
+        do { _ = try await supervisor.suspendToDisk(id: fixture.id); Issue.record("low-space suspend accepted") }
+        catch let error as NSError { #expect(error.domain == NSPOSIXErrorDomain && error.code == Int(ENOSPC)) }
+        #expect(machine.machineState == .running && machine.events == ["start", "validate"])
+        let paths = try fixture.store.paths(fixture.id)
+        #expect(try fixture.store.load(fixture.id).savedStateDigest == nil)
+        #expect(try !FileManager.default.contentsOfDirectory(atPath: paths.directory.path).contains { $0.hasSuffix(".vzvmsave") })
+        let exact = try VMManifestStore(root: fixture.root) { directory in #expect(directory == paths.directory); return required }
+        try exact.preflightSave(fixture.store.load(fixture.id), in: paths.directory)
+        #expect(try VMManifestStore.freeBytes(at: paths.directory) > 0)
+    }
+
+    @MainActor @Test func terminationKeepsUnsavedVMResidentAndRetryable() async throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }; try fixture.create()
+        let machine = FakeMachine(), supervisor = VMSupervisor(store: fixture.store) { _, _ in machine }
+        _ = try await supervisor.start(id: fixture.id)
+        machine.failSave = true
+        await #expect(throws: MCLError.self) { try await supervisor.prepareForTermination() }
+        #expect(await supervisor.status(id: fixture.id).state == .pausedInRAM)
+        machine.failSave = false
+        try await supervisor.prepareForTermination()
+        #expect(try fixture.store.load(fixture.id).state == .suspendedToDisk && machine.machineState == .stopped)
+        await #expect(throws: MCLError.self) { try await supervisor.start(id: fixture.id) }
+    }
+
+    @Test func controlSocketRecoversStaleButPreservesLiveAndForeignPaths() throws {
+        let root = URL(fileURLWithPath: "/tmp/mcl-ctl-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try VMManifestStore(root: root), endpoint = root.appendingPathComponent(".control.sock")
+        let parked = root.appendingPathComponent("parked.sock")
+        var first: VMControlListener? = try VMControlListener(store: store)
+        #expect(first != nil); #expect(throws: MCLError.self) { try VMControlListener(store: store) }
+        try FileManager.default.moveItem(at: endpoint, to: parked)
+        first?.close(); first = nil
+        try FileManager.default.moveItem(at: parked, to: endpoint)
+        #expect(throws: (any Error).self) { try VMControlListener.connect(root: root) }
+        var current: VMControlListener? = try VMControlListener(store: store)
+        #expect(current != nil); _ = try VMControlListener.connect(root: root)
+        let otherStore = try VMManifestStore(root: root.appendingPathComponent("other"))
+        let other = try VMControlListener(store: otherStore)
+        try FileManager.default.removeItem(at: endpoint)
+        try FileManager.default.moveItem(at: otherStore.root.appendingPathComponent(".control.sock"), to: endpoint)
+        current?.close(); current = nil
+        try withExtendedLifetime(other) {
+            #expect(throws: MCLError.self) { try VMControlListener(store: store) }
+            _ = try VMControlListener.connect(root: root)
+        }
+        try FileManager.default.removeItem(at: endpoint)
+        let sentinel = Data([1, 2, 3]); try sentinel.write(to: endpoint)
+        #expect(throws: MCLError.self) { try VMControlListener(store: store) }
+        #expect(try Data(contentsOf: endpoint) == sentinel)
+    }
+
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: lanesVMExecutable.path)), arguments: [SIGINT, SIGTERM])
+    func emptyDaemonHandlesSignalAsSoonAsSocketAppears(number: Int32) async throws {
+        let root = URL(fileURLWithPath: "/tmp/mcl-signal-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let endpoint = root.appendingPathComponent(".control.sock"), process = Process()
+        process.executableURL = lanesVMExecutable; process.arguments = ["daemon"]
+        process.environment = ProcessInfo.processInfo.environment.merging(["MCL_VM_ROOT": root.path]) { _, new in new }
+        process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer { if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() } }
+        let startDeadline = ContinuousClock.now + .seconds(8)
+        while process.isRunning && !FileManager.default.fileExists(atPath: endpoint.path) && ContinuousClock.now < startDeadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        try #require(process.isRunning && FileManager.default.fileExists(atPath: endpoint.path))
+        try #require(kill(process.processIdentifier, number) == 0)
+        let stopDeadline = ContinuousClock.now + .seconds(8)
+        while process.isRunning && ContinuousClock.now < stopDeadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!process.isRunning)
+        #expect(process.terminationReason == .exit && process.terminationStatus == 0)
+        #expect(!FileManager.default.fileExists(atPath: endpoint.path))
+    }
 
     @Test(arguments: ["ready", "locked", "denied", "host"]) func probeRequiresGuestRoleAndDesktopPermissions(scenario: String) async throws {
         let pair = try AuthPair(), (host, guest) = try await pair.handshake()

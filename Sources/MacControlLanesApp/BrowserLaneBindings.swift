@@ -24,16 +24,27 @@ struct BrowserLaneBindings: Sendable {
         })
     }
 
-    static func load(directory: URL) throws -> Self {
+    static func load(directory: URL, stagingWorker: String? = nil) throws -> Self {
         let descriptor = Darwin.open(directory.appendingPathComponent("browser-lanes.json").path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-        guard descriptor >= 0 else { if errno == ENOENT { return .empty }; throw invalid }
-        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0, metadata.st_uid == geteuid(), metadata.st_mode & S_IFMT == S_IFREG,
-              metadata.st_mode & 0o077 == 0, metadata.st_nlink == 1, (1...131072).contains(metadata.st_size),
-              let bytes = try file.read(upToCount: 131073), bytes.count == metadata.st_size else { throw invalid }
-        let registry = try JSONDecoder().decode(Registry.self, from: bytes)
-        let profiles = registry.profiles ?? [:], workers = registry.workers ?? [:]
+        var registry: Registry
+        if descriptor < 0 {
+            guard errno == ENOENT else { throw invalid }
+            registry = Registry()
+        } else {
+            let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            var metadata = stat()
+            guard fstat(descriptor, &metadata) == 0, metadata.st_uid == geteuid(), metadata.st_mode & S_IFMT == S_IFREG,
+                  metadata.st_mode & 0o7777 == 0o600, metadata.st_nlink == 1, (1...131072).contains(metadata.st_size),
+                  let bytes = try file.read(upToCount: 131073), bytes.count == metadata.st_size else { throw invalid }
+            registry = try JSONDecoder().decode(Registry.self, from: bytes)
+        }
+        let profiles = registry.profiles ?? [:]
+        var workers = registry.workers ?? [:]
+        if let stagingWorker {
+            _ = try HeadlessWorkerConfiguration(id: stagingWorker)
+            workers[stagingWorker] = workers[stagingWorker] ?? Worker()
+            registry.defaultWorker = registry.defaultWorker ?? stagingWorker
+        }
         guard profiles.count <= 64, workers.count <= 64,
               registry.defaultProfile.map({ profiles[$0] != nil }) ?? true,
               registry.defaultWorker.map({ workers[$0] != nil }) ?? true else { throw invalid }
@@ -54,13 +65,22 @@ struct BrowserLaneBindings: Sendable {
     }
 
     private static var invalid: MCLError { MCLError(code: .securityUnverified, message: "Invalid private browser lane registry.") }
-    private var missing: MCLError { MCLError(code: .setupRequired, message: "Configure this lane in the broker's private browser-lanes.json.") }
+    private var missing: MCLError { MCLError(code: .setupRequired, message: "Configure this lane in the broker's private browser-lanes.json or set MCL_HEADLESS_WORKER for a staging worker.") }
+
+    func workerID(for lane: String) throws -> String {
+        let id: String?
+        if lane == "chrome-headless" { id = defaultWorker }
+        else if lane.hasPrefix("worker:") { id = String(lane.dropFirst("worker:".count)) }
+        else if lane.hasPrefix("chrome-headless-") { id = String(lane.dropFirst("chrome-headless-".count)) }
+        else { id = nil }
+        guard let id, workerIDs.contains(id) else { throw missing }
+        return id
+    }
 
     func open(context: SessionContext) async throws -> CDPBrowserBackendAdapter {
         if context.laneKind == .chromeHeadless {
-            let id: String? = if context.laneID.hasPrefix("worker:") { String(context.laneID.dropFirst(7)) }
-                else if context.laneID.hasPrefix("chrome-headless-") { String(context.laneID.dropFirst(16)) } else { defaultWorker }
-            guard let id, workerIDs.contains(id), let workers else { throw missing }
+            let id = try workerID(for: context.laneID)
+            guard let workers else { throw missing }
             let lease = try await workers.start(workerID: id)
             do {
                 let deadline = ContinuousClock.now + .seconds(8)
@@ -75,8 +95,10 @@ struct BrowserLaneBindings: Sendable {
                 throw MCLError(code: .timeout, message: "Isolated worker endpoint not ready.")
             } catch { await workers.stop(lease); throw error }
         }
+        guard [.chrome, .unified].contains(context.laneKind) else { throw missing }
         let id: String? = if context.laneID.hasPrefix("profile:") { String(context.laneID.dropFirst(8)) }
-            else if context.laneID.hasPrefix("chrome-") { String(context.laneID.dropFirst(7)) } else { defaultProfile }
+            else if context.laneID.hasPrefix("chrome-") { String(context.laneID.dropFirst(7)) }
+            else if ["chrome", "unified"].contains(context.laneID) { defaultProfile } else { nil }
         guard let id, let profile = profiles[id] else { throw missing }
         let evidence: ProfileContextBinding.Evidence
         if profile.explicitDefault == true { evidence = .explicitDefault }
@@ -91,7 +113,7 @@ struct BrowserLaneBindings: Sendable {
         let ledger = try await TabLedger.start(discovery: discovery, worker: lease) { _ in }
         let binding = try await ledger.resolveProfileContext(profileDirectory: profile, evidence: evidence)
         let id = try await ledger.openSession(binding: binding)
-        return CDPBrowserBackendAdapter(ledger: ledger, client: id, stop: stop)
+        return CDPBrowserBackendAdapter(ledger: ledger, client: id, isolatedWorker: lease != nil, stop: stop)
     }
 }
 #endif

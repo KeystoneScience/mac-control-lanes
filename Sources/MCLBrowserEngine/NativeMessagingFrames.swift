@@ -17,6 +17,18 @@ public struct NativeMessagingFrames: Sendable {
         return frame
     }
 
+    public static func write(_ message: [String: JSONValue], using writeSome: (UnsafeRawBufferPointer) throws -> Int) throws {
+        try encode(message).withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let remaining = UnsafeRawBufferPointer(rebasing: bytes[offset...])
+                let written = try writeSome(remaining)
+                guard (1...remaining.count).contains(written) else { throw failure(.sessionInactive) }
+                offset += written
+            }
+        }
+    }
+
     public mutating func feed(_ chunk: Data) throws {
         guard !ended else { throw failure(.sessionInactive) }
         var index = chunk.startIndex
@@ -37,12 +49,12 @@ public struct NativeMessagingFrames: Sendable {
                 }
                 buffer.removeAll(keepingCapacity: true)
             }
-        } catch { ended = true; queue.removeAll(); buffer.removeAll(); throw error }
+        } catch { ended = true; queue.removeAll(); buffer.removeAll(); expected = nil; throw error }
     }
 
     public mutating func next() -> [String: JSONValue]? { queue.isEmpty ? nil : queue.removeFirst() }
     public mutating func finish() throws {
         ended = true
-        guard buffer.isEmpty && expected == nil else { queue.removeAll(); throw failure(.invalidRequest) }
+        guard buffer.isEmpty && expected == nil else { queue.removeAll(); buffer.removeAll(); expected = nil; throw failure(.invalidRequest) }
     }
 }

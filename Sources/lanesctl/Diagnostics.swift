@@ -5,14 +5,34 @@ import MCLContracts
 struct Diagnostics {
     let paths: RuntimePaths
 
+    private struct Finding {
+        let name: String, status: String, state: String, detail: String, next: String
+        var json: JSONValue { .object(["name": .string(name), "status": .string(status), "state": .string(state), "detail": .string(detail), "next_step": .string(next)]) }
+    }
+
+    private func broker(_ socket: String) -> Finding {
+        do {
+            try SocketRelay.withConnection(socket) { fd in
+                try SocketRelay.authenticate(fd, lane: "desktop", surface: .compact, paths: paths); try SocketRelay.ping(fd)
+            }
+            return Finding(name: "broker_health", status: "ok", state: "ready", detail: "Authenticated MCP ping succeeded; no tools invoked", next: "Connect with lanesctl mcp --lane desktop.")
+        } catch let issue as BrokerIssue {
+            return Finding(name: "broker_health", status: issue.failed ? "error" : "warning", state: issue.state, detail: issue.detail, next: issue.next)
+        } catch {
+            return Finding(name: "broker_health", status: "error", state: "broker_error", detail: String(describing: error), next: "Check socket ownership, MCL_STATE_DIR and the client token file, then rerun lanesctl doctor --json.")
+        }
+    }
+
     func status(_ config: LaneConfig) throws -> JSONValue {
         func names(_ keys: [String]) -> JSONValue { .array(keys.sorted().map(JSONValue.string)) }
         let socket = paths.socketPath()
+        let health = broker(socket)
         let routes = try config.routes().keys.sorted() + config.entries("vms").keys.map { "vm:\($0)" }
         return .object(["component": .string("lanesctl"), "version": .string(MCLConstants.contractVersion),
                         "desktop": .bool(config.desktop), "allow_foreground": .bool(config.allowForeground), "surface": .string(config.surface.rawValue), "engine": .string(config.engine.rawValue),
                         "lanes": names(routes), "profiles": names(Array(config.entries("profiles").keys)), "workers": names(Array(config.entries("workers").keys)), "vms": names(Array(config.entries("vms").keys)), "remotes": names(Array(config.entries("remotes").keys)),
-                        "broker_socket": .string(socket), "broker_socket_present": .bool(RuntimePaths.metadata(socket).map { $0.st_mode & S_IFMT == S_IFSOCK } ?? false)])
+                        "broker_socket": .string(socket), "broker_socket_present": .bool(RuntimePaths.metadata(socket).map { $0.st_mode & S_IFMT == S_IFSOCK } ?? false),
+                        "state": .string(health.state), "next_step": .string(health.next), "checks": .array([health.json, tabGroups().json, vm().json])])
     }
 
     func doctor(config path: String?, state: String?) -> JSONValue {
@@ -33,40 +53,35 @@ struct Diagnostics {
         let valid = RuntimePaths.validSocketPath(socket), privateDir = RuntimePaths.privateDirectory(directory)
         add("sun_path", valid ? "ok" : "error", "\(socket.utf8.count) bytes (limit \(MCLConstants.maxSocketPathBytes)): \(socket)")
         add("socket_directory", privateDir ? "ok" : RuntimePaths.metadata(directory) == nil ? "warning" : "error", privateDir ? "Owned by this user, mode 0700" : "Missing or unsafe directory: \(directory)")
-        if !valid || !privateDir { add("broker_health", "warning", "Not probed: no safe socket directory or address") }
-        else if RuntimePaths.metadata(socket) == nil { add("broker_health", "warning", "Broker socket not present") }
-        else {
-            do {
-                try SocketRelay.withConnection(socket) { fd in
-                    let pairing = try SocketRelay.pairingFile(paths)
-                    guard paths.environment["MCL_TOKEN_FILE"] != nil || RuntimePaths.metadata(pairing.path) != nil else {
-                        add("broker_health", "info", "Accepts connections; peer UID verified. No pairing file; MCP health unverified."); return
-                    }
-                    try SocketRelay.authenticate(fd, lane: "desktop", surface: .compact, paths: paths); try SocketRelay.ping(fd)
-                    add("broker_health", "ok", "Authenticated MCP ping succeeded; no tools invoked")
-                }
-            }
-            catch { add("broker_health", "error", String(describing: error)) }
-        }
+        let health = broker(socket)
+        if health.status == "error" { ok = false }; checks += [health.json, tabGroups().json, vm().json]
+        let compatible = ["desktop", "chrome", "remote"].filter { (try? paths.compat([$0])) != nil }
+        add("v1_compat", compatible.count == 3 ? "ok" : "info", compatible.isEmpty ? "v1 launchers not installed" : "Available launchers: " + compatible.joined(separator: ", "))
+        return .object(["ok": .bool(ok), "component": .string("lanesctl"), "state": .string(health.state), "next_step": .string(health.next), "checks": .array(checks)])
+    }
+
+    private func tabGroups() -> Finding {
         let extensionPath = paths.dataDir + "/tab-groups-extension"
         let staged: Bool = {
             guard let data = try? RuntimePaths.readFile(extensionPath + "/manifest.json", limit: 256 * 1024),
                   let json = try? JSONDecoder().decode(JSONValue.self, from: data), json["manifest_version"] == .int(3),
                   let permissions = json["permissions"]?.arrayValue, permissions.contains(.string("tabGroups")), permissions.contains(.string("nativeMessaging")),
                   let script = json["background"]?["service_worker"]?.stringValue, script.wholeMatch(of: /[a-zA-Z0-9_.\-]+\.js/) != nil else { return false }
-            return FileManager.default.isReadableFile(atPath: extensionPath + "/" + script)
+            let worker = extensionPath + "/" + script
+            return RuntimePaths.regularFile(worker) && FileManager.default.isReadableFile(atPath: worker)
         }()
-        add("tab_groups_extension", staged ? "ok" : "warning", staged ? "Companion files staged (Chrome load state not checked)" : "Optional companion not staged or incomplete")
+        return Finding(name: "tab_groups_extension", status: staged ? "ok" : "warning", state: staged ? "tab_groups_staged" : "tab_groups_not_staged", detail: staged ? "Companion files staged; Chrome load state not checked" : "Optional companion missing or incomplete", next: staged ? "For colored groups, load unpacked \(extensionPath) in the intended Chrome profile." : "Install the optional Tab Groups companion if colored groups are needed.")
+    }
+
+    private func vm() -> Finding {
         var supported: Int32 = 0, size = MemoryLayout<Int32>.size
         #if arch(arm64)
         let capable = sysctlbyname("kern.hv_support", &supported, &size, nil, 0) == 0 && supported == 1
         #else
         let capable = false
         #endif
-        add("vm_support", capable && paths.vmHelper != nil ? "ok" : "info", "Apple Silicon hypervisor: \(capable ? "available" : "unavailable"); lanes-vm: \(paths.vmHelper == nil ? "not installed" : "installed"); no VM started")
-        let compatible = ["desktop", "chrome", "remote"].filter { (try? paths.compat([$0])) != nil }
-        add("v1_compat", compatible.count == 3 ? "ok" : "info", compatible.isEmpty ? "v1 launchers not installed" : "Available launchers: " + compatible.joined(separator: ", "))
-        return .object(["ok": .bool(ok), "component": .string("lanesctl"), "checks": .array(checks)])
+        let helper = paths.vmHelper != nil, available = capable && helper
+        return Finding(name: "vm_support", status: available ? "ok" : "info", state: available ? "vm_supported" : "vm_unavailable", detail: "Apple Silicon hypervisor: \(capable ? "available" : "unavailable"); lanes-vm: \(helper ? "installed" : "not installed"); no VM started", next: available ? "Run lanesctl vm list to see configured VMs." : capable ? "Install the lanes-vm helper to use VM lanes." : "Use an Apple Silicon host with hypervisor support for VM lanes.")
     }
 
     func selfTest() async throws -> JSONValue {

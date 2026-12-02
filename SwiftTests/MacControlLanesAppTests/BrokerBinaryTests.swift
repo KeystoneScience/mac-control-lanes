@@ -14,6 +14,7 @@ import Testing
         #expect(report["status"]?["activeSessions"] == .int(2))
         #expect(report["status"]?["sessionState"] == .string("unknown"))
         #expect(report["offlineProfileCount"] == .int(1))
+        #expect(report["localCLIPairRotateRevoke"] == .bool(true))
         #expect(report["invalidAct"]?["error"] == .string("invalid_request"))
         #expect(report["foregroundObserve"]?["error"] == .string("foreground_disallowed"))
         for key in ["pausedAct", "revokedAct", "pausedBrowser", "revokedBrowser"] { #expect(report[key]?["error"] == .string("unauthorized")) }
@@ -59,11 +60,21 @@ import Testing
         defer { fixture.remove() }
         let broker = try run(fixture.broker, ["--self-test"])
         #expect(broker.status != 0)
+        #expect(try run(fixture.login, ["--self-test"]).status != 0)
         let misplaced = fixture.broker.deletingLastPathComponent().appendingPathComponent("lanes-login")
         try FileManager.default.copyItem(at: fixture.login, to: misplaced)
         let login = try run(misplaced, ["--self-test"])
         #expect(login.status != 0)
         #expect(try login.json()["ok"] == .bool(false))
+    }
+
+    @Test func loginRefusesMissingOrRedirectedBrokerExecutable() throws {
+        let fixture = try BundleFixture(id: MCLConstants.defaultBundleID)
+        defer { fixture.remove() }
+        try FileManager.default.removeItem(at: fixture.broker)
+        #expect(try run(fixture.login, ["--self-test"]).status != 0)
+        try FileManager.default.createSymbolicLink(at: fixture.broker, withDestinationURL: fixture.login)
+        #expect(try run(fixture.login, ["--self-test"]).status != 0)
     }
 
     @Test func flagsAreHandledBeforeGUIInitialization() throws {

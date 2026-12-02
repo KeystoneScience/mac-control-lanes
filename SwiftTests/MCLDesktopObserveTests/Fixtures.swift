@@ -27,7 +27,11 @@ final class FixtureTree: AXTreeReader, Sendable {
     let rows: [Int: TreeRow]
     let detailReads = Mutex([Int]())
     let pages = Mutex([Int]())
-    init(_ rows: [Int: TreeRow]) { self.rows = rows }
+    let focus: Int?
+    let parentHints: [Int: Int]
+    init(_ rows: [Int: TreeRow], focus: Int? = nil, parentHints: [Int: Int] = [:]) {
+        self.rows = rows; self.focus = focus; self.parentHints = parentHints
+    }
     func kind(_ id: Int) throws -> AXKind {
         guard let row = rows[id] else { throw AXReadFailure.unavailable }
         return AXKind(role: row.role, subrole: row.subrole)
@@ -35,19 +39,20 @@ final class FixtureTree: AXTreeReader, Sendable {
     func panelTitle(_ id: Int) -> String? { rows[id]?.title }
     func details(_ id: Int, kind: AXKind) -> AXDetails {
         detailReads.withLock { $0.append(id) }
-        return AXDetails(label: rows[id]?.title, value: rows[id]?.value)
+        return AXDetails(label: rows[id]?.title, value: rows[id]?.value, focused: id == focus)
     }
     func count(_ id: Int) -> Int { rows[id]?.children.count ?? 0 }
+    func parent(_ element: Int) -> Int? { parentHints[element] ?? rows.first { $0.value.children.contains(element) }?.key }
     func children(_ id: Int, offset: Int, limit: Int) -> [Int] {
         pages.withLock { $0.append(limit) }
         return Array((rows[id]?.children ?? []).dropFirst(offset).prefix(limit))
     }
     func scan(_ scanner: AXScanner = AXScanner(), window: WindowDescriptor = fixtureWindow(), expired: () -> Bool = { false }) -> SemanticSnapshot {
-        scanner.scan(self, root: 0, window: window, lane: "mac", expired: expired, reference: { "r\($0)" })
+        scanner.scan(self, root: 0, window: window, lane: "mac", expired: expired, focus: { self.focus }, reference: { "r\($0)" })
     }
 }
 
-func makeFrame(width: Int, height: Int, noise: Bool = false) throws -> CGImage {
+func makeFrame(width: Int, height: Int, noise: Bool = false, changedPixels: [CGPoint] = []) throws -> CGImage {
     var bytes = [UInt8](repeating: 255, count: width * height * 4)
     var seed: UInt32 = 23
     for index in stride(from: 0, to: bytes.count, by: 4) {
@@ -62,6 +67,7 @@ func makeFrame(width: Int, height: Int, noise: Bool = false) throws -> CGImage {
             bytes[index + 2] = 255 - bytes[index]
         }
     }
+    for point in changedPixels { bytes[(width * Int(point.y) + Int(point.x)) * 4 + 1] ^= 1 }
     let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
     return try #require(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 4 * width,
                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),

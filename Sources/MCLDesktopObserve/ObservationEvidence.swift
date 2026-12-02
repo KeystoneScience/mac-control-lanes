@@ -25,18 +25,55 @@ protocol BoundAXScanning: DesktopObservationBackend {
     func boundScan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> BoundAXScan?
 }
 
+struct ObservationLRU<Key: Hashable, Value> {
+    let capacity: Int
+    private var entries: [Key: Value] = [:]
+    private var recency: [Key] = []
+
+    init(capacity: Int) { precondition(capacity > 0); self.capacity = capacity }
+
+    mutating func value(for key: Key) -> Value? {
+        guard let value = entries[key] else { return nil }
+        touch(key)
+        return value
+    }
+
+    mutating func insert(_ value: Value, for key: Key) {
+        if entries.updateValue(value, forKey: key) == nil, recency.count == capacity {
+            entries.removeValue(forKey: recency.removeFirst())
+        }
+        touch(key)
+    }
+
+    private mutating func touch(_ key: Key) {
+        if let index = recency.firstIndex(of: key) { recency.remove(at: index) }
+        recency.append(key)
+    }
+}
+
 final class ObservationLease: Sendable {
+    typealias Resolver = @MainActor @Sendable (SemanticNode) throws -> AXUIElement
     let expires: ContinuousClock.Instant
     let now: @Sendable () -> ContinuousClock.Instant
-    private let revoked = Atomic(false)
+    private let state = Mutex((revoked: false, resolver: Optional<Resolver>.none))
 
     init(now: @escaping @Sendable () -> ContinuousClock.Instant) {
         self.now = now; expires = now().advanced(by: .seconds(30))
     }
 
-    func revoke() { revoked.store(true, ordering: .releasing) }
+    func bind(_ resolver: @escaping Resolver) {
+        state.withLock { if !$0.revoked { $0.resolver = resolver } }
+    }
+    func revoke() { state.withLock { $0 = (true, nil) } }
     func check() throws {
-        guard !revoked.load(ordering: .acquiring), now() < expires else { throw staleEvidence() }
+        if now() >= expires { revoke() }
+        guard !state.withLock({ $0.revoked }) else { throw staleEvidence() }
+    }
+
+    @MainActor func resolve(_ node: SemanticNode) throws -> AXUIElement {
+        try check()
+        guard let resolver = state.withLock({ $0.resolver }) else { throw staleEvidence() }
+        return try resolver(node)
     }
 }
 
@@ -56,7 +93,6 @@ public struct ObservationEvidence: Sendable {
     let owner: SessionContext
     let lease: ObservationLease
     let validateWindow: @Sendable () throws -> Void
-    let element: @MainActor @Sendable (SemanticNode) throws -> AXUIElement
 
     func validate(receipt: String, context: SessionContext) throws {
         guard receipt == self.receipt, context.clientID == owner.clientID, context.generation == generation,
@@ -78,7 +114,7 @@ public struct ObservationEvidence: Sendable {
         guard !node.secure else { throw MCLError(code: .secureTextField, message: "Protected accessibility element.") }
         guard surface != .menu else { throw MCLError(code: .windowTargetUnverified, message: "Application menus are not window-bound.") }
         let result: AXUIElement
-        do { result = try element(node) }
+        do { result = try lease.resolve(node) }
         catch is AXReadFailure { throw MCLError(code: .securityUnverified, message: "Cannot verify live accessibility ancestry and security state.") }
         try validate(receipt: receipt, context: context)
         return result

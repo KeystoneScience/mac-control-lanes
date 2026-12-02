@@ -48,12 +48,17 @@ import MCLProtocol
         let vmRoot = root.appendingPathComponent("vms")
         let deps = try BrokerDependencies.integrated(directory: root, role: .host, oracle: oracle, permissions: permissions, vmRoot: vmRoot)
         let runtime = try BrokerRuntime(directory: root, role: .host, dependencies: deps)
-        let credential = try runtime.state.approveClient()
+        let configRoot = URL(fileURLWithPath: "/tmp").appendingPathComponent(root.lastPathComponent).appendingPathComponent("config")
+        let tokenFile = configRoot.appendingPathComponent("clients/lanesctl.token")
+        try runtime.state.pairLocalCLI(config: configRoot)
+        func readToken() throws -> String { try String(contentsOf: tokenFile, encoding: .utf8).trimmingCharacters(in: .newlines) }
+        let token = try readToken()
+        guard try manager.attributesOfItem(atPath: tokenFile.path)[.posixPermissions] as? Int == 0o600 else { throw failure }
         let path = root.appendingPathComponent("test.sock").path
         let service = try HostSocketService(runtime: runtime, path: path)
         service.start(); defer { service.stop() }
         func peer(_ lane: String) async throws -> Peer {
-            try await Peer(socket: UnixSocketClient.connect(path: path, clientID: credential.id.uuidString, token: credential.token, lane: lane))
+            try await Peer(socket: UnixSocketClient.connect(path: path, clientID: "lanesctl", token: token, lane: lane))
         }
         let desktop = try await peer("desktop"); defer { desktop.socket.close() }
         let browser = try await peer("profile:fixture"); defer { browser.socket.close() }
@@ -68,7 +73,15 @@ import MCLProtocol
         let paused = try await desktop.call(6, "act", mutation), pausedBrowser = try await browser.call(4, "browser_tabs", ["action": .string("new")])
         try runtime.state.setPaused(false)
         let resumed = try await desktop.call(7, "status")
-        try runtime.state.revoke(credential.id)
+        try runtime.state.pairLocalCLI(config: configRoot)
+        let replacement = try readToken()
+        guard token != replacement, runtime.state.snapshot().pairedClients == 1,
+              (try? await peer("desktop")) == nil else { throw failure }
+        let next = try await UnixSocketClient.connect(path: path, clientID: "lanesctl", token: replacement, lane: "desktop")
+        defer { next.close() }
+        _ = try await Peer(socket: next).initialize()
+        try runtime.state.revoke()
+        guard (try? await UnixSocketClient.connect(path: path, clientID: "lanesctl", token: replacement)) == nil else { throw failure }
         let revoked = try await desktop.call(8, "act", mutation), revokedBrowser = try await browser.call(5, "browser_tabs", ["action": .string("new")])
         let guestRoot = root.appendingPathComponent("guest"), forbiddenVMRoot = guestRoot.appendingPathComponent("must-not-exist")
         let guestDeps = try BrokerDependencies.integrated(directory: guestRoot, role: .guest, oracle: oracle, permissions: permissions, vmRoot: forbiddenVMRoot)
@@ -84,7 +97,7 @@ import MCLProtocol
               direct.structuredContent?["error"] == .string("invalid_request"), !manager.fileExists(atPath: forbiddenVMRoot.path) else { throw failure }
         return ["desktop": desktopNames, "browser": browserNames, "status": status, "invalidAct": invalidAct, "foregroundObserve": foreground,
                 "pausedAct": paused, "revokedAct": revoked, "pausedBrowser": pausedBrowser, "revokedBrowser": revokedBrowser,
-                "offlineProfileCount": offline["profile_count"] ?? .null]
+                "offlineProfileCount": offline["profile_count"] ?? .null, "localCLIPairRotateRevoke": .bool(true)]
     }
 }
 #endif

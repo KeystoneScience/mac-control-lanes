@@ -60,7 +60,7 @@ struct BrokerSnapshot: Sendable {
 final class BrokerState {
     static let activityLimit = ActivityRing.capacity
     private nonisolated let storage: Mutex<BrokerSnapshot>
-    private nonisolated let handshakeClients = Mutex<[String: UUID]>([:])
+    private nonisolated let handshakeClients = Mutex<(clients: [String: UUID], local: UUID?)>(([:], nil))
     private let store: PairingStore
     private var ledger: PairingLedger
     private var sessions: [UUID: SessionContext] = [:]
@@ -98,7 +98,7 @@ final class BrokerState {
     private func publish(_ event: BrokerEvent) {
         switch event {
         case .started, .paused, .resumed, .paired, .revoked, .revokedAll:
-            handshakeClients.withLock { $0 = ledger.paused ? [:] : ledger.clients }
+            handshakeClients.withLock { $0 = ledger.paused ? ([:], nil) : (ledger.clients, ledger.localCLI) }
         default: break
         }
         update { snapshot in
@@ -139,7 +139,22 @@ final class BrokerState {
         return (id, token)
     }
 
+    func pairLocalCLI(config: URL) throws {
+        guard snapshot().role == .host, !ledger.paused else { throw Self.denied }
+        let previous = ledger.localCLI, token = PairingStore.newToken(), id = UUID()
+        var next = ledger
+        next.clients = next.clients.filter { $0.value != previous }
+        guard next.clients.count < PairingStore.maximumClients else { throw MCLError(code: .busy, message: "Pairing limit reached.") }
+        next.localCLI = id; next.clients[PairingStore.digest(token)] = id
+        try PairingStore.installLocalCredential(token, config: config)
+        try store.save(next)
+        ledger = next
+        for (key, context) in sessions where context.clientID == previous?.uuidString { disconnect(key) }
+        publish(.paired)
+    }
+
     func revoke(_ id: UUID? = nil) throws {
+        if id == nil || id == ledger.localCLI { ledger.localCLI = nil }
         ledger.clients = ledger.clients.filter { id != nil && $0.value != id }
         if id == nil || ledger.guestHost?.id == id { ledger.guestHost?.revoked = true }
         for (key, context) in sessions where id == nil || context.clientID == id?.uuidString { disconnect(key) }
@@ -158,9 +173,16 @@ final class BrokerState {
     }
 
     nonisolated func authenticate(clientID: String, token: String) -> Bool {
-        guard let id = UUID(uuidString: clientID), token.utf8.count == 44 else { return false }
+        authenticatedID(clientID: clientID, token: token) != nil
+    }
+
+    nonisolated func authenticatedID(clientID: String, token: String) -> UUID? {
+        guard token.utf8.count == 44 else { return nil }
         let digest = PairingStore.digest(token)
-        return handshakeClients.withLock { $0[digest] == id }
+        return handshakeClients.withLock { snapshot in
+            guard let id = snapshot.clients[digest], id == (clientID == "lanesctl" ? snapshot.local : UUID(uuidString: clientID)) else { return nil }
+            return id
+        }
     }
 
     fileprivate func connectVerifiedClient(_ id: UUID, lane: LaneKind, laneID: String, surface: MCPSurface) throws -> UUID {

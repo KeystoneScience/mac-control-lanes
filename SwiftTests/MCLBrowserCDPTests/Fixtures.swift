@@ -53,8 +53,8 @@ actor FakeCDP: CDPTransportProtocol {
 
 final class Scratch: Sendable {
     let root: URL
-    init() throws {
-        guard let canonical = realpath(FileManager.default.temporaryDirectory.path, nil) else { throw CocoaError(.fileNoSuchFile) }
+    init(in parent: URL = FileManager.default.temporaryDirectory) throws {
+        guard let canonical = realpath(parent.path, nil) else { throw CocoaError(.fileNoSuchFile) }
         defer { free(canonical) }
         root = URL(fileURLWithPath: String(cString: canonical)).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -133,8 +133,12 @@ final class FakeWorker: WorkerProcess, @unchecked Sendable {
     let processID: Int32 = 4321
     private let lock = NSLock(), sink: AsyncStream<Void>.Continuation, events: AsyncStream<Void>
     private var active = true
-    init() { (events, sink) = AsyncStream.makeStream() }
+    private let ready: @Sendable () async throws -> URL
+    init(ready: @escaping @Sendable () async throws -> URL = { URL(string: "ws://127.0.0.1:32101/devtools/browser/one")! }) {
+        (events, sink) = AsyncStream.makeStream(); self.ready = ready
+    }
     var isRunning: Bool { lock.withLock { active } }
+    func listeningEndpoint() async throws -> URL { try await ready() }
     func terminate() { lock.withLock { active = false }; sink.finish() }
     func waitForExit() async { for await _ in events {} }
 }

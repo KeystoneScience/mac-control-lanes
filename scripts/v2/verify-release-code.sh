@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+unset CDPATH
 
 [[ $# == 1 || $# == 2 ]] || { echo 'Usage: TEAM_ID=… verify-release-code.sh candidate.app [previous.app]' >&2; exit 2; }
 [[ ${TEAM_ID:-} =~ ^[A-Z0-9]{10}$ ]] || { echo 'A trusted ten-character TEAM_ID is required.' >&2; exit 2; }
-here=$(cd "$(dirname "$0")" && pwd -P)
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 arch=${RELEASE_ARCH:-$(uname -m)}; vm=${WITH_VM:-0}
 if [[ -z ${WITH_VM+x} && $arch == arm64 ]]; then vm=1; fi
 parts=(. Contents/Helpers/lanesctl Contents/Helpers/lanes-login)
@@ -11,7 +12,7 @@ if [[ $vm == 1 ]]; then parts+=(Contents/Helpers/lanes-vm); fi
 for app in "$@"; do
   /usr/bin/python3 -IB "$here/bundle.py" audit "$app" "$arch" "$vm" release
   /usr/bin/codesign --verify --strict --deep --all-architectures "$app"
-  if [[ -e $app/Contents/CodeResources ]]; then xcrun stapler validate "$app"; fi
+  if [[ -e "$app/Contents/CodeResources" ]]; then xcrun stapler validate "$app"; fi
   for relative in "${parts[@]}"; do
     item="$app"; id=com.mac-control-lanes.app
     if [[ $relative != . ]]; then item="$app/$relative"; id+=".${relative##*/}"; fi
@@ -23,7 +24,7 @@ if [[ $# == 2 ]]; then
   work=$(mktemp -d); trap 'rm -rf -- "$work"' EXIT
   requirement() {
     local item=$1 file=$2
-    /usr/bin/codesign --display --arch "$arch" -r "$file" "$item"
+    /usr/bin/codesign --display --arch "$arch" -r "$file" "$item" || return 1
     awk '/^(# )?designated => .+/{sub(/^(# )?designated => /, ""); print; count++} END {if(count!=1) exit 1}' "$file"
   }
   for relative in "${parts[@]}"; do

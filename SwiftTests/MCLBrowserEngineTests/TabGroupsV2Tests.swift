@@ -44,6 +44,46 @@ private struct GroupFixture {
 }
 
 @Suite struct TabGroupsV2Tests {
+    @Test func partialPipeWritesAndReadsAcrossFrameBoundaries() throws {
+        let pipe = Pipe(), message: Fields = ["content": .string(String(repeating: "🪶", count: 78))]
+        let expected: [Fields] = [["type": .string("hello")], message]
+        for item in expected {
+            try NativeMessagingFrames.write(item) { bytes in
+                let count = min(3, bytes.count)
+                try pipe.fileHandleForWriting.write(contentsOf: Data(bytes.prefix(count)))
+                return count
+            }
+        }
+        try pipe.fileHandleForWriting.close(); defer { try? pipe.fileHandleForReading.close() }
+        var decoder = NativeMessagingFrames(), received: [Fields] = []
+        while let bytes = try pipe.fileHandleForReading.read(upToCount: 7), !bytes.isEmpty {
+            try decoder.feed(bytes)
+            while let item = decoder.next() { received.append(item) }
+        }
+        try decoder.finish(); #expect(received == expected)
+        for count in [0, -1, 70000] { #expect(throws: MCLError.self) { try NativeMessagingFrames.write(message) { _ in count } } }
+    }
+
+    @Test func realUngroupedSentinelAndNackCanRetry() async throws {
+        var fixture = try await GroupFixture()
+        fixture.tabs = [fixture.tab(1, url: GroupFixture.marker, group: -1)]; fixture.targets = [fixture.target("parent", url: GroupFixture.marker, owner: "s")]
+        for _ in 0..<2 {
+            try await fixture.coordinator.expectMarker(GroupFixture.nonce, targetID: "parent", sessionAlias: "s", label: "Test", windowID: 1)
+            guard case .command(let command) = try await fixture.event("nonceSeen", ["nonce": .string(GroupFixture.nonce)]) else { Issue.record("reservation survived nack"); return }
+            _ = try await fixture.event("nack", command)
+        }
+    }
+
+    @Test func duplicateExtensionTabsCannotGrantOrRetainShare() async throws {
+        var fixture = try await GroupFixture(); _ = try await fixture.establish(); fixture.addShared()
+        guard case .verifyAttachment(let ticket, let target) = try await fixture.join() else { throw GroupFixture.FixtureIssue.missing }
+        #expect(await fixture.coordinator.confirmShare(ticket: ticket, channel: fixture.channel, attachedTarget: target, evidence: fixture.evidence()))
+        fixture.tabs.append(fixture.tab(7, url: "https://shared.test/", window: 2))
+        _ = try await fixture.event("tabRemoved", ["tabId": .int(101)])
+        #expect(await !fixture.coordinator.isShared(target: target, sessionAlias: "s", channel: fixture.channel))
+        if case .none = try await fixture.join() {} else { Issue.record("ambiguous extension-side tab") }
+    }
+
     @Test func framingAndBoundedBackpressure() throws {
         var stream = NativeMessagingFrames()
         let message: Fields = ["type": .string("grouped"), "label": .string("💙")]

@@ -71,13 +71,19 @@ public enum BrowserWriteOutcome: String, Sendable {
 }
 
 public struct BrowserRaster: Sendable {
-    public let png: Data
+    public let data: Data
+    public let mimeType: String
+    public var png: Data { data }
     public let width: Int
     public let height: Int
     public let pixelSHA256: SHA256.Digest
     public let cropOrigin: RectValue?
     public init(png: Data, width: Int, height: Int, pixelSHA256: SHA256.Digest, cropOrigin: RectValue? = nil) {
-        self.png = png
+        self.init(data: png, mimeType: "image/png", width: width, height: height, pixelSHA256: pixelSHA256, cropOrigin: cropOrigin)
+    }
+    public init(data: Data, mimeType: String, width: Int, height: Int, pixelSHA256: SHA256.Digest, cropOrigin: RectValue? = nil) {
+        self.data = data
+        self.mimeType = mimeType
         self.width = width
         self.height = height
         self.pixelSHA256 = pixelSHA256
@@ -111,6 +117,7 @@ public protocol BrowserBackendSessionProtocol: Sendable {
     /// Refuse if protected/unknown frame pixels cannot be excluded. Hash tightly packed sRGB
     /// RGBA8 pixels in row order, not PNG bytes (metadata and compression can differ).
     func captureViewport(tab: BrowserBackendTab, clip: BrowserNodeBinding?) async throws -> BrowserRaster
+    func captureViewport(tab: BrowserBackendTab, clip: BrowserNodeBinding?, intent: BrowserCaptureIntent) async throws -> BrowserRaster
 }
 
 typealias Arguments = [String: JSONValue]

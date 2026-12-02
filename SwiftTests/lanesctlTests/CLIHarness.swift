@@ -46,14 +46,14 @@ struct CLIHarness {
         func lines() throws -> [JSONValue] { try out.split(separator: "\n").map { try JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) } }
     }
 
-    func start(_ args: [String], input: String = "", env: [String: String] = [:], binary override: URL? = nil) throws -> Running {
+    func start(_ args: [String], input: String = "", env: [String: String] = [:], binary override: URL? = nil, inputPipe: Pipe? = nil, outputPipe: Pipe? = nil) throws -> Running {
         let key = UUID().uuidString
         let output = try file(key + ".stdout", ""), error = try file(key + ".stderr", "")
         let stdin = try FileHandle(forReadingFrom: file(key + ".stdin", input)), stdout = try FileHandle(forWritingTo: output), stderr = try FileHandle(forWritingTo: error)
         defer { try? stdin.close(); try? stdout.close(); try? stderr.close() }
         let process = Process()
         process.executableURL = override ?? binary; process.arguments = args
-        process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
+        process.standardInput = inputPipe?.fileHandleForReading ?? stdin; process.standardOutput = outputPipe?.fileHandleForWriting ?? stdout; process.standardError = stderr
         process.environment = ["HOME": root.path, "PATH": "/usr/bin:/bin", "MCL_CONFIG_DIR": root.path, "MCL_DATA_DIR": root.appendingPathComponent("v1").path, "TMPDIR": root.path, "LC_ALL": "C"].merging(env) { _, newer in newer }
         try process.run(); return Running(process: process, output: output, error: error)
     }

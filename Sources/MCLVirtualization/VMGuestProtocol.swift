@@ -75,16 +75,12 @@ public struct VMGuestEnrollment: Sendable {
     public static func load(root: URL = directory) throws -> Self {
         try VMManifestStore.requireDirectory(root)
         let url = root.appendingPathComponent("enrollment.json")
-        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw MCLError(code: .setupRequired, message: "Guest enrollment is missing") }
-        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? file.close() }
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0,
-              info.st_uid == geteuid(), info.st_size > 0, info.st_size <= 4096 else {
-            throw MCLError(code: .permissionDenied, message: "Unsafe guest enrollment file")
+        let data: Data
+        do { data = try VMManifestStore.privateData(url, limit: 4096) }
+        catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            throw MCLError(code: .setupRequired, message: "Guest enrollment is missing")
         }
-        let record = try JSONDecoder().decode(Record.self, from: file.readToEnd() ?? Data())
+        let record = try JSONDecoder().decode(Record.self, from: data)
         try VMManifestStore.validateID(record.id)
         return Self(id: record.id, identity: try .init(rawRepresentation: record.identity), pinnedHost: try .init(rawRepresentation: record.host))
     }

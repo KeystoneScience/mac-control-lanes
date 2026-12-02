@@ -119,4 +119,60 @@ import Testing
             catch { #expect((error as? MCLError)?.code == .invalidRequest) }
         }
     }
+
+    @Test func maximumBytePathAndPinnedCleanup() throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(atPath: root) }
+        let original = try UnixSocketIPC.socketPath(temporaryDirectory: root)
+        let directory = (original as NSString).deletingLastPathComponent
+        let stem = directory + "/é"
+        let path = stem + String(repeating: "x", count: 100 - stem.utf8.count)
+        let tokens = ["client": UUID().uuidString]
+        #expect(throws: MCLError.self) { try UnixSocketServer(path: path + "x", tokens: tokens) }
+        let old = try UnixSocketServer(path: path, tokens: tokens); defer { old.close() }
+        let moved = directory + "-moved"
+        try FileManager.default.moveItem(atPath: directory, toPath: moved)
+        #expect(mkdir(directory, 0o700) == 0)
+        let new = try UnixSocketServer(path: path, tokens: tokens); defer { new.close() }
+        old.close()
+        #expect(FileManager.default.fileExists(atPath: path))
+        #expect(!FileManager.default.fileExists(atPath: moved + "/" + (path as NSString).lastPathComponent))
+    }
+
+    @Test func largeFrameAndPeerDisconnect() async throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(atPath: root) }
+        let path = try UnixSocketIPC.socketPath(temporaryDirectory: root), token = UUID().uuidString
+        let server = try UnixSocketServer(path: path, tokens: ["client": token]); defer { server.close() }
+        async let acceptance = server.accept()
+        let client = try await UnixSocketClient.connect(path: path, clientID: "client", token: token); defer { client.close() }
+        let peer = try await acceptance
+        let message = JSONValue.string(String(repeating: "x", count: 1024 * 1024))
+        async let sending: Void = client.send(message)
+        #expect(try await peer.receive() == message); try await sending
+        peer.close(); #expect(try await client.receive() == nil)
+        await #expect(throws: MCLError.self) { try await client.send(message) }
+    }
+
+    @Test func warm256ByteSocketRoundTrips() async throws {
+        let root = try temporaryRoot(); defer { try? FileManager.default.removeItem(atPath: root) }
+        let path = try UnixSocketIPC.socketPath(temporaryDirectory: root), token = UUID().uuidString
+        let server = try UnixSocketServer(path: path, tokens: ["client": token]); defer { server.close() }
+        async let acceptance = server.accept()
+        let client = try await UnixSocketClient.connect(path: path, clientID: "client", token: token); defer { client.close() }
+        let peer = try await acceptance; defer { peer.close() }
+        let echo = Task { while let value = try await peer.receive() { try await peer.send(value) } }; defer { echo.cancel() }
+        let message = JSONValue.string(String(repeating: "x", count: 254))
+        #expect(try JSONEncoder().encode(message).count == 256)
+        var samples: [UInt64] = []; samples.reserveCapacity(500)
+        for sample in -50..<500 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            try await client.send(message); let response = try await client.receive()
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            try #require(response == message)
+            if sample >= 0 { samples.append(elapsed) }
+        }
+        client.close(); try await echo.value
+        samples.sort()
+        print(String(format: "Warm Unix IPC: 500 × 256-byte JSON echoes, p50 %.1f µs, p95 %.1f µs", Double(samples[249]) / 1000, Double(samples[474]) / 1000))
+        #expect(samples[474] < 2_000_000)
+    }
 }

@@ -10,18 +10,22 @@ import MCLDesktopObserve
     }
     private let projector: any SemanticProjectorProtocol, router: any AppRouterProtocol
     private let journal: RequestLedger, oracle: SessionOracle, permissions: PermissionProbe
+    private let makeBackend: () -> any DesktopObservationBackend, makeBridge: () -> ObservationInputBridge
     private var sessions: [InputScope: Session] = [:]
 
     init(projector: any SemanticProjectorProtocol, router: any AppRouterProtocol, journal: RequestLedger,
-         oracle: SessionOracle, permissions: PermissionProbe) {
+         oracle: SessionOracle, permissions: PermissionProbe,
+         makeBackend: @escaping () -> any DesktopObservationBackend = { NativeDesktopObservationBackend() },
+         makeBridge: (() -> ObservationInputBridge)? = nil) {
         self.projector = projector; self.router = router; self.journal = journal; self.oracle = oracle; self.permissions = permissions
+        self.makeBackend = makeBackend; self.makeBridge = makeBridge ?? { ObservationInputBridge(router: router) }
     }
 
     private func session(_ context: SessionContext) -> Session {
         let key = InputScope(context)
         if let existing = sessions[key] { return existing }
-        let driver = ObservationInputBridge(router: router)
-        let session = Session(observer: DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions),
+        let driver = makeBridge()
+        let session = Session(observer: DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions, backend: makeBackend()),
                               driver: driver, input: DesktopInputService(driver: driver, router: router, ledger: journal))
         sessions[key] = session
         return session
@@ -43,7 +47,7 @@ import MCLDesktopObserve
             maxEdge: image?["maxEdge"]?.intValue, context: context)
         guard var metadata = result.structuredContent?.objectValue else { return result }
         if metadata["complete"] != .bool(true) { await service.input.recordIncompleteObservation(window: window, context: context) }
-        if find == nil, let receipt = metadata["receipt"]?.stringValue {
+        if let receipt = metadata["receipt"]?.stringValue {
             do {
                 let evidence = try await service.observer.lastObservationEvidence(for: receipt, context: context)
                 try service.driver.register(evidence, context: context)

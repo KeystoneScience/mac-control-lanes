@@ -20,30 +20,8 @@ struct VMReply: Codable, Sendable {
 }
 
 enum SupervisorIPC {
-    private static func systemError(_ code: Int32 = errno) -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
-    private static func withAddress<T>(_ root: URL, _ use: (UnsafePointer<sockaddr>, socklen_t) -> T) throws -> T {
-        let name = root.appendingPathComponent(".control.sock").path.utf8CString
-        var address = sockaddr_un()
-        guard name.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw MCLError(code: .invalidRequest, message: "VM root is too long for a private Unix socket") }
-        address.sun_family = sa_family_t(AF_UNIX)
-        let length = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)! + name.count
-        address.sun_len = UInt8(length)
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: name.map { UInt8(bitPattern: $0) }) }
-        return withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { use($0, socklen_t(length)) }
-        }
-    }
-
-    private static func checkPeer(_ stream: VMStream) throws {
-        var uid: uid_t = 0, gid: gid_t = 0
-        guard getpeereid(stream.descriptor, &uid, &gid) == 0, uid == geteuid() else { throw MCLError(code: .unauthorized, message: "Unexpected control-socket owner") }
-    }
-
     static func connect(_ root: URL) throws -> VMStream {
-        let stream = try VMStream(taking: socket(AF_UNIX, SOCK_STREAM, 0), timeoutSeconds: 180)
-        guard try withAddress(root, { Darwin.connect(stream.descriptor, $0, $1) }) == 0 else { throw systemError() }
-        try checkPeer(stream)
-        return stream
+        try VMControlListener.connect(root: root)
     }
 
     static func absent(_ error: Error) -> Bool {
@@ -82,7 +60,7 @@ enum SupervisorIPC {
 
     static func handle(_ request: VMCommand, supervisor: VMSupervisor) async -> VMReply {
         do {
-            if request.operation == "list" { return VMReply(vms: await supervisor.listVMs()) }
+            if request.operation == "list" { return VMReply(vms: try await supervisor.listChecked()) }
             guard let id = request.id else { throw MCLError(code: .invalidRequest, message: "VM ID required") }
             try VMManifestStore.validateID(id)
             switch request.operation {
@@ -101,28 +79,34 @@ enum SupervisorIPC {
     }
 
     @MainActor static func daemon(store: VMManifestStore) throws {
-        let lock = try store.lockDaemon()
-        let endpoint = store.root.appendingPathComponent(".control.sock")
-        var info = stat()
-        if lstat(endpoint.path, &info) == 0 {
-            guard info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() else { throw MCLError(code: .permissionDenied, message: "Unsafe control socket path") }
-            guard unlink(endpoint.path) == 0 else { throw systemError() }
-        }
-        let listener = try VMStream(taking: socket(AF_UNIX, SOCK_STREAM, 0), timeoutSeconds: 0)
-        guard try withAddress(store.root, { Darwin.bind(listener.descriptor, $0, $1) }) == 0 else { throw systemError() }
-        defer { unlink(endpoint.path) }
-        guard chmod(endpoint.path, 0o600) == 0, listen(listener.descriptor, 16) == 0 else { throw systemError() }
         let supervisor = VMSupervisor(store: store)
+        let application = NSApplication.shared
+        application.setActivationPolicy(.prohibited)
+        let sources = terminationSignals {
+            Task { @MainActor in
+                do {
+                    try await supervisor.prepareForTermination()
+                    application.stop(nil)
+                    if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                                      windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                        application.postEvent(event, atStart: true)
+                    }
+                } catch { FileHandle.standardError.write(Data("Supervisor remains active: \((error as? MCLError)?.message ?? error.localizedDescription)\n".utf8)) }
+            }
+        }
+        defer { for source in sources { source.cancel() } }
+        let control = try VMControlListener(store: store)
+        let listener = control.stream
         let slots = DispatchSemaphore(value: 8)
         DispatchQueue(label: "lanes.vm.accept").async {
             while true {
                 slots.wait()
                 let descriptor = accept(listener.descriptor, nil, nil)
-                guard descriptor >= 0 else { slots.signal(); if errno == EINTR { continue }; return }
+                guard descriptor >= 0 else { let code = errno; slots.signal(); if code == EINTR || code == ECONNABORTED { continue }; return }
                 DispatchQueue.global(qos: .utility).async {
                     do {
                         let stream = try VMStream(taking: descriptor)
-                        try checkPeer(stream)
+                        try VMControlListener.checkPeer(stream)
                         let request = try JSONDecoder().decode(VMCommand.self, from: stream.readPacket(limit: 4096))
                         Task {
                             if request.operation == "mcp", let id = request.id {
@@ -138,8 +122,20 @@ enum SupervisorIPC {
                 }
             }
         }
-        let application = NSApplication.shared
-        application.setActivationPolicy(.prohibited)
-        withExtendedLifetime(lock) { application.run() }
+        withExtendedLifetime(control) { application.run() }
+    }
+
+    static func terminationSignals(_ onSignal: @escaping @Sendable () -> Void) -> [any DispatchSourceSignal] {
+        let registered = DispatchGroup()
+        let sources = [SIGINT, SIGTERM].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInitiated))
+            registered.enter()
+            source.setRegistrationHandler { @Sendable in registered.leave() }
+            source.setEventHandler(handler: onSignal)
+            source.resume(); return source
+        }
+        registered.wait()
+        return sources
     }
 }

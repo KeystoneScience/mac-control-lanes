@@ -3,6 +3,33 @@ import ApplicationServices
 import Darwin
 import MCLContracts
 
+public struct InputImageGeometry: Sendable {
+    let width: Int, height: Int, crop: RectValue?
+
+    public init(width: Int, height: Int, crop: RectValue? = nil) {
+        self.width = width
+        self.height = height
+        self.crop = crop
+    }
+
+    func point(_ token: JSONValue, window: RectValue) -> CGPoint? {
+        guard let pair = token.arrayValue, pair.count == 2, let x = pair[0].intValue, let y = pair[1].intValue,
+            (0..<max(0, width)).contains(x), (0..<max(0, height)).contains(y)
+        else { return nil }
+        let region = crop ?? RectValue(x: 0, y: 0, width: window.width, height: window.height)
+        guard
+            [window.x, window.y, window.width, window.height, region.x, region.y, region.width, region.height]
+                .allSatisfy(\.isFinite),
+            region.x >= 0, region.y >= 0, region.width > 0, region.height > 0,
+            region.x + region.width <= window.width, region.y + region.height <= window.height
+        else { return nil }
+        let result = CGPoint(
+            x: window.x + region.x + (Double(x) + 0.5) / Double(width) * region.width,
+            y: window.y + region.y + (Double(y) + 0.5) / Double(height) * region.height)
+        return result.x.isFinite && result.y.isFinite ? result : nil
+    }
+}
+
 /// Issued by a trusted observation adapter, never decoded from MCP arguments.
 @MainActor public final class NativeInputObservation {
     public let descriptor: WindowDescriptor
@@ -20,7 +47,7 @@ import MCLContracts
     public init(
         descriptor: WindowDescriptor, window: AXUIElement, responder: AXUIElement, elements: [String: AXUIElement],
         expires: ContinuousClock.Instant, complete: Bool, plainTextRefs: Set<String> = [],
-        menuPaths: Set<[String]> = [],
+        menuPaths: Set<[String]> = [], imageGeometry: InputImageGeometry? = nil,
         fresh: @escaping @MainActor () -> Bool, point: @escaping @MainActor (JSONValue) -> CGPoint? = { _ in nil },
         qualified: @escaping @MainActor (InputAction, DispatchTier) -> Bool,
         witness: @escaping @MainActor (InputAction) -> Bool = { _ in false }
@@ -34,7 +61,12 @@ import MCLContracts
         self.plainTextRefs = plainTextRefs
         self.menuPaths = menuPaths
         self.fresh = fresh
-        self.point = point
+        self.point = { token in
+            if token.arrayValue != nil, let imageGeometry {
+                return imageGeometry.point(token, window: descriptor.bounds)
+            }
+            return point(token)
+        }
         self.qualified = qualified
         self.witness = witness
     }
@@ -54,6 +86,28 @@ import MCLContracts
     var receipts: [InputScope: [String: NativeInputObservation]] = [:]
     var windows: [InputScope: [String: Window]] = [:]
     var apps: [InputScope: [String: ProcessIdentity]] = [:]
+
+    static func matches(_ target: InputTarget, descriptor: WindowDescriptor) -> Bool {
+        target.handle == descriptor.handle && target.generation == descriptor.generation
+            && target.process == descriptor.process
+            && target.windowID == descriptor.windowID
+    }
+
+    static func sessionError(_ info: [String: Any]?) -> MCLErrorCode? {
+        guard let info else { return .sessionUnknown }
+        func flag(_ key: String) -> Bool? {
+            guard let value = info[key] as? NSNumber, value == 0 || value == 1 else { return nil }
+            return value.boolValue
+        }
+        let lock = "CGSSessionScreenIsLocked"
+        if info[lock] != nil {
+            guard let locked = flag(lock) else { return .sessionUnknown }
+            if locked { return .sessionLocked }
+        }
+        let console = flag(kCGSessionOnConsoleKey as String), loggedIn = flag(kCGSessionLoginDoneKey as String)
+        if console == false || loggedIn == false { return .sessionInactive }
+        return console == true && loggedIn == true ? nil : .sessionUnknown
+    }
 
     public init(
         router: any AppRouterProtocol, document: DocumentHook? = nil,
@@ -91,15 +145,7 @@ import MCLContracts
             apps.removeAll()
             return failure(code)
         }
-        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { throw fence(.sessionUnknown) }
-        if let flag = info["CGSSessionScreenIsLocked"] {
-            guard let locked = flag as? NSNumber else { throw fence(.sessionUnknown) }
-            if locked.boolValue { throw fence(.sessionLocked) }
-        }
-        for key in [kCGSessionOnConsoleKey, kCGSessionLoginDoneKey] {
-            guard let flag = info[key as String] as? NSNumber else { throw fence(.sessionUnknown) }
-            if !flag.boolValue { throw fence(.sessionInactive) }
-        }
+        if let code = Self.sessionError(CGSessionCopyCurrentDictionary() as? [String: Any]) { throw fence(code) }
     }
 
     func identity(_ pid: pid_t) -> ProcessIdentity? {
@@ -176,12 +222,27 @@ import MCLContracts
             throw failure(.protectedSurface)
         }
     }
+
+    func checkHit(_ point: CGPoint, observed: NativeInputObservation, expected: AXUIElement? = nil) throws {
+        let descriptor = observed.descriptor, box = descriptor.bounds
+        guard point.x.isFinite, point.y.isFinite, point.x >= box.x, point.y >= box.y,
+            point.x < box.x + box.width, point.y < box.y + box.height
+        else { throw failure(.staleRef) }
+        var hit: AXUIElement?
+        let app = AXUIElementCreateApplication(descriptor.process.pid)
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success, let hit,
+            let owner = element(hit, kAXWindowAttribute), CFEqual(owner, observed.window),
+            expected.map({ CFEqual($0, hit) }) != false
+        else { throw failure(.windowTargetUnverified) }
+        try secureCheck(hit, bundle: descriptor.process.bundleID, title: read(owner, kAXTitleAttribute) as? String)
+    }
     public func resolve(receipt: String, context: SessionContext) throws -> InputBinding {
         try sessionCheck(context: context)
         let scope = InputScope(context)
         guard let observed = receipts[scope]?[receipt], observed.expires > .now,
             let window = windows[scope]?[observed.descriptor.handle],
-            CFEqual(window.ax, observed.window), observed.fresh()
+            Self.matches(window.target, descriptor: observed.descriptor), CFEqual(window.ax, observed.window),
+            observed.fresh()
         else { throw failure(.staleRef) }
         return InputBinding(target: window.target, receipt: receipt, complete: observed.complete)
     }
@@ -230,11 +291,7 @@ import MCLContracts
             guard let token = action.fields[field], let point = observed.point(token), box.contains(point) else {
                 throw failure(.staleRef)
             }
-            var hit: AXUIElement?
-            guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success, let hit,
-                let hitWindow = element(hit, kAXWindowAttribute), CFEqual(hitWindow, key)
-            else { throw failure(.windowTargetUnverified) }
-            try secureCheck(hit, bundle: proc.bundleID, title: title)
+            try checkHit(point, observed: observed)
         }
         if proc.bundleID == "com.apple.Notes", [.type, .setValue, .selectText].contains(action.intent),
             observed.descriptor.documentID?.isEmpty != false
@@ -272,15 +329,25 @@ import MCLContracts
         return backgroundMonitor(plan, context: context)
     }
     func backgroundMonitor(_ plan: PreparedInput, context: SessionContext) -> PreparedInput {
+        Self.backgroundMonitor(plan, check: { try self.sessionCheck(context: context) }, frontmost: {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        })
+    }
+
+    static func backgroundMonitor(_ plan: PreparedInput, check: @escaping PreparedInput.Check,
+        frontmost: @escaping @MainActor @Sendable () -> pid_t?) -> PreparedInput {
         PreparedInput(check: plan.check) { fence in
-            let before = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let before = frontmost()
             let effect: InputEffect
             do {
                 try fence.check()
                 effect = try await plan.write(fence)
-            } catch { effect = InputEffect(false, reason: inputReason(error)) }
-            try self.sessionCheck(context: context)
-            let after = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            } catch {
+                let reason = inputReason(error)
+                effect = InputEffect(false, reason: reason, interference: reason == "human_intervention" ? .interferenceDetected : .unknown)
+            }
+            try check()
+            let after = frontmost()
             if let before, let after, before != after {
                 return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected)
             }

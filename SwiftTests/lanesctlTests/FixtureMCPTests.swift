@@ -6,6 +6,13 @@ import Testing
 @Suite("lanesctl fixture stdio") struct FixtureMCPTests {
     static let initialize = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"tests","version":"1"},"capabilities":{}}}"#
 
+    @Test func malformedInitializeDoesNotClaimSession() throws {
+        let harness = try CLIHarness(); defer { harness.cleanup() }
+        let calls = [#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#, Self.initialize, ""]
+        let replies = try harness.run(["mcp", "--fixture", "builtin"], input: calls.joined(separator: "\n")).lines()
+        #expect(replies.first?["error"]?["code"] == .int(-32602)); #expect(replies.last?["result"]?["protocolVersion"] != nil)
+    }
+
     @Test func actualStdioRoundTripAndErrors() throws {
         let harness = try CLIHarness(); defer { harness.cleanup() }
         let url = try harness.file("fixture.json", #"{"state":{"target":"fixture-window","nodes":[{"ref":"r1","role":"field","value":"old"}]}}"#)

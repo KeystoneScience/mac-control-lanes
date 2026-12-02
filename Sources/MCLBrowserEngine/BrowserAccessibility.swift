@@ -24,7 +24,7 @@ struct TabViewState {
 }
 
 struct RasterReceipt: Equatable {
-    let hash: String, width: Int, height: Int, crop: RectValue?, imageID: String
+    let hash: String, mimeType: String, width: Int, height: Int, crop: RectValue?, imageID: String
 }
 
 struct PagePosition: Equatable {
@@ -37,6 +37,7 @@ struct PagePosition: Equatable {
 struct SearchPosition: Equatable {
     let revision: String
     let root: String?
+    let depth: Int?
     let text: String?
     let role: String?
     let limit: Int
@@ -46,6 +47,16 @@ struct SearchPosition: Equatable {
 func digest(_ bytes: Data) -> String { SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() }
 
 private func axValue(_ node: Arguments, _ key: String) -> JSONValue? { node[key]?["value"] }
+
+private func scalarText(_ value: JSONValue?) -> String? {
+    switch value {
+    case let .string(text): return String(text.prefix(120))
+    case let .int(number): return String(number)
+    case let .double(number) where number.isFinite: return String(number)
+    case let .bool(flag): return String(flag)
+    default: return nil
+    }
+}
 
 struct BrowserAccessibility {
     static func page(_ nodes: [SemanticNode]) -> [SemanticNode] {
@@ -63,35 +74,58 @@ struct BrowserAccessibility {
         var nodes: [SemanticNode] = [], current: [AXIdentity: String] = [:], bindings: [String: BrowserNodeBinding] = [:]
         var complete = tree.complete
         var seenFrames = Set<String>()
+        var rowCount = 0
         for frame in tree.frames {
             guard ordinaryURL(frame.url) != nil else { complete = false; continue }
-            guard seenFrames.insert(frame.id).inserted, frame.nodes.count <= 100_000 - current.count else { throw failure(.securityUnverified) }
-            var refs: [String: String] = [:], parents: [String: String] = [:]
+            guard seenFrames.insert(frame.id).inserted, frame.nodes.count <= 100_000 - rowCount else { throw failure(.securityUnverified) }
+            rowCount += frame.nodes.count
+            var rows: [String: Arguments] = [:], parents: [String: String] = [:], children: [String: [String]] = [:]
+            var ids: [String] = [], listed = Set<String>(), domIDs = Set<Int>(), sharedDOM = Set<Int>()
+            func assign(_ child: String, to parent: String) throws {
+                guard parents[child] == nil || parents[child] == parent else { throw failure(.securityUnverified) }
+                parents[child] = parent
+            }
             for row in frame.nodes {
-                guard let ax = row["nodeId"]?.stringValue, refs[ax] == nil,
+                guard let ax = row["nodeId"]?.stringValue, !ax.isEmpty, rows[ax] == nil,
+                      row["ignored"] == nil || row["ignored"]?.boolValue != nil,
+                      row["parentId"] == nil || row["parentId"]?.stringValue != nil,
+                      row["childIds"] == nil || row["childIds"]?.arrayValue != nil,
                       row["frameId"] == nil || row["frameId"]?.stringValue == frame.id else { throw failure(.securityUnverified) }
-                let dom = integer(row["backendDOMNodeId"])
+                rows[ax] = row; ids.append(ax)
+                if row["ignored"] != .bool(true), let dom = integer(row["backendDOMNodeId"]), !domIDs.insert(dom).inserted { sharedDOM.insert(dom) }
+                if let parent = row["parentId"]?.stringValue { try assign(ax, to: parent) }
+                for child in row["childIds"]?.arrayValue ?? [] {
+                    guard let id = child.stringValue, listed.insert(id).inserted else { throw failure(.securityUnverified) }
+                    try assign(id, to: ax); children[ax, default: []].append(id)
+                }
+            }
+            var stack: [(String, String?)] = []
+            for ax in ids {
+                if let parent = parents[ax], rows[parent] != nil {
+                    if !listed.contains(ax) { children[parent, default: []].append(ax) }
+                } else {
+                    if parents[ax] != nil { complete = false }
+                    stack.append((ax, nil))
+                }
+            }
+            stack.reverse()
+            var visited = Set<String>()
+            while let (ax, parent) = stack.popLast() {
+                guard let row = rows[ax] else { complete = false; continue }
+                guard visited.insert(ax).inserted else { throw failure(.securityUnverified) }
+                if row["ignored"]?.boolValue == true {
+                    stack.append(contentsOf: (children[ax] ?? []).reversed().map { ($0, parent) })
+                    continue
+                }
+                let dom = integer(row["backendDOMNodeId"]).flatMap { $0 > 0 && !sharedDOM.contains($0) ? $0 : nil }
                 let key = AXIdentity(frame: frame.id, generation: frame.documentGeneration, node: dom.map { "dom:\($0)" } ?? "ax:\(ax)")
                 guard current[key] == nil else { throw failure(.ambiguousTarget) }
                 let ref = state.identities[key] ?? "r-" + UUID().uuidString
-                refs[ax] = ref
                 current[key] = ref
-                if let dom, dom > 0, row["ignored"]?.boolValue != true {
+                if let dom {
                     bindings[ref] = BrowserNodeBinding(tabID: tab.id, documentGeneration: tab.documentGeneration, frameID: frame.id, frameGeneration: frame.documentGeneration, backendDOMNodeID: dom)
                 }
-                if let parent = row["parentId"]?.stringValue { parents[ax] = parent }
-                for child in row["childIds"]?.arrayValue ?? [] {
-                    if let child = child.stringValue { parents[child] = ax }
-                }
-            }
-            let hidden = Set(frame.nodes.compactMap { $0["ignored"]?.boolValue == true ? $0["nodeId"]?.stringValue : nil })
-            for row in frame.nodes {
-                guard let ax = row["nodeId"]?.stringValue, !hidden.contains(ax), let ref = refs[ax] else { continue }
-                var parent = parents[ax], visited = Set<String>()
-                while let id = parent, hidden.contains(id) {
-                    guard visited.insert(id).inserted else { throw failure(.securityUnverified) }
-                    parent = parents[id]
-                }
+                stack.append(contentsOf: (children[ax] ?? []).reversed().map { ($0, ref) })
                 var properties: Arguments = [:]
                 for item in row["properties"]?.arrayValue ?? [] {
                     if let key = item["name"]?.stringValue { properties[key] = item["value"]?["value"] }
@@ -99,13 +133,17 @@ struct BrowserAccessibility {
                 let role = axValue(row, "role")?.stringValue ?? "unknown"
                 let secure = row["secure"]?.boolValue == true || properties["protected"]?.boolValue == true || role.lowercased().contains("password")
                 let checked = properties["checked"]
-                nodes.append(SemanticNode(ref: ref, parentRef: parent.flatMap { refs[$0] }, role: String(role.prefix(128)),
+                var extra: [String: String] = [:]
+                for key in ["required", "readonly", "editable"] { extra[key] = scalarText(properties[key]) }
+                if checked == .string("mixed") { extra["checked"] = "mixed" }
+                nodes.append(SemanticNode(ref: ref, parentRef: parent, role: String(role.prefix(128)),
                     label: axValue(row, "name")?.stringValue.map { String($0.prefix(512)) },
-                    value: secure ? nil : axValue(row, "value")?.stringValue.map { String($0.prefix(120)) },
+                    value: secure ? nil : scalarText(axValue(row, "value")),
                     focused: properties["focused"]?.boolValue ?? false, selected: properties["selected"]?.boolValue ?? false,
                     enabled: properties["disabled"]?.boolValue != true,
-                    checked: checked?.boolValue ?? checked?.stringValue.flatMap { Bool($0) }, secure: secure))
+                    checked: checked?.boolValue ?? checked?.stringValue.flatMap { Bool($0) }, secure: secure, extraState: extra.isEmpty ? nil : extra))
             }
+            guard visited.count == rows.count else { throw failure(.securityUnverified) }
         }
         state.identities = current
         state.bindings = bindings

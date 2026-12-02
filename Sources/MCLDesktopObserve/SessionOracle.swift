@@ -24,16 +24,19 @@ public struct SessionOracle: Sendable {
     public init() {
         self.init {
             guard let dictionary = CGSessionCopyCurrentDictionary() as? [String: Any] else { return nil }
-            func flag(_ key: String) -> Bool? {
-                guard let number = dictionary[key] as? NSNumber,
-                      number == 0 || number == 1 else { return nil }
-                return number.boolValue
-            }
-            let lockKey = "CGSSessionScreenIsLocked"
-            guard dictionary[lockKey] == nil || flag(lockKey) != nil else { return nil }
-            return SessionEvidence(locked: flag(lockKey), onConsole: flag(kCGSessionOnConsoleKey as String),
-                                   loginDone: flag(kCGSessionLoginDoneKey as String))
+            return Self.evidence(from: dictionary)
         }
+    }
+
+    static func evidence(from dictionary: [String: Any]) -> SessionEvidence? {
+        func flag(_ key: String) -> Bool? {
+            guard let number = dictionary[key] as? NSNumber, number == 0 || number == 1 else { return nil }
+            return number.boolValue
+        }
+        let lockKey = "CGSSessionScreenIsLocked"
+        guard dictionary[lockKey] == nil || flag(lockKey) != nil else { return nil }
+        return SessionEvidence(locked: flag(lockKey), onConsole: flag(kCGSessionOnConsoleKey as String),
+                               loginDone: flag(kCGSessionLoginDoneKey as String))
     }
 
     public func currentState() -> GUISessionState {

@@ -14,23 +14,23 @@ public enum UnixSocketIPC {
         let preferred = base + suffix
         let path = preferred.utf8.count <= MCLConstants.maxSocketPathBytes ? preferred : "/tmp" + suffix
         _ = try address(path)
-        try verifyDirectory(for: path, create: true)
+        Darwin.close(try openDirectory(for: path, create: true))
         return path
     }
 
-    fileprivate static func verifyDirectory(for path: String, create: Bool) throws {
+    fileprivate static func openDirectory(for path: String, create: Bool) throws -> Int32 {
         guard path.hasPrefix("/"), !path.utf8.contains(0), !path.hasSuffix("/") else { throw invalidPath() }
         var parts = path.split(separator: "/").map(String.init)
         guard parts.count >= 2, parts.allSatisfy(validPart) else { throw invalidPath() }
         parts.removeLast()
         if ["tmp", "var"].contains(parts.first) { parts.insert("private", at: 0) }
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        var parent = Darwin.open("/", flags)
-        guard parent >= 0 else { throw systemFailure("open root") }; defer { Darwin.close(parent) }
+        var parent = retryInterrupted { Darwin.open("/", flags) }
+        guard parent >= 0 else { throw systemFailure("open root") }; defer { if parent >= 0 { Darwin.close(parent) } }
         for (index, part) in parts.enumerated() {
             let last = index == parts.count - 1
-            if last && create && mkdirat(parent, part, 0o700) != 0 && errno != EEXIST { throw systemFailure("create IPC directory") }
-            let child = openat(parent, part, flags)
+            if last && create && retryInterrupted({ mkdirat(parent, part, 0o700) }) != 0 && errno != EEXIST { throw systemFailure("create IPC directory") }
+            let child = retryInterrupted { openat(parent, part, flags) }
             guard child >= 0 else { throw invalidPath() }
             Darwin.close(parent); parent = child
             var info = stat()
@@ -41,21 +41,22 @@ public enum UnixSocketIPC {
                 guard info.st_uid == 0 || info.st_uid == geteuid(), info.st_mode & 0o022 == 0 || info.st_mode & 0o1000 != 0 else { throw invalidPath() }
             }
         }
+        let directory = parent; parent = -1; return directory
     }
 
     fileprivate static func address(_ path: String) throws -> sockaddr_un {
         var addr = sockaddr_un()
-        let bytes = Array(path.utf8)
+        let bytes = path.utf8
         guard !bytes.isEmpty, !bytes.contains(0), bytes.count <= MCLConstants.maxSocketPathBytes,
               bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { throw invalidPath() }
         addr.sun_family = sa_family_t(AF_UNIX)
-        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_len = UInt8(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + bytes.count + 1)
         withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
         return addr
     }
 
     private static func validPart(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.utf8.contains(0)
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !containsProtocolControl(name)
     }
     private static func invalidPath() -> MCLError { .init(code: .invalidRequest, message: "Invalid or unsafe private IPC path.") }
 }
@@ -64,9 +65,9 @@ public final class UnixSocketServer: Sendable {
     public let path: String
     private let listener: SocketFD
     private let identity: stat
+    private let directory: Int32, name: String
     public typealias Authenticate = @Sendable (_ clientID: String, _ token: String, _ requestedLane: String?, _ requestedSurface: MCPSurface?) -> Bool
     private let authenticate: Authenticate
-    private let queue = DispatchQueue(label: "mcl.socket.accept")
 
     public convenience init(path: String, tokens: [String: String]) throws {
         guard !tokens.isEmpty, tokens.allSatisfy({ validIdentity($0.key) && validToken($0.value) }) else { throw unauthorized() }
@@ -75,25 +76,32 @@ public final class UnixSocketServer: Sendable {
 
     public init(path: String, authenticate: @escaping Authenticate) throws {
         let addr = try UnixSocketIPC.address(path)
-        try UnixSocketIPC.verifyDirectory(for: path, create: false)
         let fd = try SocketFD.new()
+        let directory = try UnixSocketIPC.openDirectory(for: path, create: false)
+        let name = String(path.split(separator: "/").last!)
         var info = stat()
-        try fd.use { descriptor in
-            try withAddress(addr) { pointer, size in
-                guard Darwin.bind(descriptor, pointer, size) == 0 else { throw systemFailure("bind") }
+        do {
+            try withDirectoryLock(directory) {
+                try fd.use { descriptor in
+                    try withAddress(addr) { pointer, size in
+                        guard Darwin.bind(descriptor, pointer, size) == 0 else { throw systemFailure("bind") }
+                    }
+                    guard retryInterrupted({ fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) }) == 0,
+                          info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() else { throw unauthorized() }
+                    guard Darwin.listen(descriptor, 32) == 0 else {
+                        let error = systemFailure("listen"); unlinkIfOwned(directory, name, info); throw error
+                    }
+                }
             }
-            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() else { throw unauthorized() }
-            guard Darwin.listen(descriptor, 32) == 0 else {
-                let error = systemFailure("listen"); unlinkIfOwned(path, info); throw error
-            }
-        }
+        } catch { Darwin.close(directory); throw error }
+        self.directory = directory; self.name = name
         self.path = path; self.authenticate = authenticate; listener = fd; identity = info
     }
 
     public func accept() async throws -> UnixSocketConnection {
-        let cancellation = AcceptCancellation()
+        let cancellation = CancellationFlag()
         let fd = try await withTaskCancellationHandler {
-            try await offload(queue) { [listener] in
+            try await offload(.global(qos: .utility)) { [listener] in
                 try listener.use { descriptor in
                     while true {
                         try listener.wait(descriptor, event: Int16(POLLIN), deadline: nil, cancellation: cancellation)
@@ -105,7 +113,7 @@ public final class UnixSocketServer: Sendable {
             }
         } onCancel: { cancellation.cancel() }
         do {
-            return try await withTaskCancellationHandler {
+            let connection = try await withTaskCancellationHandler {
                 try await offload(.global(qos: .utility)) { [authenticate] in
                     try fd.use { descriptor in
                         let uid = try peerUID(descriptor)
@@ -128,10 +136,16 @@ public final class UnixSocketServer: Sendable {
                     }
                 }
             } onCancel: { fd.close() }
-        } catch { fd.close(); throw error }
+            try Task.checkCancellation(); return connection
+        } catch { fd.close(); try Task.checkCancellation(); throw error }
     }
 
-    public func close() { if listener.close() { unlinkIfOwned(path, identity) } }
+    public func close() {
+        if listener.close() {
+            defer { Darwin.close(directory) }
+            try? withDirectoryLock(directory) { unlinkIfOwned(directory, name, identity) }
+        }
+    }
     deinit { close() }
 }
 
@@ -139,30 +153,38 @@ public enum UnixSocketClient {
     public static func connect(path: String, clientID: String, token: String, lane: String? = nil, surface: MCPSurface? = nil) async throws -> UnixSocketConnection {
         guard validIdentity(clientID), validToken(token), lane.map(validIdentity) ?? true else { throw unauthorized() }
         let addr = try UnixSocketIPC.address(path)
-        try UnixSocketIPC.verifyDirectory(for: path, create: false)
+        let directory = try UnixSocketIPC.openDirectory(for: path, create: false); defer { Darwin.close(directory) }
+        let name = String(path.split(separator: "/").last!)
         var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() else { throw unauthorized() }
+        guard retryInterrupted({ fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) }) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid() else { throw unauthorized() }
+        let identity = info
         let fd = try SocketFD.new()
         return try await withTaskCancellationHandler {
-            try await offload(.global(qos: .utility)) {
-                try fd.use { descriptor in
-                    let deadline = after(seconds: 5)
-                    try withAddress(addr) { pointer, size in
-                        if Darwin.connect(descriptor, pointer, size) != 0 {
-                            guard errno == EINPROGRESS || errno == EINTR else { throw systemFailure("connect") }
-                            try fd.wait(descriptor, event: Int16(POLLOUT), deadline: deadline)
-                            var error: Int32 = 0, length = socklen_t(MemoryLayout<Int32>.size)
-                            guard getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &length) == 0, error == 0 else { throw systemFailure("connect", error) }
+            do {
+                let connection = try await offload(.global(qos: .utility)) {
+                    try fd.use { descriptor in
+                        let deadline = after(seconds: 5)
+                        try withAddress(addr) { pointer, size in
+                            if Darwin.connect(descriptor, pointer, size) != 0 {
+                                guard errno == EINPROGRESS || errno == EINTR else { throw systemFailure("connect") }
+                                try fd.wait(descriptor, event: Int16(POLLOUT), deadline: deadline)
+                                var error: Int32 = 0, length = socklen_t(MemoryLayout<Int32>.size)
+                                guard retryInterrupted({ getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &length) }) == 0 else { throw systemFailure("connect status") }
+                                guard error == 0 else { throw systemFailure("connect", error) }
+                            }
                         }
+                        let uid = try peerUID(descriptor)
+                        var current = stat()
+                        guard retryInterrupted({ lstat(path, &current) }) == 0, current.st_dev == identity.st_dev, current.st_ino == identity.st_ino else { throw unauthorized() }
+                        var hello: [String: JSONValue] = ["type": .string("hello"), "clientID": .string(clientID), "token": .string(token)]
+                        if let lane { hello["lane"] = .string(lane) }; if let surface { hello["surface"] = .string(surface.rawValue) }
+                        try fd.writeJSON(.object(hello), descriptor, limit: UnixSocketIPC.maxHelloBytes, deadline: deadline)
+                        guard try fd.readJSON(descriptor, limit: UnixSocketIPC.maxHelloBytes, deadline: deadline) == .object(["ok": .bool(true)]) else { throw unauthorized() }
+                        return UnixSocketConnection(fd, clientID, uid, lane, surface)
                     }
-                    let uid = try peerUID(descriptor)
-                    var hello: [String: JSONValue] = ["type": .string("hello"), "clientID": .string(clientID), "token": .string(token)]
-                    if let lane { hello["lane"] = .string(lane) }; if let surface { hello["surface"] = .string(surface.rawValue) }
-                    try fd.writeJSON(.object(hello), descriptor, limit: UnixSocketIPC.maxHelloBytes, deadline: deadline)
-                    guard try fd.readJSON(descriptor, limit: UnixSocketIPC.maxHelloBytes, deadline: deadline) == .object(["ok": .bool(true)]) else { throw unauthorized() }
-                    return UnixSocketConnection(fd, clientID, uid, lane, surface)
                 }
-            }
+                try Task.checkCancellation(); return connection
+            } catch { fd.close(); try Task.checkCancellation(); throw error }
         } onCancel: { fd.close() }
     }
 }
@@ -196,7 +218,8 @@ public final class UnixSocketConnection: Sendable {
 
 private final class SocketFD: @unchecked Sendable {
     private let lock = NSLock()
-    private var descriptor: Int32
+    private let descriptor: Int32
+    private var closed = false, borrowers = 0
 
     static func new() throws -> SocketFD {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -204,85 +227,98 @@ private final class SocketFD: @unchecked Sendable {
         return try SocketFD(adopting: descriptor)
     }
     init(adopting descriptor: Int32) throws {
-        self.descriptor = -1
         var enabled: Int32 = 1
-        guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0, fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0,
+        let flags = retryInterrupted { fcntl(descriptor, F_GETFL) }
+        guard flags >= 0, retryInterrupted({ fcntl(descriptor, F_SETFD, FD_CLOEXEC) }) == 0,
+              retryInterrupted({ fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) }) == 0,
               setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout.size(ofValue: enabled))) == 0 else {
             let error = systemFailure("configure socket"); Darwin.close(descriptor); throw error
         }
         self.descriptor = descriptor
     }
     func use<T>(_ body: (Int32) throws -> T) throws -> T {
-        let copy = try lock.withLock {
-            guard descriptor >= 0 else { throw disconnected() }
-            let copy = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
-            guard copy >= 0 else { throw systemFailure("duplicate socket") }; return copy
+        try lock.withLock {
+            guard !closed else { throw disconnected() }; borrowers += 1
         }
-        defer { Darwin.close(copy) }; return try body(copy)
+        defer { lock.withLock { borrowers -= 1; if closed && borrowers == 0 { Darwin.close(descriptor) } } }
+        return try body(descriptor)
     }
     @discardableResult func close() -> Bool {
         lock.withLock {
-            guard descriptor >= 0 else { return false }
-            Darwin.shutdown(descriptor, SHUT_RDWR); Darwin.close(descriptor); descriptor = -1
+            guard !closed else { return false }; closed = true
+            Darwin.shutdown(descriptor, SHUT_RDWR)
+            if borrowers == 0 { Darwin.close(descriptor) }
             return true
         }
     }
     deinit { close() }
 
-    func wait(_ descriptor: Int32, event: Int16, deadline: UInt64?, cancellation: AcceptCancellation? = nil) throws {
+    func wait(_ descriptor: Int32, event: Int16, deadline: UInt64?, cancellation: CancellationFlag? = nil) throws {
         var pollfd = pollfd(fd: descriptor, events: event, revents: 0)
         while true {
             if cancellation?.cancelled == true { throw CancellationError() }
-            guard !lock.withLock({ self.descriptor < 0 }) else { throw disconnected() }
+            guard !lock.withLock({ closed }) else { throw disconnected() }
             let now = DispatchTime.now().uptimeNanoseconds
             if let deadline, now >= deadline { throw MCLError(code: .timeout, message: "IPC timed out.") }
-            let ms = deadline.map { Int32(min(200, ($0 - now) / 1_000_000 + 1)) } ?? 200
+            let ms = deadline.map { Int32(min(UInt64(Int32.max), ($0 - now) / 1_000_000 + 1)) } ?? (cancellation == nil ? -1 : 200)
             let result = Darwin.poll(&pollfd, 1, ms)
             if result > 0 { return }; if result < 0 && errno != EINTR { throw systemFailure("poll") }
         }
     }
 
     func readJSON(_ descriptor: Int32, limit: Int, deadline: UInt64?) throws -> JSONValue? {
-        guard let prefix = try read(4, descriptor, eof: true, deadline: deadline) else { return nil }
-        let length = prefix.reduce(0) { ($0 << 8) | Int($1) }
+        var prefix: UInt32 = 0
+        guard try withUnsafeMutableBytes(of: &prefix, { try read($0, descriptor, eof: true, deadline: deadline) }) else { return nil }
+        let length = Int(UInt32(bigEndian: prefix))
         guard (1...limit).contains(length) else { throw framingError() }
-        guard let data = try read(length, descriptor, eof: false, deadline: deadline), let value = WireJSON.decode(data) else { throw framingError() }
+        var data = Data(count: length)
+        guard try data.withUnsafeMutableBytes({ try read($0, descriptor, eof: false, deadline: deadline) }), let value = WireJSON.decode(data) else { throw framingError() }
         return value
     }
-    private func read(_ count: Int, _ fd: Int32, eof: Bool, deadline: UInt64?) throws -> Data? {
-        var data = Data(count: count)
-        let complete = try data.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) -> Bool in
-            var offset = 0
-            while offset < count {
-                try wait(fd, event: Int16(POLLIN), deadline: deadline)
-                let result = Darwin.recv(fd, buffer.baseAddress!.advanced(by: offset), count - offset, 0)
-                if result > 0 { offset += result }
-                else if result == 0 { if eof && offset == 0 { return false }; throw framingError() }
-                else if errno != EINTR && errno != EAGAIN { throw systemFailure("receive") }
-            }
-            return true
+    private func read(_ buffer: UnsafeMutableRawBufferPointer, _ fd: Int32, eof: Bool, deadline: UInt64?) throws -> Bool {
+        var offset = 0
+        while offset < buffer.count {
+            try checkDeadline(deadline)
+            let result = Darwin.recv(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset, 0)
+            if result > 0 { offset += result }
+            else if result == 0 { if eof && offset == 0 { return false }; throw framingError() }
+            else if errno == EAGAIN { try wait(fd, event: Int16(POLLIN), deadline: deadline) }
+            else if errno != EINTR { throw systemFailure("receive") }
         }
-        return complete ? data : nil
+        return true
     }
     func writeJSON(_ value: JSONValue, _ descriptor: Int32, limit: Int, deadline: UInt64?) throws {
         let data = try JSONEncoder().encode(value)
         guard (1...limit).contains(data.count) else { throw framingError() }
         var length = UInt32(data.count).bigEndian
-        var frame = withUnsafeBytes(of: &length) { Data($0) }; frame.append(data)
-        try frame.withUnsafeBytes { bytes in
-            var offset = 0
-            while offset < bytes.count {
-                try wait(descriptor, event: Int16(POLLOUT), deadline: deadline)
-                let result = Darwin.send(descriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, 0)
-                if result > 0 { offset += result }
-                else if result == 0 { throw disconnected() }
-                else if errno != EAGAIN && errno != EINTR { throw systemFailure("send") }
+        try withUnsafeBytes(of: &length) { header in
+            try data.withUnsafeBytes { payload in
+                try withUnsafeTemporaryAllocation(of: iovec.self, capacity: 2) { vectors in
+                    vectors[0] = iovec(iov_base: .init(mutating: header.baseAddress), iov_len: header.count)
+                    vectors[1] = iovec(iov_base: .init(mutating: payload.baseAddress), iov_len: payload.count)
+                    var first = 0
+                    while first < 2 {
+                        try checkDeadline(deadline)
+                        var sent = Darwin.writev(descriptor, vectors.baseAddress! + first, Int32(2 - first))
+                        if sent < 0 {
+                            if errno == EAGAIN { try wait(descriptor, event: Int16(POLLOUT), deadline: deadline) }
+                            else if errno != EINTR { throw systemFailure("send") }; continue
+                        }
+                        guard sent > 0 else { throw disconnected() }
+                        while first < 2 && sent >= vectors[first].iov_len { sent -= vectors[first].iov_len; first += 1 }
+                        if sent > 0 { vectors[first].iov_base += sent; vectors[first].iov_len -= sent }
+                    }
+                }
             }
         }
     }
+
+    private func checkDeadline(_ deadline: UInt64?) throws {
+        if let deadline, DispatchTime.now().uptimeNanoseconds >= deadline { throw MCLError(code: .timeout, message: "IPC timed out.") }
+    }
 }
 
-private final class AcceptCancellation: @unchecked Sendable {
+final class CancellationFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
     var cancelled: Bool { lock.withLock { flag } }
@@ -297,7 +333,7 @@ private func peerUID(_ fd: Int32) throws -> uid_t {
     var uid: uid_t = 0, gid: gid_t = 0
     guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid() else { throw unauthorized() }; return uid
 }
-private func validIdentity(_ value: String) -> Bool { (1...256).contains(value.utf8.count) && !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) }
+private func validIdentity(_ value: String) -> Bool { (1...256).contains(value.utf8.count) && !containsProtocolControl(value) }
 private func validToken(_ value: String) -> Bool { (1...1024).contains(value.utf8.count) }
 private func equalSecret(_ left: String, _ right: String) -> Bool {
     let lhs = Array(left.utf8), rhs = Array(right.utf8)
@@ -305,13 +341,22 @@ private func equalSecret(_ left: String, _ right: String) -> Bool {
     for index in 0..<max(lhs.count, rhs.count) { diff |= Int((index < lhs.count ? lhs[index] : 0) ^ (index < rhs.count ? rhs[index] : 0)) }
     return diff == 0
 }
-private func unlinkIfOwned(_ path: String, _ identity: stat) {
+private func withDirectoryLock<T>(_ directory: Int32, _ body: () throws -> T) throws -> T {
+    guard retryInterrupted({ flock(directory, LOCK_EX) }) == 0 else { throw systemFailure("lock IPC directory") }
+    defer { _ = retryInterrupted { flock(directory, LOCK_UN) } }; return try body()
+}
+private func unlinkIfOwned(_ directory: Int32, _ name: String, _ identity: stat) {
     var current = stat()
-    if lstat(path, &current) == 0, current.st_dev == identity.st_dev, current.st_ino == identity.st_ino, current.st_mode & S_IFMT == S_IFSOCK {
-        Darwin.unlink(path)
+    if retryInterrupted({ fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) }) == 0, current.st_dev == identity.st_dev, current.st_ino == identity.st_ino, current.st_mode & S_IFMT == S_IFSOCK {
+        unlinkat(directory, name, 0)
     }
 }
-private func offload<T: Sendable>(_ queue: DispatchQueue, _ operation: @escaping @Sendable () throws -> T) async throws -> T {
+func retryInterrupted(_ operation: () -> Int32) -> Int32 {
+    var result: Int32
+    repeat { result = operation() } while result == -1 && errno == EINTR
+    return result
+}
+func offload<T: Sendable>(_ queue: DispatchQueue, _ operation: @escaping @Sendable () throws -> T) async throws -> T {
     try await withCheckedThrowingContinuation { continuation in queue.async { continuation.resume(with: Result(catching: operation)) } }
 }
 private func disconnected() -> MCLError { .init(code: .brokerUnavailable, message: "IPC disconnected.") }

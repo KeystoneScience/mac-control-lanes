@@ -79,9 +79,14 @@ enum NativeWindows {
         var proc = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.size
         guard sysctl(&mib, 4, &proc, &size, nil, 0) == 0, size == MemoryLayout<kinfo_proc>.size, proc.kp_proc.p_pid == pid else { return nil }
-        let time = proc.kp_proc.p_starttime
+        return startMicros(proc.kp_proc.p_starttime)
+    }
+
+    static func startMicros(_ time: timeval) -> UInt64? {
         guard time.tv_sec > 0, (0..<1_000_000).contains(time.tv_usec) else { return nil }
-        return UInt64(time.tv_sec) * 1_000_000 + UInt64(time.tv_usec)
+        let (seconds, overflow) = UInt64(time.tv_sec).multipliedReportingOverflow(by: 1_000_000)
+        let (micros, carry) = seconds.addingReportingOverflow(UInt64(time.tv_usec))
+        return overflow || carry ? nil : micros
     }
 
     static func inventory(bundleID: String?, windowID: UInt32?, accessibility: Bool) throws -> [WindowDescriptor] {
@@ -93,22 +98,23 @@ enum NativeWindows {
         let stage = (CFPreferencesCopyAppValue("GloballyEnabled" as CFString, "com.apple.WindowManager" as CFString) as? NSNumber)?.boolValue == true
         var processes: [pid_t: ProcessIdentity] = [:]
         var windowsByPID: [pid_t: [UInt32: AXUIElement]] = [:]
+        let query = AXQuery()
         return list.compactMap { row in
             guard let pid = row[kCGWindowOwnerPID as String] as? Int32, let id = row[kCGWindowNumber as String] as? UInt32, id != 0,
                   windowID == nil || windowID == id,
                   let rawBounds = row[kCGWindowBounds as String] as? [String: Any], let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
-                  !bounds.isEmpty else { return nil }
+                  [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height].allSatisfy(\.isFinite),
+                  !bounds.isEmpty, !bounds.isInfinite else { return nil }
             if processes[pid] == nil {
                 guard let start = startTime(pid), let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return nil }
                 processes[pid] = ProcessIdentity(pid: pid, startTimeMicros: start, bundleID: bundle)
             }
             guard let process = processes[pid], bundleID == nil || process.bundleID == bundleID else { return nil }
-            let query = AXQuery()
             if accessibility, windowsByPID[pid] == nil { windowsByPID[pid] = (try? ExactAX.windows(pid, query: query)) ?? [:] }
             let element = windowsByPID[pid]?[id]
             let metadata = element.flatMap { try? query.attributes($0, ["AXDocument", "AXMinimized", "AXSubrole", "AXSize"]) }
             let minimized = metadata?[1] as? Bool == true
-            let onScreen = row[kCGWindowIsOnscreen as String] as? Bool == true
+            let onScreen = !minimized && row[kCGWindowIsOnscreen as String] as? Bool == true
                 && (displays?.contains { $0.intersects(bounds) } ?? false)
             let shelved = shelf(stage: stage, layer: row[kCGWindowLayer as String] as? Int, bounds: bounds, displays: displays ?? [], subrole: metadata?[2] as? String,
                                logicalSize: axSize(metadata?[3]), minimized: minimized)
@@ -140,9 +146,11 @@ enum NativeWindows {
 
 enum ExactAX {
     typealias WindowFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
-    private static let lookup: WindowFunction? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow").map {
-        unsafeBitCast($0, to: WindowFunction.self)
-    }
+    private static let lookup: WindowFunction? = {
+        guard let framework = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY | RTLD_LOCAL) else { return nil }
+        guard let symbol = dlsym(framework, "_AXUIElementGetWindow") else { dlclose(framework); return nil }
+        return unsafeBitCast(symbol, to: WindowFunction.self)
+    }()
 
     static func windows(_ pid: pid_t, query: AXQuery) throws -> [UInt32: AXUIElement] {
         guard let lookup else { return [:] }
@@ -154,9 +162,9 @@ enum ExactAX {
         for offset in stride(from: 0, to: count, by: 32) {
             for element in try query.page(app, "AXWindows", offset, min(32, count - offset)) {
                 var id: CGWindowID = 0
-                var owner: pid_t = 0
+                try query.requireOwner(element, pid)
                 try query.prepare(element)
-                guard AXUIElementGetPid(element, &owner) == .success, owner == pid, lookup(element, &id) == .success, id != 0 else { continue }
+                guard lookup(element, &id) == .success, id != 0 else { continue }
                 if result.updateValue(element, forKey: id) != nil { ambiguous.insert(id) }
             }
         }

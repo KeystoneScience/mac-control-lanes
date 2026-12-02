@@ -84,6 +84,25 @@ import Testing
         }
     }
 
+    @Test func identifiersGeometryAndBrowserLimits() throws {
+        for suffix in ["\n", "\u{85}", "\u{2028}", "\u{202e}"] {
+            let bad = JSONValue.string("ref" + suffix)
+            Self.reject("observe", ["window": bad]); Self.reject("browser_snapshot", ["cursor": bad])
+            Self.reject("chrome_profile_auth_status", ["site": .string("example.org"), "profiles": .array([bad])])
+            Self.reject("browser_act", ["action": .string("fill_form"), "fields": .array([.object(["ref": bad, "value": .string("")])])])
+            Self.reject("act", ["receipt": .string("r"), "requestID": bad, "steps": .object(["op": .string("click"), "at": bad])])
+        }
+        func geometry(_ origin: JSONValue) -> Fields { ["op": .string("window.geometry"), "window": .string("w"), "geometry": .object(["x": origin])] }
+        try SchemaValidator.validate(name: "manage", arguments: geometry(.int(-100)))
+        for invalid in [JSONValue.double(.nan), .double(.infinity), .int(Int64(Int32.min) - 1), .int(Int64(Int32.max) + 1)] { Self.reject("manage", geometry(invalid)) }
+        func fill(_ action: String, _ value: JSONValue) -> Fields { ["action": .string("fill_form"), "fields": .array([.object(["ref": .string("r"), "action": .string(action), "value": value])])] }
+        try SchemaValidator.validate(name: "browser_act", arguments: fill("type", .string("line one\nline two")))
+        try SchemaValidator.validate(name: "browser_act", arguments: fill("select", .string(String(repeating: "é", count: 2048))))
+        Self.reject("browser_act", fill("select", .string(String(repeating: "é", count: 2049))))
+        Self.reject("browser_act", ["action": .string("press"), "ref": .string("r"), "key": .string(String(repeating: "x", count: 129))])
+        Self.reject("browser_find", ["text": .string(""), "role": .string("button")])
+    }
+
     @Test func coordinateSchemaAppliesToSingleAndBatchedSteps() throws {
         for field in ["at", "from", "to"] {
             func arguments(_ point: JSONValue, batch: Bool) -> Fields {

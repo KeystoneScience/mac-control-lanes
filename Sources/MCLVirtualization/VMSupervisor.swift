@@ -27,16 +27,13 @@ enum VMMachineState { case stopped, running, paused, other }
     func gracefulShutdown() async throws
     func probeGuest() async throws -> VMGuestReadiness
     func showConsole(onClose: @escaping @Sendable () -> Void) throws
+    func closeConsole()
     func connectGuest() async throws -> VMGuestConnection
 }
 
-public final class VMGuestConnection: @unchecked Sendable {
+public final class VMGuestConnection: Sendable {
     public let channel: VsockAuthChannel
-    private let retainedSocket: AnyObject?
-    init(_ channel: VsockAuthChannel, retaining socket: AnyObject? = nil) {
-        self.channel = channel
-        retainedSocket = socket
-    }
+    init(_ channel: VsockAuthChannel) { self.channel = channel }
     deinit { channel.close() }
 }
 
@@ -50,7 +47,8 @@ public actor VMSupervisor: VMSupervisorProtocol {
     private let factory: Factory
     private var live: [String: Instance] = [:]
     private var busy = Set<String>()
-    private var consoles = Set<String>()
+    private var consoles: [String: UUID] = [:]
+    private var terminating = false
 
     public init(store: VMManifestStore) {
         self.store = store
@@ -67,16 +65,21 @@ public actor VMSupervisor: VMSupervisorProtocol {
 
     private func enter(_ id: String) throws {
         try VMManifestStore.validateID(id)
+        guard !terminating else { throw MCLError(code: .busy, message: "VM supervisor is shutting down", retryable: true) }
         guard busy.insert(id).inserted else { throw MCLError(code: .busy, message: "VM has an operation in progress", retryable: true) }
     }
 
     private func rejectConsole(_ id: String) throws {
-        guard !consoles.contains(id) else { throw MCLError(code: .busy, message: "Operator console owns input") }
+        guard consoles[id] == nil else { throw MCLError(code: .busy, message: "Operator console owns input") }
     }
 
     public func listVMs() async -> [VMStatusSnapshot] {
+        (try? await listChecked()) ?? []
+    }
+
+    public func listChecked() async throws -> [VMStatusSnapshot] {
         var statuses: [VMStatusSnapshot] = []
-        for id in (try? store.listIDs()) ?? [] { statuses.append(await status(id: id)) }
+        for id in try store.listIDs() { statuses.append(await status(id: id)) }
         return statuses
     }
 
@@ -100,7 +103,8 @@ public actor VMSupervisor: VMSupervisorProtocol {
                 return .init(id: id, state: .stopped)
             }
         } catch {
-            return .init(id: id, state: (error as NSError).code == Int(ENOENT) ? .notConfigured : .unavailable,
+            let failure = error as NSError
+            return .init(id: id, state: failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOENT) ? .notConfigured : .unavailable,
                          note: (error as? MCLError)?.message ?? error.localizedDescription)
         }
     }
@@ -109,12 +113,12 @@ public actor VMSupervisor: VMSupervisorProtocol {
         let id = manifest.id
         switch await instance.driver.machineState {
         case .stopped:
-            live.removeValue(forKey: id)
+            await retireStopped(id, instance)
             return .init(id: id, state: manifest.state == .suspendedToDisk ? .suspendedToDisk : .stopped)
         case .paused: return .init(id: id, state: .pausedInRAM)
         case .other: return .init(id: id, state: .degraded, note: "Machine is transitioning or unavailable")
         case .running:
-            guard !consoles.contains(id) else { return .init(id: id, state: .setupRequired, note: "Operator console owns input") }
+            guard consoles[id] == nil else { return .init(id: id, state: .setupRequired, note: "Operator console owns input") }
             guard manifest.pairedGuestPublicKeyBase64 != nil else { return .init(id: id, state: .setupRequired, note: "Guest not paired") }
             do {
                 let readiness = try await instance.driver.probeGuest()
@@ -124,6 +128,12 @@ public actor VMSupervisor: VMSupervisorProtocol {
                              note: ready ? nil : (readiness.session == .locked ? "guest_locked" : "Guest desktop not verified"))
             } catch { return .init(id: id, state: .setupRequired, guestSessionState: .unknown, note: "Guest handshake/readiness unavailable") }
         }
+    }
+
+    private func retireStopped(_ id: String, _ instance: Instance) async {
+        if consoles.removeValue(forKey: id) != nil { await instance.driver.closeConsole() }
+        live[id] = nil
+        instance.lock.release()
     }
 
     public func start(id: String) async throws -> VMStatusSnapshot {
@@ -140,11 +150,15 @@ public actor VMSupervisor: VMSupervisorProtocol {
 
     private func start(id: String, requireSaved: Bool) async throws -> VMStatusSnapshot {
         try enter(id); defer { busy.remove(id) }
-        try rejectConsole(id)
-        let lock = try live[id]?.lock ?? store.lock(id)
+        var lock = try live[id]?.lock ?? store.lock(id)
+        defer { if live[id] == nil { lock.release() } }
         var manifest = try store.load(id)
         let paths = try store.paths(id)
-        if let existing = live[id], await existing.driver.machineState == .stopped { live.removeValue(forKey: id) }
+        if let existing = live[id], await existing.driver.machineState == .stopped {
+            await retireStopped(id, existing)
+            lock = try store.lock(id)
+        }
+        try rejectConsole(id)
         let restoring = manifest.state == .suspendedToDisk || manifest.savedStateDigest != nil
         if requireSaved && !restoring { throw MCLError(code: .restoreIncompatible, message: "No unconsumed saved state") }
         if restoring {
@@ -192,6 +206,24 @@ public actor VMSupervisor: VMSupervisorProtocol {
 
     public func stop(id: String, mode: String) async throws -> VMStatusSnapshot {
         try enter(id); defer { busy.remove(id) }
+        return try await stopResident(id: id, mode: mode)
+    }
+
+    public func prepareForTermination() async throws {
+        guard !terminating, busy.isEmpty else {
+            throw MCLError(code: .busy, message: "Finish the VM operation before terminating the supervisor")
+        }
+        terminating = true
+        do {
+            for (id, instance) in Array(live) where await instance.driver.machineState == .stopped {
+                await retireStopped(id, instance)
+            }
+            guard consoles.isEmpty else { throw MCLError(code: .busy, message: "Close the operator console before terminating the supervisor") }
+            for id in live.keys.sorted() { _ = try await stopResident(id: id, mode: "suspend") }
+        } catch { terminating = false; throw error }
+    }
+
+    private func stopResident(id: String, mode: String) async throws -> VMStatusSnapshot {
         try rejectConsole(id)
         guard ["suspend", "pause", "shutdown"].contains(mode) else { throw MCLError(code: .invalidRequest, message: "Unknown stop mode") }
         guard let instance = live[id] else { throw MCLError(code: .guestAsleep, message: "VM is not resident") }
@@ -204,7 +236,11 @@ public actor VMSupervisor: VMSupervisorProtocol {
             manifest.state = .pausedInRAM
         case "suspend":
             if manifest.savedStateDigest == nil {
+                guard !FileManager.default.fileExists(atPath: paths.saved.path) else {
+                    throw MCLError(code: .restoreIncompatible, message: "Uncommitted saved state; operator recovery required")
+                }
                 try await instance.driver.validateSaveRestore()
+                try store.preflightSave(manifest, in: paths.directory)
                 if await instance.driver.machineState != .paused { try await instance.driver.pauseInRAM() }
                 manifest.state = .pausedInRAM
                 try store.save(manifest, lock: instance.lock)
@@ -218,7 +254,7 @@ public actor VMSupervisor: VMSupervisorProtocol {
                     return try VMManifestStore.digest(temp)
                 }
                 manifest.savedConfigurationDigest = try await backgroundIO { [manifest] in try Self.configDigest(manifest, paths) }
-                try VMManifestStore.publishFile(temp, to: paths.saved)
+                try VMManifestStore.publishFile(temp, to: paths.saved, replacing: false)
                 manifest.state = .suspendedToDisk
                 try store.save(manifest, lock: instance.lock)
             }
@@ -231,6 +267,7 @@ public actor VMSupervisor: VMSupervisorProtocol {
             live.removeValue(forKey: id)
         }
         try store.save(manifest, lock: instance.lock)
+        if live[id] == nil { instance.lock.release() }
         return .init(id: id, state: manifest.state)
     }
 
@@ -250,12 +287,13 @@ public actor VMSupervisor: VMSupervisorProtocol {
         try enter(id); defer { busy.remove(id) }
         guard let instance = live[id], await instance.driver.machineState == .running else { throw MCLError(code: .guestAsleep, message: "Start the VM before opening its console") }
         try rejectConsole(id)
-        consoles.insert(id)
-        do { try await instance.driver.showConsole { Task { await self.consoleClosed(id) } } }
-        catch { consoles.remove(id); throw error }
+        let generation = UUID()
+        consoles[id] = generation
+        do { try await instance.driver.showConsole { Task { await self.consoleClosed(id, generation) } } }
+        catch { consoles[id] = nil; throw error }
     }
 
-    private func consoleClosed(_ id: String) { consoles.remove(id) }
+    private func consoleClosed(_ id: String, _ generation: UUID) { if consoles[id] == generation { consoles[id] = nil } }
 
     public func withGuestWriteLease<Result: Sendable>(id: String, _ work: @Sendable (VsockAuthChannel) async throws -> Result) async throws -> Result {
         try enter(id); defer { busy.remove(id) }

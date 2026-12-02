@@ -90,11 +90,15 @@ struct ScenarioTree {
     }
 
     func descendants(of root: String?, depth: Int?) throws -> [SemanticNode] {
-        guard let root else { return nodes }
-        guard self[root] != nil else { throw fixtureError("Unknown observation root", .staleRef) }
-        var levels = [root: 0], result: [SemanticNode] = []
+        if let root, self[root] == nil { throw fixtureError("Unknown observation root", .staleRef) }
+        if root == nil, depth == nil { return nodes }
+        var levels = [String: Int](), result: [SemanticNode] = []
+        if let root { levels[root] = 0 }
         for node in nodes {
-            guard let parent = node.parentRef, let level = levels[parent], level < depth ?? Int.max else { continue }
+            guard let parent = node.parentRef else {
+                if root == nil { levels[node.ref] = 0; result.append(node) }; continue
+            }
+            guard let level = levels[parent], level < depth ?? Int.max else { continue }
             levels[node.ref] = level + 1
             result.append(try parent == root ? node.changing(["parentRef": .null]) : node)
         }

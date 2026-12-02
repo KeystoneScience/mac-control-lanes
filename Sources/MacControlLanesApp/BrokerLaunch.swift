@@ -60,6 +60,10 @@ struct BrokerIdentity {
     private static var invalid: MCLError { MCLError(code: .securityUnverified, message: "Unexpected broker bundle identity or layout.") }
 
     func configDirectory() throws -> URL {
+        if let path = ProcessInfo.processInfo.environment["MCL_STATE_DIR"] {
+            guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw Self.invalid }
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         return support.appendingPathComponent(bundleID, isDirectory: true)
     }

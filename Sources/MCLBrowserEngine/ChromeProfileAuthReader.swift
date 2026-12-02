@@ -77,17 +77,26 @@ public struct ChromeProfileAuthReader: Sendable {
         let cutoff = ticks - 90 * 86400 * 1_000_000
         let match = domains.indices.map { "(host = ?\($0 + 1) OR host LIKE '%.' || ?\($0 + 1))" }.joined(separator: " OR ")
         let cutoffParam = "?\(domains.count + 1)", nowParam = "?\(domains.count + 2)"
-        let cookies = (path("Cookies") ?? path("Network/Cookies")).flatMap { file in
-            try? Self.aggregate(file, sql: """
+        func cookieStore() -> URL? {
+            let marker = "Network/NetworkDataMigrated"
+            if FileManager.default.fileExists(atPath: folder.appendingPathComponent(marker).path) {
+                return path(marker) == nil ? nil : path("Network/Cookies")
+            }
+            if FileManager.default.fileExists(atPath: folder.appendingPathComponent("Cookies").path) { return path("Cookies") }
+            return path("Network/Cookies")
+        }
+        let cookies = cookieStore().flatMap { file -> [Int64]? in
+            let counts = try? Self.aggregate(file, sql: """
                 WITH metadata AS (SELECT lower(ltrim(host_key,'.')) AS host, last_access_utc AS access,
-                  (expires_utc IS NULL OR expires_utc <= 11644473600000000 OR expires_utc >= \(nowParam)) AS active, is_persistent AS persistent FROM cookies)
+                  ((is_persistent=0 AND (expires_utc IS NULL OR expires_utc=0)) OR expires_utc > \(nowParam)) AS active, is_persistent AS persistent FROM cookies)
                 SELECT count(*), sum(active), max(access), sum(active AND persistent=0 AND access BETWEEN \(cutoffParam) AND \(nowParam))
                 FROM metadata WHERE \(match)
                 """, domains: domains, integers: [cutoff, ticks])
+            return cookieStore() == file ? counts : nil
         }
         let history = path("History").flatMap { file in
             try? Self.aggregate(file, sql: """
-                WITH tail AS (SELECT substr(url,instr(url,'://')+3) AS rest, last_visit_time AS visit FROM urls WHERE instr(url,'://')>0),
+                WITH tail AS (SELECT substr(url,instr(url,'://')+3) AS rest, last_visit_time AS visit FROM urls WHERE url LIKE 'http://%' OR url LIKE 'https://%'),
                 nofrag AS (SELECT substr(rest,1,instr(rest||'#','#')-1) AS part,visit FROM tail),
                 noquery AS (SELECT substr(part,1,instr(part||'?','?')-1) AS part,visit FROM nofrag),
                 authority AS (SELECT substr(part,1,instr(part||'/','/')-1) AS auth,lower(substr(part,instr(part||'/','/')))||'/' AS path,visit FROM noquery),
@@ -118,27 +127,52 @@ public struct ChromeProfileAuthReader: Sendable {
         return row
     }
 
+    private struct Stamp: Equatable {
+        let device: dev_t, inode: ino_t, size: off_t, seconds: Int, nanos: Int, changed: Int, changedNanos: Int
+        static func read(_ path: String) throws -> Self? {
+            var info = stat()
+            guard lstat(path, &info) == 0 else {
+                if errno == ENOENT { return nil }
+                throw failure(.securityUnverified)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { throw failure(.securityUnverified) }
+            return Self(device: info.st_dev, inode: info.st_ino, size: info.st_size, seconds: info.st_mtimespec.tv_sec,
+                        nanos: info.st_mtimespec.tv_nsec, changed: info.st_ctimespec.tv_sec, changedNanos: info.st_ctimespec.tv_nsec)
+        }
+    }
+
     private static func aggregate(_ file: URL, sql: String, domains: [String], integers: [Int64]) throws -> [Int64] {
-        let fm = FileManager.default
-        let wal = fm.fileExists(atPath: file.path + "-wal"), shm = fm.fileExists(atPath: file.path + "-shm"), journal = fm.fileExists(atPath: file.path + "-journal")
-        guard !wal || shm else { throw failure(.busy) }
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        let header = try handle.read(upToCount: 20) ?? Data()
-        let frozenWAL = header.count == 20 && header[18] == 2 && !wal && !shm && !journal
-        func run(immutable: Bool) throws -> [Int64] {
+        func stamps() throws -> [Stamp?] { try ["", "-wal", "-journal"].map { try Stamp.read(file.path + $0) } }
+        let before = try stamps(), shm = try Stamp.read(file.path + "-shm")
+        guard before[0] != nil else { throw failure(.notApplicable) }
+        var walFormat = false
+        func run(_ database: URL, immutable: Bool, source: Bool) throws -> [Int64] {
             var connection: OpaquePointer?
-            let uri = file.absoluteString + "?mode=ro" + (immutable ? "&immutable=1" : "")
+            let uri = database.absoluteString + "?mode=ro" + (immutable ? "&immutable=1" : "")
             let status = sqlite3_open_v2(uri, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOFOLLOW, nil)
-            defer { sqlite3_close(connection) }
+            defer { sqlite3_close_v2(connection) }
             guard status == SQLITE_OK, let connection else { throw SQLiteFailure(code: status) }
-            sqlite3_busy_timeout(connection, 100)
-            guard sqlite3_db_readonly(connection, "main") == 1, sqlite3_exec(connection, "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF", nil, nil, nil) == SQLITE_OK else { throw failure(.securityUnverified) }
+            guard sqlite3_busy_timeout(connection, 100) == SQLITE_OK, sqlite3_db_readonly(connection, "main") == 1 else { throw failure(.securityUnverified) }
+            if source {
+                var descriptor: UnsafeMutablePointer<sqlite3_file>?
+                var header = [UInt8](repeating: 0, count: 20)
+                guard sqlite3_file_control(connection, "main", SQLITE_FCNTL_FILE_POINTER, &descriptor) == SQLITE_OK,
+                      let descriptor, let read = descriptor.pointee.pMethods?.pointee.xRead,
+                      read(descriptor, &header, 20, 0) == SQLITE_OK else { throw failure(.securityUnverified) }
+                walFormat = header[18] == 2 && header[19] == 2
+                if walFormat && (before[1] == nil || shm == nil) { throw SQLiteFailure(code: SQLITE_READONLY) }
+            }
+            let pragmas = sqlite3_exec(connection, "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY", nil, nil, nil)
+            guard pragmas == SQLITE_OK else { throw SQLiteFailure(code: pragmas) }
             let table = file.lastPathComponent == "Cookies" ? "cookies" : "urls"
             var schema: OpaquePointer?
             defer { sqlite3_finalize(schema) }
             let check = "SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='\(table)' AND type='table') AND NOT EXISTS(SELECT 1 FROM pragma_table_xinfo('\(table)') WHERE hidden<>0)"
-            guard sqlite3_prepare_v2(connection, check, -1, &schema, nil) == SQLITE_OK, sqlite3_step(schema) == SQLITE_ROW, sqlite3_column_int(schema, 0) == 1 else { throw failure(.securityUnverified) }
+            let schemaPrepare = sqlite3_prepare_v2(connection, check, -1, &schema, nil)
+            guard schemaPrepare == SQLITE_OK else { throw SQLiteFailure(code: schemaPrepare) }
+            let schemaStep = sqlite3_step(schema)
+            guard schemaStep == SQLITE_ROW else { throw SQLiteFailure(code: schemaStep) }
+            guard sqlite3_column_int(schema, 0) == 1 else { throw failure(.securityUnverified) }
             sqlite3_set_authorizer(connection, { _, action, table, column, _, source in
                 if let source, !["metadata", "tail", "nofrag", "noquery", "authority", "hosts"].contains(String(cString: source)) { return SQLITE_DENY }
                 switch action {
@@ -163,13 +197,27 @@ public struct ChromeProfileAuthReader: Sendable {
             for (index, domain) in domains.enumerated() {
                 guard sqlite3_bind_text(statement, Int32(index + 1), domain, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { throw failure(.internalError) }
             }
-            for (index, value) in integers.enumerated() { sqlite3_bind_int64(statement, Int32(domains.count + index + 1), value) }
+            for (index, value) in integers.enumerated() {
+                guard sqlite3_bind_int64(statement, Int32(domains.count + index + 1), value) == SQLITE_OK else { throw failure(.internalError) }
+            }
             let step = sqlite3_step(statement)
             guard step == SQLITE_ROW else { throw SQLiteFailure(code: step) }
             return (0..<sqlite3_column_count(statement)).map { sqlite3_column_int64(statement, $0) }
         }
-        do { return try run(immutable: frozenWAL) }
-        catch let issue as SQLiteFailure where !wal && !shm && !journal && !frozenWAL && [SQLITE_READONLY, SQLITE_CANTOPEN].contains(issue.code) { return try run(immutable: true) }
+        do { return try run(file, immutable: false, source: true) }
+        catch let issue as SQLiteFailure where walFormat && before[2] == nil && [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_READONLY, SQLITE_CANTOPEN].contains(issue.code & 0xff) {
+            guard let base = realpath(FileManager.default.temporaryDirectory.path, nil) else { throw failure(.busy) }
+            defer { free(base) }
+            let directory = URL(fileURLWithPath: String(cString: base), isDirectory: true).appendingPathComponent("mcl-wal-" + UUID().uuidString, isDirectory: true)
+            guard mkdir(directory.path, 0o700) == 0 else { throw failure(.busy) }
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let copy = directory.appendingPathComponent(file.lastPathComponent)
+            for suffix in before[1] == nil ? [""] : ["", "-wal"] {
+                guard clonefile(file.path + suffix, copy.path + suffix, UInt32(CLONE_NOFOLLOW)) == 0 else { throw failure(.busy) }
+            }
+            guard try stamps() == before else { throw failure(.busy) }
+            return try run(copy, immutable: before[1] == nil, source: false)
+        }
     }
     private struct SQLiteFailure: Error { let code: Int32 }
 }

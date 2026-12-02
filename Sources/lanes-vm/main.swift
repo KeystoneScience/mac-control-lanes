@@ -74,12 +74,10 @@ import MCLVirtualization
             manifest.memoryMiB = try number("--memory", manifest.memoryMiB)
             let progress = ProgressPrinter()
             let installation = Task { try await VMProvisioner.create(manifest, store: store, localIPSW: opts["--ipsw"].map { URL(fileURLWithPath: $0) }) { progress.report($0, $1) } }
-            let signals = [SIGINT, SIGTERM].map { number in
-                signal(number, SIG_IGN)
-                let source = DispatchSource.makeSignalSource(signal: number, queue: .global()); source.setEventHandler { installation.cancel() }; source.resume(); return source
-            }
+            let signals = SupervisorIPC.terminationSignals { installation.cancel() }
             defer { for source in signals { source.cancel() } }
-            try await installation.value
+            do { try await installation.value }
+            catch { if installation.isCancelled { throw CancellationError() }; throw error }
             try output(["id": manifest.id, "hostPublicKeyFile": try store.paths(manifest.id).directory.appendingPathComponent("host-public.key").path]); return
         }
         var command = VMCommand(operation: op)
