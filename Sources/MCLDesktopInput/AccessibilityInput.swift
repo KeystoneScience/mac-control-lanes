@@ -60,16 +60,16 @@ struct TextSplice {
 }
 
 @MainActor func settledInput(
-    _ fence: InputFence, clock: InputClock = .init(),
+    _ fence: InputFence, clock: InputClock = .init(), timeout: Double = 0.10, maxAttempts: Int = 5,
     matches: () throws -> Bool
 ) async throws -> Bool {
-    let deadline = clock.now() + 0.10
-    for attempt in 0...5 {
+    let deadline = clock.now() + timeout
+    for attempt in 0...maxAttempts {
         try fence.check()
         if attempt > 0 && clock.now() > deadline { break }
         if try matches() { try fence.check(); return true }
         let remaining = deadline - clock.now()
-        if attempt == 5 || remaining <= 0 { break }
+        if attempt == maxAttempts || remaining <= 0 { break }
         try await clock.sleep(min(0.02, remaining))
     }
     return false
@@ -106,6 +106,8 @@ enum TextWriteRoute {
     enabled: @escaping @MainActor @Sendable () -> Bool,
     advertised: @escaping @MainActor @Sendable () throws -> Bool,
     perform: @escaping @MainActor @Sendable () throws -> Void,
+    settleTimeout: Double = 0.10,
+    settleAttempts: Int = 5,
     witness: @escaping @MainActor @Sendable () throws -> Bool
 ) throws -> PreparedInput? {
     guard try advertised() else { return nil }
@@ -115,7 +117,7 @@ enum TextWriteRoute {
     }
     return PreparedInput(check: gate) { fence in
         try perform()
-        return try await InputEffect(settledInput(fence, matches: witness))
+        return try await InputEffect(settledInput(fence, timeout: settleTimeout, maxAttempts: settleAttempts, matches: witness))
     }
 }
 

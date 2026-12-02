@@ -87,6 +87,20 @@ struct WindowGeometryEdit {
 }
 
 extension LiveMacOSInputDriver {
+    static func closeWitnessSettled(
+        matchPIDs: [Int32?], expectedPID: pid_t, processStillMatches: Bool,
+        currentAXWindowID: UInt32?, expectedWindowID: UInt32
+    ) throws -> Bool {
+        if matchPIDs.isEmpty { return true }
+        guard matchPIDs.count == 1, matchPIDs[0] == expectedPID, processStillMatches else {
+            throw failure(.staleRef)
+        }
+        // AppKit tears down the NSWindow AXUIElement ~10-30ms before WindowServer removes the CGWindowID.
+        // Keep polling while the same process's dying window is still fading out; fail closed if AX points elsewhere.
+        if currentAXWindowID == nil || currentAXWindowID == expectedWindowID { return false }
+        throw failure(.staleRef)
+    }
+
     func protected(_ bundle: String) throws {
         if router.isProtectedSurface(bundleID: bundle, role: nil, subrole: nil, windowTitle: nil) {
             throw failure(.protectedSurface)
@@ -252,7 +266,7 @@ extension LiveMacOSInputDriver {
             return .init(check: check) { fence in
                 guard app.terminate() else { return InputEffect(false) }
                 return try await InputEffect(
-                    settledInput(fence) {
+                    settledInput(fence, timeout: 1.5, maxAttempts: 75) {
                         try self.sessionCheck(context: context); return app.isTerminated
                     })
             }
@@ -330,10 +344,22 @@ extension LiveMacOSInputDriver {
                     throw failure(.outcomeUnknown)
                 }
                     },
+                    settleTimeout: operation == "window.close" ? 1.5 : 0.10,
+                    settleAttempts: operation == "window.close" ? 75 : 5,
                     witness: {
+                        if operation == "window.close" {
+                            try self.sessionCheck(context: context)
+                            guard let expectedID = win.target.windowID else { throw failure(.staleRef) }
+                            let matches = try self.rows().filter { $0[kCGWindowNumber as String] as? UInt32 == expectedID }
+                            return try Self.closeWitnessSettled(
+                                matchPIDs: matches.map { $0[kCGWindowOwnerPID as String] as? Int32 },
+                                expectedPID: proc.pid,
+                                processStillMatches: self.identity(proc.pid) == proc,
+                                currentAXWindowID: Self.windowID(win.ax),
+                                expectedWindowID: expectedID)
+                        }
                         let row = try self.windowEvidence(target.handle, context: context).1
-                        if operation == "window.close" { return row == nil }
-                try gate()
+                        try gate()
                         guard let original, let current = row.flatMap(self.bounds) else { return false }
                         return original != current
                     })

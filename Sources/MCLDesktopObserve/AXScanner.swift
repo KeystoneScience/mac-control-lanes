@@ -10,6 +10,12 @@ struct AXQuery {
     let deadline: ContinuousClock.Instant
     init(deadline: ContinuousClock.Instant = .now.advanced(by: .milliseconds(750))) { self.deadline = deadline }
 
+    static func shouldIgnoreBatchError(_ error: AXError, attribute name: String, verifyNulls: Set<String>) -> Bool {
+        if error == .noValue || error == .attributeUnsupported || error == .notImplemented { return true }
+        let optionalDisplay = !verifyNulls.contains(name) && name != "AXRole" && name != "AXSubrole"
+        return optionalDisplay && error == .failure
+    }
+
     func prepare(_ element: AXUIElement) throws {
         let timeout = try Self.timeout(remaining: ContinuousClock.now.duration(to: deadline))
         guard AXUIElementSetMessagingTimeout(element, timeout) == .success else { throw AXReadFailure.unavailable }
@@ -48,16 +54,22 @@ struct AXQuery {
                 try prepare(element)
                 var individual: CFTypeRef?
                 let status = AXUIElementCopyAttributeValue(element, name as CFString, &individual)
-                if status == .attributeUnsupported || status == .noValue { return nil }
-                guard status == .success, let individual, CFGetTypeID(individual) != CFNullGetTypeID() else { throw AXReadFailure.unavailable }
-                return individual
+                if status == .attributeUnsupported || status == .noValue || status == .notImplemented { return nil }
+                if status == .success {
+                    guard let individual, CFGetTypeID(individual) != CFNullGetTypeID() else { return nil }
+                    return individual
+                }
+                throw AXReadFailure.unavailable
             }
             if CFGetTypeID(value) == AXValueGetTypeID() {
                 let ax = value as! AXValue
                 if AXValueGetType(ax) == .axError {
                     var error = AXError.failure
-                    guard AXValueGetValue(ax, .axError, &error), error == .noValue || error == .attributeUnsupported else { throw AXReadFailure.unavailable }
-                    return nil
+                    guard AXValueGetValue(ax, .axError, &error) else { throw AXReadFailure.unavailable }
+                    if Self.shouldIgnoreBatchError(error, attribute: name, verifyNulls: verifyNulls) {
+                        return nil
+                    }
+                    throw AXReadFailure.unavailable
                 }
             }
             return value
@@ -171,7 +183,7 @@ struct NativeAXTree: AXTreeReader {
         info.enabled = values[5] as? Bool ?? true
         if let origin = axPoint(values[6]), let size = axSize(values[7]) { info.bounds = RectValue(CGRect(origin: origin, size: size)) }
         if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(kind.role) {
-            let length = try query.attributes(element, ["AXNumberOfCharacters"])[0] as? Int
+            let length = (try? query.attributes(element, ["AXNumberOfCharacters"])[0] as? NSNumber)?.intValue
             if let length, length > 0 {
                 var range = CFRange(location: 0, length: min(120, length))
                 if let input = AXValueCreate(.cfRange, &range) {
@@ -179,8 +191,13 @@ struct NativeAXTree: AXTreeReader {
                     var value: CFTypeRef?
                     let status = AXUIElementCopyParameterizedAttributeValue(element, "AXStringForRange" as CFString, input, &value)
                     if status == .success { info.value = value as? String }
-                    else if status != .parameterizedAttributeUnsupported && status != .noValue { throw AXReadFailure.unavailable }
+                    else if status != .parameterizedAttributeUnsupported && status != .attributeUnsupported && status != .noValue && status != .notImplemented {
+                        throw AXReadFailure.unavailable
+                    }
                 }
+            }
+            if info.value == nil, let rawValue = try? query.attributes(element, ["AXValue"])[0] as? String {
+                info.value = String(rawValue.prefix(120))
             }
         } else if ["AXCheckBox", "AXRadioButton", "AXSlider", "AXStaticText"].contains(kind.role) {
             let value = try query.attributes(element, ["AXValue"])[0]
@@ -191,7 +208,7 @@ struct NativeAXTree: AXTreeReader {
         var names: CFArray?
         let status = AXUIElementCopyActionNames(element, &names)
         if status == .success { info.actions = Array(((names as? [String]) ?? []).prefix(16)) }
-        else if status != .actionUnsupported && status != .noValue && status != .notImplemented { throw AXReadFailure.unavailable }
+        else if status != .actionUnsupported && status != .attributeUnsupported && status != .noValue && status != .notImplemented { throw AXReadFailure.unavailable }
         return info
     }
 }

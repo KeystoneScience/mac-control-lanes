@@ -32,7 +32,7 @@ def edit(client, app_path):
     def call(name, **arguments):
         result = client.request("tools/call", {"name": name, "arguments": arguments})
         data = result.get("structuredContent", {})
-        require(not result.get("isError"), f"{name}: {data.get('error', 'staging call not verified')}")
+        require(not result.get("isError"), f"{name}({arguments.get('op', '')}): {data}")
         return data, "\n".join(block["text"] for block in result["content"] if block.get("type") == "text")
 
     status, _ = call("status")
@@ -64,7 +64,18 @@ def edit(client, app_path):
         if not handles:
             return []
         rows = call("manage", op="window.list", app=handles[0])[0]["result"]
-        return [row["window"] for row in rows if row["bundleId"] == "com.apple.TextEdit"]
+        matching = [
+            row["window"] for row in rows
+            if row["bundleId"] == "com.apple.TextEdit"
+            and row.get("onScreen", True) is True
+            and (row.get("title") in (title, title + ".txt") or not row.get("title"))
+        ]
+        titled = [
+            row["window"] for row in rows
+            if row["bundleId"] == "com.apple.TextEdit"
+            and row.get("title") in (title, title + ".txt")
+        ]
+        return titled if titled else matching
 
     def inspect(handle):
         metadata, outline = call("observe", window=handle)
@@ -91,31 +102,89 @@ def edit(client, app_path):
                         "--args", "-ApplePersistenceIgnoreState", "YES"], check=True, timeout=8)
         handles = until(windows, "Scratch TextEdit window did not appear")
         require(len(handles) == 1, "Not exactly one new TextEdit window; refusing input")
-        inspect(handles[0])
         window = handles[0]
+
+        def settled_inspect():
+            result = client.request("tools/call", {"name": "observe", "arguments": {"window": window}})
+            data = result.get("structuredContent", {})
+            if result.get("isError"):
+                if data.get("error") == "visibility_unverified":
+                    return None
+                require(False, f"observe: {data.get('error', 'staging call not verified')}")
+            outline = "\n".join(block["text"] for block in result["content"] if block.get("type") == "text")
+            if data.get("window") == window and data.get("coverage") == "exact_ax" and re.search(
+                r'^ *[\w.-]+ win "?' + re.escape(title) + r'(?:\.txt)?"?(?= |$)', outline, re.M
+            ):
+                return data, outline
+            return None
+
+        until(settled_inspect, "Scratch TextEdit window did not settle for exact observation")
+        # Live exact-window ScreenCaptureKit progressive 640px overview + exact pixel dedup check
+        img1 = client.request("tools/call", {"name": "observe", "arguments": {"window": window, "image": {}}})
+        require(not img1.get("isError"), f"observe(image): {img1.get('structuredContent', {}).get('error', 'failed')}")
+        img1_blocks = [b for b in img1.get("content", []) if b.get("type") == "image"]
+        img1_meta = img1.get("structuredContent", {}).get("image", {})
+        require(
+            len(img1_blocks) == 1
+            and len(img1_blocks[0].get("data", "")) > 0
+            and 0 < int(img1_meta.get("width", 0)) <= 640
+            and 0 < int(img1_meta.get("height", 0)) <= 640,
+            f"Expected 1 live SCK <=640px image block (got blocks={len(img1_blocks)}, sc={img1.get('structuredContent')}, text={img1.get('content', [{}])[0].get('text', '')[:160]!r})",
+        )
+        img2 = client.request("tools/call", {"name": "observe", "arguments": {"window": window, "image": {}}})
+        require(not img2.get("isError"), f"observe(image dedup): {img2.get('structuredContent', {}).get('error', 'failed')}")
+        img2_blocks = [b for b in img2.get("content", []) if b.get("type") == "image"]
+        img2_meta = img2.get("structuredContent", {}).get("image", {})
+        require(
+            len(img2_blocks) == 0 and img2_meta.get("sameImage") is True,
+            f"Expected 0 image blocks and image.sameImage=true on unchanged second capture (got blocks={len(img2_blocks)}, sc={img2.get('structuredContent')})",
+        )
         act("select_text", seed, edge="after")
         act("type", insertion, mode="insert")
         bind(seed + insertion)
+        # Live foveated ROI crop after mutation: verifies cropped capture + non-duplicate pixels
+        crop_res = client.request("tools/call", {"name": "observe", "arguments": {"window": window, "image": {"crop": [0, 0, 200, 120]}}})
+        require(not crop_res.get("isError"), f"observe(image crop): {crop_res.get('structuredContent', {}).get('error', 'failed')}")
+        crop_blocks = [b for b in crop_res.get("content", []) if b.get("type") == "image"]
+        crop_meta = crop_res.get("structuredContent", {}).get("image", {})
+        require(
+            len(crop_blocks) == 1
+            and len(crop_blocks[0].get("data", "")) > 0
+            and crop_meta.get("sameImage") is not True
+            and isinstance(crop_meta.get("cropOrigin"), list)
+            and len(crop_meta["cropOrigin"]) == 4,
+            f"Expected 1 foveated ROI crop image block (got blocks={len(crop_blocks)}, sc={crop_res.get('structuredContent')})",
+        )
+        # File-backed TextEdit documents have autosavesInPlace=YES: closing the window via AXCloseButton
+        # flushes the edit to disk without showing a save dialog or foregrounding TextEdit.
+        call("manage", op="window.close", window=window, requestID=str(uuid.uuid4()))
+        until(lambda: window not in windows(), "Scratch window closure not verified")
+        verified_close = True
         until(lambda: document.read_text(encoding="utf-8") == seed + insertion,
-              "TextEdit has not autosaved; refusing to trigger a save dialog", seconds=30)
+              "Scratch document disk readback did not match after close", seconds=8)
     finally:
         try:
-            if window is not None and window in windows():
+            if window is not None and not verified_close and window in windows():
                 _, outline = inspect(window)
                 disk = document.read_text(encoding="utf-8")
-                require(disk in (seed, seed + insertion) and re.search(r"^\s*[\w.-]+ edit [^\n]*?=" + re.escape(disk) + r"(?=\s|$)", outline, re.M),
-                        "Scratch document has unverified changes; not closing it")
-                call("manage", op="window.close", window=window, requestID=str(uuid.uuid4()))
-                until(lambda: window not in windows(), "Scratch window closure not verified")
-                verified_close = True
+                if disk in (seed, seed + insertion) and re.search(r"^\s*[\w.-]+ edit [^\n]*?=" + re.escape(disk) + r"(?=\s|$)", outline, re.M):
+                    call("manage", op="window.close", window=window, requestID=str(uuid.uuid4()))
+                    until(lambda: window not in windows(), "Scratch window closure not verified")
+                    verified_close = True
         finally:
             if verified_close:
                 document.unlink()
                 scratch.rmdir()
+                try:
+                    remaining_apps = apps()
+                    if len(remaining_apps) == 1 and not windows():
+                        call("manage", op="app.quit", app=remaining_apps[0], requestID=str(uuid.uuid4()))
+                except Exception:
+                    pass
             else:
                 print(f"Scratch close unconfirmed. Inspect {document}; no global close, quit or retry was sent.", flush=True)
     require(verified_close, "Scratch window closure not verified")
-    return "Exact-window background AXSelectedText insert, fresh AX + disk readback, verified close"
+    return "Exact-window SCK 640px capture + sameImage dedup + ROI crop, background AXSelectedText insert, fresh AX + disk readback, verified close"
 
 
 def run(app, bundle_id, root, env):

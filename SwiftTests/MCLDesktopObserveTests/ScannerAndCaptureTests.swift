@@ -107,4 +107,16 @@ extension MCLDesktopObserveTests {
         #expect(abs(Double(payload.width) / Double(payload.height) - 4.0 / 3.0) < 0.01)
         #expect(payload.mimeType == "image/jpeg")
     }
+
+    @Test func batchAXErrorPolicyToleratesOptionalDisplayFailuresWhileKeepingSecurityFailClosed() {
+        // Real macOS NSTextView returns AXError.failure (-25200) for optional AXDescription in batch reads.
+        #expect(AXQuery.shouldIgnoreBatchError(.failure, attribute: "AXDescription", verifyNulls: []))
+        #expect(AXQuery.shouldIgnoreBatchError(.failure, attribute: "AXTitle", verifyNulls: []))
+        // Security-critical role/subrole and verified container titles must stay strictly fail-closed.
+        #expect(!AXQuery.shouldIgnoreBatchError(.failure, attribute: "AXRole", verifyNulls: []))
+        #expect(!AXQuery.shouldIgnoreBatchError(.failure, attribute: "AXSubrole", verifyNulls: ["AXSubrole"]))
+        #expect(!AXQuery.shouldIgnoreBatchError(.failure, attribute: "AXTitle", verifyNulls: ["AXTitle"]))
+        #expect(!AXQuery.shouldIgnoreBatchError(.cannotComplete, attribute: "AXDescription", verifyNulls: []))
+        #expect(!AXQuery.shouldIgnoreBatchError(.apiDisabled, attribute: "AXDescription", verifyNulls: []))
+    }
 }

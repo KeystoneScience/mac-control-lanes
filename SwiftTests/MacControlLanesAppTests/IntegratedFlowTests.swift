@@ -18,7 +18,10 @@ import Testing
                 ObservationInputBridge(makeDriver: { DesktopFixtureDriver(fixture) }, focusedElement: { _, _ in DesktopFixtureObserver.editor })
             })
         let listed = await sessions.executeManage(arguments: ["op": .string("window.list")], context: context)
-        let window = try #require(listed.structuredContent?["result"]?.arrayValue?.first?["window"])
+        let firstWindow = try #require(listed.structuredContent?["result"]?.arrayValue?.first)
+        #expect(firstWindow["title"] == .string("Fixture"))
+        #expect(firstWindow["onScreen"] == .bool(true))
+        let window = try #require(firstWindow["window"])
         var previous: JSONValue?
         for find in [false, true] {
             var args = ["window": window]

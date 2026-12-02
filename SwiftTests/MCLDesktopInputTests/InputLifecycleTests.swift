@@ -133,4 +133,43 @@ extension MCLDesktopInputTests {
         #expect(result.structuredContent?["error"] == .string("cancelled"))
         #expect(result.structuredContent?["resume"] == nil && fixture.driver.wrote.isEmpty)
     }
+
+    @Test func ledgerPersistsAtomicallyInSameDirectoryWith0600Permissions() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("journal.json")
+        let ledger = try RequestLedger(journal: path, completedLimit: 4)
+        _ = try await ledger.admit(key("sandboxed"), digest: "digest")
+        try await ledger.finish(key("sandboxed"), receipt: receipt("sandboxed"))
+        let attrs = try FileManager.default.attributesOfItem(atPath: path.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(mode == 0o600)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(entries == ["journal.json"])
+    }
+
+    @MainActor @Test func closeWitnessToleratesMidTeardownAXInvalidationUntilWindowServerDropsID() throws {
+        // Window still open with live AX handle -> keep polling.
+        #expect(try LiveMacOSInputDriver.closeWitnessSettled(
+            matchPIDs: [42], expectedPID: 42, processStillMatches: true, currentAXWindowID: 99, expectedWindowID: 99) == false)
+        // AppKit invalidated AXUIElement while WindowServer still holds the closing CGWindowID -> keep polling.
+        #expect(try LiveMacOSInputDriver.closeWitnessSettled(
+            matchPIDs: [42], expectedPID: 42, processStillMatches: true, currentAXWindowID: nil, expectedWindowID: 99) == false)
+        // WindowServer dropped the CGWindowID -> close verified!
+        #expect(try LiveMacOSInputDriver.closeWitnessSettled(
+            matchPIDs: [], expectedPID: 42, processStillMatches: true, currentAXWindowID: nil, expectedWindowID: 99) == true)
+        // Recycled window ID owned by another PID or mismatched process -> fail closed with staleRef.
+        #expect(throws: MCLError.self) {
+            try LiveMacOSInputDriver.closeWitnessSettled(
+                matchPIDs: [77], expectedPID: 42, processStillMatches: true, currentAXWindowID: nil, expectedWindowID: 99)
+        }
+        #expect(throws: MCLError.self) {
+            try LiveMacOSInputDriver.closeWitnessSettled(
+                matchPIDs: [42], expectedPID: 42, processStillMatches: false, currentAXWindowID: nil, expectedWindowID: 99)
+        }
+        #expect(throws: MCLError.self) {
+            try LiveMacOSInputDriver.closeWitnessSettled(
+                matchPIDs: [42], expectedPID: 42, processStillMatches: true, currentAXWindowID: 100, expectedWindowID: 99)
+        }
+    }
 }

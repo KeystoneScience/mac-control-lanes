@@ -14,6 +14,7 @@ class DesktopFixture:
         self.document = None
         self.actions = []
         self.unverified = False
+        self.last_image_key = None
 
     def open(self, argv, **kwargs):
         self.document = next(arg for arg in argv if isinstance(arg, Path))
@@ -22,15 +23,29 @@ class DesktopFixture:
     def request(self, method, params):
         name, args = params["name"], params["arguments"]
         data, text = {}, "fixture"
+        content = [{"type": "text", "text": text}]
         if name == "status":
             data = {"permissions": self.grants, "sessionState": self.session}
         elif args.get("op") == "app.list":
             data = {"result": [{"app": "app", "bundleId": "com.apple.TextEdit"}] if self.running else []}
         elif args.get("op") == "window.list":
-            data = {"result": [{"window": "win", "bundleId": "com.apple.TextEdit"}]}
+            data = {"result": [{"window": "win", "bundleId": "com.apple.TextEdit", "title": self.document.name, "onScreen": True}]}
         elif name == "observe":
             data = {"window": args["window"], "coverage": "exact_ax", "inputReceipt": True, "receipt": "receipt", "complete": True}
             text = f"fixture v1\nr1 win {self.document.name}\n r2 edit ={self.document.read_text()}"
+            content = [{"type": "text", "text": text}]
+            if "image" in args:
+                crop = args["image"].get("crop")
+                key = (self.document.read_text(), tuple(crop) if crop else None)
+                info = {"width": 200 if crop else 640, "height": 120 if crop else 400}
+                if crop:
+                    info["cropOrigin"] = crop
+                if key == self.last_image_key:
+                    info["sameImage"] = True
+                else:
+                    self.last_image_key = key
+                    content.append({"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"})
+                data["image"] = info
         elif name == "act":
             step = args["steps"]
             self.actions.append(step["op"])
@@ -42,7 +57,7 @@ class DesktopFixture:
             self.running = False
         else:
             raise AssertionError("Unexpected staging operation")
-        return {"content": [{"type": "text", "text": text}], "structuredContent": data}
+        return {"content": content, "structuredContent": data}
 
 
 class StagingTests(unittest.TestCase):

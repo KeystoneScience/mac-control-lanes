@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import MCLContracts
 
@@ -99,14 +100,46 @@ public actor RequestLedger {
     }
 
     private static func persist(_ value: some Encodable, at url: URL) throws {
+        let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+            at: dir, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(value).write(to: url, options: [.atomic])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        let file = try FileHandle(forWritingTo: url)
-        defer { try? file.close() }
-        try file.synchronize()
+        let data = try JSONEncoder().encode(value)
+        let temp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var openFD = fd
+        var committed = false
+        defer {
+            if openFD >= 0 { _ = Darwin.close(openFD) }
+            if !committed { unlink(temp.path) }
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(openFD, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                written += n
+            }
+        }
+        guard fsync(openFD) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let closing = openFD
+        openFD = -1
+        guard Darwin.close(closing) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard rename(temp.path, url.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        committed = true
     }
 
     private func archived(_ key: Key) throws -> Entry? {

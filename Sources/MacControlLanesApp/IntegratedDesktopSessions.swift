@@ -77,7 +77,12 @@ import MCLDesktopObserve
             let rows = try await service.observer.listWindows(appBundleID: scope)
             guard try app.map(bundle(for:)) == scope else { throw MCLError(code: .staleRef, message: "App identity changed.") }
             return .text("window.list", structured: .object(["result": .array(rows.map { row in
-                var fields: [String: JSONValue] = ["window": .string(row.handle), "bundleId": .string(row.process.bundleID)]
+                var fields: [String: JSONValue] = [
+                    "window": .string(row.handle),
+                    "bundleId": .string(row.process.bundleID),
+                    "onScreen": .bool(row.isOnScreen),
+                ]
+                if !row.title.isEmpty { fields["title"] = .string(row.title) }
                 if let app { fields["app"] = .string(app) }
                 return .object(fields)
             })]))
