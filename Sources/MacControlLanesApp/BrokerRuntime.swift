@@ -171,11 +171,11 @@ final class BrokerState {
         }
     }
 
-    func connect(token: String, lane: LaneKind, laneID: String, surface: MCPSurface, allowForeground: Bool) throws -> UUID {
+    func connect(token: String, lane: LaneKind, laneID: String, surface: MCPSurface, allowForeground: Bool, allowClipboard: Bool = true) throws -> UUID {
         guard !ledger.paused, token.utf8.count == 44,
               let client = ledger.clients[PairingStore.digest(token)] else { throw Self.denied }
         if snapshot().role == .guest, lane != .desktop || laneID != "desktop" { throw Self.denied }
-        return try startSession(client: client, lane: lane, laneID: laneID, surface: surface, allowForeground: allowForeground)
+        return try startSession(client: client, lane: lane, laneID: laneID, surface: surface, allowForeground: allowForeground, allowClipboard: allowClipboard)
     }
 
     nonisolated func authenticate(clientID: String, token: String) -> Bool {
@@ -213,11 +213,13 @@ final class BrokerState {
         return try startSession(client: host.id, lane: .desktop, laneID: "desktop", surface: .compact, allowForeground: false)
     }
 
-    private func startSession(client: UUID, lane: LaneKind, laneID: String, surface: MCPSurface, allowForeground: Bool) throws -> UUID {
+    private func startSession(client: UUID, lane: LaneKind, laneID: String, surface: MCPSurface, allowForeground: Bool, allowClipboard: Bool = true) throws -> UUID {
         guard sessions.count < 256 else { throw MCLError(code: .busy, message: "Session limit reached.") }
         let id = UUID()
+        let foreground = allowForeground && snapshot().allowForegroundDefault
         let context = SessionContext(clientID: client.uuidString, laneID: laneID, laneKind: lane,
-                                     surface: surface, allowForeground: allowForeground && snapshot().allowForegroundDefault,
+                                     surface: surface, allowForeground: foreground,
+                                     allowClipboard: role == .host && foreground && allowClipboard && [.desktop, .unified].contains(lane),
                                      generation: UInt64.random(in: 1...UInt64.max))
         sessions[id] = context
         publish(.connected)
@@ -291,8 +293,8 @@ final class BrokerRuntime {
     }
 
     func connect(token: String, lane: LaneKind = .desktop, laneID: String = "desktop", surface: MCPSurface = .compact,
-                 allowForeground: Bool = true) throws -> BrokerConnection {
-        let id = try state.connect(token: token, lane: lane, laneID: laneID, surface: surface, allowForeground: allowForeground)
+                 allowForeground: Bool = true, allowClipboard: Bool = true) throws -> BrokerConnection {
+        let id = try state.connect(token: token, lane: lane, laneID: laneID, surface: surface, allowForeground: allowForeground, allowClipboard: allowClipboard)
         return BrokerConnection(id: id, runtime: self)
     }
 

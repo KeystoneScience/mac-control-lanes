@@ -169,11 +169,14 @@ import Testing
         #expect(
             await fixture.manage(
                 ["op": .string("clipboard.read")], fixture.context(foreground: false, clipboard: true))?["error"]
-                == .string("permission_denied"))
+                == .string("foreground_disallowed"))
         #expect(fixture.driver.managementReads == 0)
+        #expect(await fixture.manage(["op": .string("clipboard.read")], opted)?["result"] == .string("mock"))
+        #expect(fixture.driver.managementReads == 1)
         var args: InputArguments = [
             "op": .string("clipboard.write"), "text": .string("never echo this"), "requestID": .string("clip"),
         ]
+        #expect(await fixture.manage(args)?["error"] == .string("permission_denied"))
         #expect(await fixture.manage(args, opted)?["error"] == .string("needs_foreground"))
         args["foregroundGrant"] = .string(try await fixture.grant(args, tool: "manage", context: opted))
         let result = await fixture.manage(args, opted)
@@ -182,7 +185,7 @@ import Testing
         #expect(await fixture.manage(args, opted) == result)
         #expect(fixture.driver.managementWrites == 1)
     }
-    @Test func verifyRequiresIdenticalConsecutiveSamplesAndExactDebtRepayment() async {
+    @Test func firstVerificationAfterPartialObservationSamplesUntilTwoWitnessesAgree() async {
         let fixture = Fixture()
         let ctx = fixture.context()
         let service = fixture.service
@@ -190,17 +193,20 @@ import Testing
         let args: InputArguments = ["window": .string("win"), "expect": .object(["windowExists": .bool(true)])]
         fixture.driver.samples = [.satisfied("a"), .unsatisfied, .satisfied("a"), .satisfied("b"), .satisfied("b")]
         #expect(
-            await service.executeVerifyState(arguments: args, context: ctx).structuredContent?["reason"]
-                == .string("repeat_exact_predicates"))
-        var other = args
-        other["expect"] = .object(["windowExists": .bool(false)])
-        #expect(
-            await service.executeVerifyState(arguments: other, context: ctx).structuredContent?["reason"]
-                == .string("predicate_mismatch"))
-        #expect(
             await service.executeVerifyState(arguments: args, context: ctx).structuredContent?["state"]
                 == .string("satisfied"))
         #expect(fixture.driver.sampled == 5)
+    }
+    @Test func recognizesStandardDocumentSheetsButNotAuthorizationSheets() {
+        for title in ["Save", "Open", "Print"] {
+            #expect(LiveMacOSInputDriver.isDocumentSheet(role: "AXSheet", identifier: nil, defaultButton: title, title: title))
+        }
+        #expect(LiveMacOSInputDriver.isDocumentSheet(role: "AXSheet", identifier: "NSOpenPanel", defaultButton: nil, title: nil))
+        #expect(!LiveMacOSInputDriver.isDocumentSheet(role: "AXSheet", identifier: nil, defaultButton: "Allow", title: "Authorization"))
+    }
+    @Test func launchAndReopenDoNotRequestFocusOrAnInteractivePrompt() {
+        let config = LiveMacOSInputDriver.backgroundLaunchConfiguration()
+        #expect(!config.activates && !config.createsNewApplicationInstance && !config.promptsUserIfNeeded)
     }
     @Test func idleWaitResumeIsScopedNewActivityRequiredAndLockFree() async throws {
         let fixture = Fixture()

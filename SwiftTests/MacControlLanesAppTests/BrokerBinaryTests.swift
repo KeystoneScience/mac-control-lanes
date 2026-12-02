@@ -29,7 +29,7 @@ import Testing
         #expect(json["contractVersion"] == .string(MCLConstants.contractVersion))
         let checks = Set(try #require(json["checks"]?.arrayValue).compactMap(\.stringValue))
         #expect(["directory0700", "file0600", "sha256Only", "pauseResume", "revocation", "durableRevocation",
-                 "guestIsolation", "boundedActivity", "unsafeStorageRejected"].allSatisfy(checks.contains))
+                 "guestIsolation", "boundedActivity", "unsafeStorageRejected", "hostClipboardPolicy"].allSatisfy(checks.contains))
     }
 
     @Test func loginSelfTestDoesNotRequireBundle() throws {

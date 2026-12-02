@@ -1,6 +1,7 @@
 import ApplicationServices
 import Foundation
 import MCLContracts
+import MCLRouting
 import Synchronization
 import os
 
@@ -155,10 +156,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
     }
 
     private nonisolated func protected(_ window: WindowDescriptor) -> Bool {
-        let bundle = window.process.bundleID.lowercased()
-        return ["com.apple.securityagent", "com.apple.security.keychain-circle-notification", "com.apple.keychainaccess",
-                "com.apple.passwords", "com.apple.coreautha", "com.apple.localAuthentication.uiagent".lowercased()].contains(bundle)
-            || AXKind.sensitive(window.title)
+        AppRoutingRegistry().isProtectedSurface(bundleID: window.process.bundleID, role: nil, subrole: nil, windowTitle: window.title)
     }
 
     public func lastObservationEvidence(for receipt: String, context: SessionContext) throws -> ObservationEvidence {
@@ -235,6 +233,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         var imageOmission: String?
         if includeImage {
             if scope != .window { imageOmission = "no_exact_surface_pixels" }
+            else if snapshot == nil && AXKind.sensitive(window.title) { imageOmission = "incomplete_privacy_scan" }
             else if snapshot?.nodes.contains(where: \.secure) == true { imageOmission = "secure_content" }
             else if snapshot?.complete == false { imageOmission = "incomplete_privacy_scan" }
             else if grants.screenRecording != .granted { imageOmission = "screen_recording_denied" }

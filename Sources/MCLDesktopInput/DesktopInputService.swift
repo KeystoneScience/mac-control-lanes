@@ -22,11 +22,7 @@ public actor DesktopInputService: DesktopInputProtocol {
         let scope: InputScope
         let window: String
     }
-    struct Debt: Equatable {
-        let id: UUID
-        var predicate: String?
-    }
-    var debts: [EvidenceKey: Debt] = [:]
+    var evidenceRevisions: [EvidenceKey: UUID] = [:]
     var uncertainReceipts = Set<EvidenceKey>()
     struct Wait {
         let scope: InputScope, until: InputArguments, start: Double, deadline: Double
@@ -47,7 +43,7 @@ public actor DesktopInputService: DesktopInputProtocol {
     }
 
     public func recordIncompleteObservation(window: String, context: SessionContext) {
-        debts[EvidenceKey(scope: InputScope(context), window: window)] = Debt(id: UUID(), predicate: nil)
+        evidenceRevisions[EvidenceKey(scope: InputScope(context), window: window)] = UUID()
     }
 
     func key(_ args: InputArguments, context: SessionContext, fallback: String) throws -> RequestLedger.Key {
@@ -241,8 +237,9 @@ public actor DesktopInputService: DesktopInputProtocol {
                 _ = try fields.string("text", empty: true, max: 16384)
             default: throw failure(.invalidRequest)
             }
-            if op.hasPrefix("clipboard."), !context.allowClipboard || !context.allowForeground {
-                throw failure(.permissionDenied)
+            if op.hasPrefix("clipboard.") {
+                guard context.allowForeground else { throw failure(.foregroundDisallowed) }
+                guard context.allowClipboard else { throw failure(.permissionDenied) }
             }
             if reads.contains(op) {
                 try await driver.sessionCheck(context: context)

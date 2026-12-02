@@ -32,6 +32,14 @@ import MCLContracts
                       !String(decoding: data, as: UTF8.self).contains(credential.token), "token_storage")
             try check(denied { _ = try runtime.connect(token: PairingStore.newToken()) }, "wrong_token")
             let connection = try runtime.connect(token: credential.token)
+            let verified = try runtime.acceptVerifiedClient(id: credential.id, lane: .desktop, laneID: "desktop", surface: .compact)
+            let optedOut = try runtime.connect(token: credential.token, allowClipboard: false)
+            let background = try runtime.connect(token: credential.token, allowForeground: false)
+            for (peer, expected) in [(connection, true), (verified, true), (optedOut, false), (background, false)] {
+                _ = await peer.listTools(context: forged)
+                try check(await sentinel.listedClipboard == expected, "host_clipboard_policy")
+            }
+            for peer in [verified, optedOut, background] { await peer.close() }
             try check(state.authenticate(clientID: credential.id.uuidString, token: credential.token) &&
                       !state.authenticate(clientID: UUID().uuidString, token: credential.token), "bound_handshake")
             try check(state.snapshot().activeSessions == 1 && state.snapshot().pairedClients == 1, "session_count")
@@ -71,6 +79,7 @@ import MCLContracts
                 guard port == 5120 else { throw failure("guest_port") }
                 let connection = try await open(hostKey)
                 let tools = await connection.listTools(context: forged)
+                guard await sentinel.listedClipboard == false else { throw failure("guest_clipboard_policy") }
                 let result = await connection.callTool(name: "remote", arguments: [:], context: forged)
                 guard tools.map(\.name) == ["observe"], isUnauthorized(result) else { throw failure("guest_tools") }
                 await connection.close()
@@ -88,7 +97,7 @@ import MCLContracts
         guard chmod(file.path, 0o644) == 0 else { throw failure("fixture_permissions") }
         try check((try? BrokerRuntime(directory: directory, role: .host, dependencies: dependencies)) == nil, "unsafe_file_rejected")
         var checks = ["bundleIdentity", "directory0700", "file0600", "sha256Only", "pauseResume", "revocation",
-                      "durableRevocation", "guestIsolation", "boundedActivity", "unsafeStorageRejected"]
+                      "durableRevocation", "guestIsolation", "boundedActivity", "unsafeStorageRejected", "hostClipboardPolicy"]
         var report: [String: JSONValue] = [:]
         let lockedUse = try await LockedUseSelfTest.run(directory: scratch.appendingPathComponent("locked-use-runtime", isDirectory: true))
         try check(lockedUse.values.allSatisfy { $0 == .bool(true) }, "locked_use")
@@ -124,8 +133,10 @@ import MCLContracts
 
 private actor SentinelExecutor: MCPToolExecutorProtocol {
     private(set) var callCount = 0
+    private(set) var listedClipboard: Bool?
     func listTools(context: SessionContext) -> [MCPToolDefinition] {
-        ["observe", "remote"].map { MCPToolDefinition(name: $0, description: "", inputSchema: .object([:])) }
+        listedClipboard = context.allowClipboard
+        return ["observe", "remote"].map { MCPToolDefinition(name: $0, description: "", inputSchema: .object([:])) }
     }
     func callTool(name: String, arguments: [String: JSONValue], context: SessionContext) -> MCPCallResult {
         callCount += 1

@@ -174,10 +174,8 @@ extension LiveMacOSInputDriver {
             if let spaces { return try spaces.list(context: context) }
             throw failure(.unsupported, "no qualified Space inventory adapter")
         case "clipboard.read":
-            guard context.allowForeground, context.allowClipboard else { throw failure(.permissionDenied) }
-            guard #available(macOS 15.4, *), NSPasteboard.general.accessBehavior == .alwaysAllow else {
-                throw failure(.permissionDenied)
-            }
+            guard context.allowForeground else { throw failure(.foregroundDisallowed) }
+            guard context.allowClipboard else { throw failure(.permissionDenied) }
             return NSPasteboard.general.string(forType: .string).map(JSONValue.string) ?? .null
         default: throw failure(.invalidRequest)
         }
@@ -220,9 +218,26 @@ extension LiveMacOSInputDriver {
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(ax, "AXSheets" as CFString, &value)
         if status == .attributeUnsupported || status == .noValue { return }
-        guard status == .success, let sheets = value as? [AXUIElement], sheets.isEmpty else {
-            throw failure(.protectedSurface)
+        guard status == .success, let sheets = value as? [AXUIElement] else { throw failure(.securityUnverified) }
+        for sheet in sheets {
+            var sheetPID: pid_t = 0
+            guard AXUIElementGetPid(sheet, &sheetPID) == .success, sheetPID == proc.pid else { throw failure(.windowTargetUnverified) }
+            let title = read(sheet, kAXTitleAttribute) as? String
+            try secureCheck(sheet, bundle: proc.bundleID, title: title)
         }
+    }
+    static func isDocumentSheet(role: String?, identifier: String?, defaultButton: String?, title: String?) -> Bool {
+        guard role == "AXSheet" else { return false }
+        if let identifier, ["NSOpenPanel", "NSSavePanel", "NSPrintPanel"].contains(identifier) { return true }
+        guard let title, let defaultButton, ["Open", "Save", "Print"].contains(defaultButton) else { return false }
+        return title == defaultButton || (defaultButton == "Save" && title == "Save As")
+    }
+    static func backgroundLaunchConfiguration() -> NSWorkspace.OpenConfiguration {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.createsNewApplicationInstance = false
+        config.promptsUserIfNeeded = false
+        return config
     }
     public func prepareManagement(_ args: InputArguments, target: InputTarget, context: SessionContext) throws
         -> PreparedInput
@@ -239,16 +254,14 @@ extension LiveMacOSInputDriver {
         }
         switch operation {
         case "clipboard.write":
-            guard context.allowClipboard, context.allowForeground else { throw failure(.permissionDenied) }
+            guard context.allowForeground else { throw failure(.foregroundDisallowed) }
+            guard context.allowClipboard else { throw failure(.permissionDenied) }
             let text = try args.string("text", empty: true, max: 16384)
             let board = NSPasteboard.general
             return clipboardWritePlan(
                 text: text, check: check, changeCount: { board.changeCount },
                 clear: { board.clearContents() }, set: { board.setString($0, forType: .string) }
-            ) {
-                guard #available(macOS 15.4, *), board.accessBehavior == .alwaysAllow else { return nil }
-                return board.string(forType: .string)
-            }
+            ) { board.string(forType: .string) }
         case "app.launch":
             let bundle = try args.string("app")
             guard launchQualified(bundle), let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
@@ -275,33 +288,23 @@ extension LiveMacOSInputDriver {
                 }) { fence in
                     guard let current = runningApplication() else { throw failure(.staleRef) }
                     if hasOnScreenWindow(current) { return InputEffect(true, reason: "already_running") }
-                    if !context.allowForeground {
-                        if current.isHidden { current.unhide() }
+                    if !context.allowForeground || current.isHidden {
                         return InputEffect(true, reason: "already_running")
                     }
-                    current.unhide()
-                    let config = NSWorkspace.OpenConfiguration()
-                    config.activates = true
-                    config.createsNewApplicationInstance = false
-                    config.promptsUserIfNeeded = false
-                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: Self.backgroundLaunchConfiguration())
                     let settled = try await settledInput(fence, timeout: 2.0, maxAttempts: 20) {
                         try self.sessionCheck(context: context)
                         guard let current = runningApplication() else { return false }
                         return hasOnScreenWindow(current)
                     }
-                    return InputEffect(settled, reason: settled ? "reopened_window" : "window_timeout", interference: .expectedForeground)
+                    return InputEffect(settled, reason: settled ? "reopened_window" : "window_timeout")
                 }
             }
             return .init(check: {
                 try check()
                 guard self.launchQualified(bundle), runningApplication() == nil else { throw failure(.staleRef) }
             }) { fence in
-                let config = NSWorkspace.OpenConfiguration()
-                config.activates = false
-                config.createsNewApplicationInstance = false
-                config.promptsUserIfNeeded = false
-                let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+                let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: Self.backgroundLaunchConfiguration())
                 try self.sessionCheck(context: context)
                 let settled = try await settledInput(fence, timeout: 2.0, maxAttempts: 20) {
                     try self.sessionCheck(context: context)

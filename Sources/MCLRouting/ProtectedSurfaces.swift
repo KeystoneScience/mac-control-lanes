@@ -39,6 +39,7 @@ private extension AppRoutingRegistry {
     static let protectedBundleIDs: Set<String> = [
         "com.apple.authenticationservicesui", "com.apple.coreautha", "com.apple.coreauthui",
         "com.apple.keychainaccess", "com.apple.passwords", "com.apple.securityagent",
+        "com.apple.security.keychain-circle-notification", "com.apple.localauthentication.uiagent",
         "com.apple.tcc", "com.apple.tccd", "com.apple.preference.security",
         "com.apple.settings.privacysecurity.extension", "com.apple.settings.passwords.extension",
         "com.apple.settings.touchid.extension",

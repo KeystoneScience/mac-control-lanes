@@ -120,6 +120,11 @@ extension LiveMacOSInputDriver {
         return CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
     }
 
+    private func isKeyWindow(_ observed: NativeInputObservation, pid: pid_t) -> Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
+            element(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute) == observed.window
+    }
+
     private func foregroundTarget(_ observed: NativeInputObservation, action: InputAction, fence: InputFence, pid: pid_t) async throws {
         guard let app = NSRunningApplication(processIdentifier: pid),
             app.activate() else {
@@ -132,6 +137,9 @@ extension LiveMacOSInputDriver {
         if try canSet(observed.window, kAXMainAttribute) {
             try write(observed.window, kAXMainAttribute, NSNumber(value: true))
         }
+        guard try await settledInput(fence, timeout: 0.5, maxAttempts: 25, matches: {
+            self.isKeyWindow(observed, pid: pid)
+        }) else { throw failure(.wrongWindowFocused) }
         if action.intent == .type, let ref = action.ref, let element = observed.elements[ref] {
             var focused = false
             if try canSet(element, kAXFocusedAttribute) {
@@ -144,12 +152,10 @@ extension LiveMacOSInputDriver {
                 let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left),
                 let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left)
             {
+                try checkHit(center, observed: observed, expected: element)
                 try fence.check(); down.postToPid(pid); try fence.check(); up.postToPid(pid)
             }
         }
-        guard try await settledInput(fence, timeout: 0.5, maxAttempts: 25, matches: {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-        }) else { throw failure(.outcomeUnknown) }
     }
 
     func eventPlan(
@@ -249,11 +255,13 @@ extension LiveMacOSInputDriver {
             var dispatchedAny = false
             try QuartzChord.post(eventList, keyPair: action.intent == .press, gate: {
                 try fence.check()
-                if !dispatchedAny {
-                    if !foreground { try gate() } else { try self.sessionCheck(context: context) }
-                }
-                if foreground && NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                if !dispatchedAny { try gate() }
+                if foreground && !self.isKeyWindow(observed, pid: pid) {
                     throw failure(.busy, "human_intervention")
+                }
+                if foreground && action.intent == .type, let ref = action.ref,
+                   self.element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) != observed.elements[ref] {
+                    throw failure(.wrongElementFocused)
                 }
                 try fence.check()
             }, send: { event in

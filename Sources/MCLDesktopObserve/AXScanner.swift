@@ -111,7 +111,7 @@ struct AXKind {
     let role: String
     let subrole: String?
     var isDialog: Bool { role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSystemDialog" }
-    var isContainer: Bool { isDialog || role == "AXWindow" || role == "AXPanel" || subrole == "AXFloatingWindow" }
+    var isPanel: Bool { isDialog || role == "AXPanel" || subrole == "AXFloatingWindow" }
     static func sensitive(_ text: String) -> Bool {
         let lower = text.lowercased()
         return ["secure", "password", "passphrase", "credential", "authentication", "authorization", "passcode"].contains { lower.contains($0) }
@@ -277,7 +277,7 @@ struct AXScanner {
             guard seen.insert(element).inserted else { return }
             do {
                 let kind = try tree.kind(element)
-                let secure = try kind.isSecure || (kind.isContainer && (tree.panelTitle(element).map(AXKind.sensitive) == true))
+                let secure = try kind.isSecure || (kind.isPanel && (tree.panelTitle(element).map(AXKind.sensitive) == true))
                 let ref = reference(element)
                 if secure {
                     nodes.append(SemanticNode(ref: ref, parentRef: parent, role: kind.role, subrole: kind.subrole, secure: true))
@@ -340,7 +340,7 @@ struct AXScanner {
         var traversal = self
         if surface != .window {
             let kind = try tree.kind(exact)
-            guard try !kind.isSecure && !(kind.isContainer && tree.panelTitle(exact).map(AXKind.sensitive) == true) else {
+            guard try !kind.isSecure && !(kind.isPanel && tree.panelTitle(exact).map(AXKind.sensitive) == true) else {
                 throw MCLError(code: .protectedSurface, message: "Protected window.")
             }
             switch surface {

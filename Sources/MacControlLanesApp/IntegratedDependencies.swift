@@ -113,8 +113,9 @@ private extension SchemaValidator {
         if arguments["foregroundGrant"] != nil, !context.allowForeground {
             throw MCLError(code: .foregroundDisallowed, message: "Foreground is disabled for this session.")
         }
-        if name == "manage", arguments["op"]?.stringValue?.hasPrefix("clipboard.") == true, !context.allowClipboard || !context.allowForeground {
-            throw MCLError(code: .permissionDenied, message: "Clipboard is disabled for this session.")
+        if name == "manage", arguments["op"]?.stringValue?.hasPrefix("clipboard.") == true {
+            guard context.allowForeground else { throw MCLError(code: .foregroundDisallowed, message: "Foreground is disabled for this session.") }
+            guard context.allowClipboard else { throw MCLError(code: .permissionDenied, message: "Clipboard is disabled for this session.") }
         }
     }
 }

@@ -71,7 +71,6 @@ extension DesktopInputService {
             let expect = try predicates(args["expect"])
             let timeout = try args.integer("timeoutMs", range: 100...10000, default: 5000)
             let key = EvidenceKey(scope: InputScope(context), window: window)
-            let predicate = try InputDigest.hash(.object(expect))
             let result: (String, String?) -> MCPCallResult = { state, reason in
                 var obj: InputArguments = ["state": .string(state)]
                 if let reason { obj["reason"] = .string(reason) }
@@ -94,13 +93,7 @@ extension DesktopInputService {
             }
             if let admission { throw admission }
             try Task.checkCancellation()
-            if var debt = debts[key], debt.predicate == nil {
-                debt.predicate = predicate
-                debts[key] = debt
-                return result("unknown", "repeat_exact_predicates")
-            }
-            let debt = debts[key]
-            if let debt, debt.predicate != predicate { return result("unknown", "predicate_mismatch") }
+            let revision = evidenceRevisions[key]
             var last: VerificationSample?
             var state = "unknown"
             let interval = min(0.1, Double(timeout) / 2000)
@@ -121,11 +114,11 @@ extension DesktopInputService {
                     return result("unknown", "deadline")
                 }
                 try Task.checkCancellation()
-                guard debts[key] == debt else { return result("unknown", "evidence_changed") }
+                guard evidenceRevisions[key] == revision else { return result("unknown", "evidence_changed") }
                 guard clock.now() <= end else { return result("unknown", "deadline") }
                 switch sample {
                 case .satisfied where last == sample:
-                    debts.removeValue(forKey: key)
+                    evidenceRevisions.removeValue(forKey: key)
                     return result("satisfied", nil)
                 case .unsatisfied: state = "unsatisfied"
                 default: state = "unknown"

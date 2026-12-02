@@ -67,7 +67,7 @@ public enum CompactCatalog {
             "since": text, "limit": integer, "find": object(["text": text, "role": text, "within": text]),
             "image": object(["crop": array(integer), "maxEdge": integer])], "window"),
         act,
-        tool("manage", "Desktop and opt-in clipboard", [
+        tool("manage", "Desktop and host clipboard", [
             "op": choices("app.list app.launch app.quit window.list window.geometry window.close window.minimize window.restore window.zoom window.focus window.place space.list clipboard.read clipboard.write"),
             "app": text, "window": text, "space": text, "text": text, "requestID": text, "foregroundGrant": text,
             "geometry": object(["x": integer, "y": integer, "width": integer, "height": integer])], "op"),

@@ -4,6 +4,18 @@ import Testing
 @testable import MCLDesktopObserve
 
 @Suite struct MCLDesktopObserveTests {
+    @Test(arguments: ["Password reset checklist", "Authentication", "Authorization", "Credential inventory", "Secure backups"])
+    func ordinaryDocumentTitlesDoNotHideControlsOrPixels(_ title: String) async throws {
+        let backend = FixtureBackend(FixtureTree([0: TreeRow(role: "AXWindow", title: title, children: [1]),
+                                                 1: TreeRow(role: "AXButton", title: "Save")]))
+        backend.state.withLock { $0.rows = [fixtureWindow(title: title)] }
+        let service = backend.service(), handle = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
+        let result = try await service.observeWindow(windowHandle: handle, includeImage: true, context: fixtureContext)
+        #expect(!result.isError && result.structuredContent?["imageOmission"] == nil)
+        #expect(backend.tree.detailReads.withLock { $0.contains(1) })
+        #expect(backend.state.withLock { $0.captureCalls } == 1)
+    }
+
     @Test func sessionTransitionsGateAllContentButNeverStatus() async throws {
         let backend = FixtureBackend(), service = backend.service()
         let handle = try #require(try await service.listWindows(appBundleID: nil).first?.handle)

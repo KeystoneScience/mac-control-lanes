@@ -89,7 +89,7 @@ let package = Package(
         // Astra-03: ScreenCaptureKit window capture, fast scoped AX, SessionOracle, PermissionProbe
         .target(
             name: "MCLDesktopObserve",
-            dependencies: ["MCLContracts"],
+            dependencies: ["MCLContracts", "MCLRouting"],
             path: "Sources/MCLDesktopObserve"
         ),
         .testTarget(

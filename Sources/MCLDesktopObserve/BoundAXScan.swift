@@ -21,7 +21,7 @@ extension BoundAXScan {
                 var visited = Set<String>()
                 while visited.insert(current.ref).inserted, let candidate = elements[current.ref] {
                     let kind = try tree.kind(candidate)
-                    guard try !kind.isSecure && !(kind.isContainer && tree.panelTitle(candidate).map(AXKind.sensitive) == true) else {
+                    guard try !kind.isSecure && !(kind.isPanel && tree.panelTitle(candidate).map(AXKind.sensitive) == true) else {
                         throw MCLError(code: .secureTextField, message: "Accessibility element or ancestor became protected.")
                     }
                     guard kind.role == current.role, kind.subrole == current.subrole else { throw staleEvidence() }
@@ -51,7 +51,7 @@ extension BoundAXScan {
                                 guard count == 1, try query.page(exact, "AXSheets", 0, 1).first == candidate else { throw staleEvidence() }
                             }
                             let windowKind = try tree.kind(exact)
-                            guard try !windowKind.isSecure && !(tree.panelTitle(exact).map(AXKind.sensitive) == true) else {
+                            guard try !windowKind.isSecure && !(windowKind.isPanel && tree.panelTitle(exact).map(AXKind.sensitive) == true) else {
                                 throw MCLError(code: .protectedSurface, message: "Owning window became protected.")
                             }
                         }
