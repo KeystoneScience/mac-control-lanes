@@ -420,10 +420,11 @@ def install_helper(
             runner=runner,
             sleep_fn=sleep_fn,
         )
+        # A restarted helper can report untrusted for a moment while macOS re-checks its existing grant.
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             st = get_status()
-            if st is not None:
+            if st is not None and (not rebuilt or st.get("trusted") in (True, 1)):
                 break
             sleep_fn(0.2)
 
