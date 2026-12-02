@@ -595,6 +595,10 @@ private final class HelperEngine {
 
     /// Fastest typing path: insert text directly into the focused AX text element
     /// via AXSelectedText or AXValue + AXSelectedTextRange splice.
+    /// Returns the method used, nil to fall back to key events, or `axOutcomeUnknown` when a write
+    /// timed out (the app may still apply it, so typing again could duplicate the text).
+    private static let axOutcomeUnknown = "outcome_unknown"
+
     private func tryAXType(pid: pid_t, windowID: CGWindowID?, text: String) -> String? {
         guard !dryRun, AXIsProcessTrusted() else { return nil }
         _ = enableAX(pid: pid)
@@ -628,9 +632,9 @@ private final class HelperEngine {
            selSettable.boolValue,
            (role.isEmpty || textRoles.contains(role))
         {
-            if AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
-                return "ax_selected_text"
-            }
+            let setErr = AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString)
+            if setErr == .success { return "ax_selected_text" }
+            if setErr == .cannotComplete { return Self.axOutcomeUnknown }
         }
 
         // Path B: AXValue splice at AXSelectedTextRange (for native text controls where AXSelectedText is read-only).
@@ -662,12 +666,14 @@ private final class HelperEngine {
                 }
             }
             if hasRange, selRange.location >= 0, selRange.length >= 0,
-               selRange.location + selRange.length <= curStr.length
+               selRange.location <= curStr.length, selRange.length <= curStr.length - selRange.location
             {
                 let updated = curStr.replacingCharacters(
                     in: NSRange(location: selRange.location, length: selRange.length),
                     with: text)
-                if AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, updated as CFString) == .success {
+                let setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, updated as CFString)
+                if setErr == .cannotComplete { return Self.axOutcomeUnknown }
+                if setErr == .success {
                     var newSel = CFRange(location: selRange.location + (text as NSString).length, length: 0)
                     if let axRange = AXValueCreate(.cfRange, &newSel) {
                         _ = AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, axRange)
@@ -675,9 +681,9 @@ private final class HelperEngine {
                     return "ax_value"
                 }
             } else if curStr.length == 0 {
-                if AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, text as CFString) == .success {
-                    return "ax_value"
-                }
+                let setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, text as CFString)
+                if setErr == .success { return "ax_value" }
+                if setErr == .cannotComplete { return Self.axOutcomeUnknown }
             }
         }
         return nil
@@ -709,6 +715,10 @@ private final class HelperEngine {
 
         let totalChars = text.count
         if !dryRun && preferredMethod != "cgevent", let axMethod = tryAXType(pid: pid, windowID: windowID, text: text) {
+            if axMethod == Self.axOutcomeUnknown {
+                return ["ok": false, "error": "outcome_unknown", "pid": Int(pid),
+                        "reason": "AX text write timed out; the text may already be in the field"]
+            }
             return ["ok": true, "pid": Int(pid), "typed": totalChars, "method": axMethod]
         }
 

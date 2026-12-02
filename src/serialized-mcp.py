@@ -191,7 +191,7 @@ HELPER_FALLBACK_NOT_DELIVERED_RE = re.compile(
 HELPER_FALLBACK_UNCERTAIN_RE = re.compile(
     r"did not return a confirmed outcome|trustworthy exact target receipt"
     r"|final target identity validation failed|exact window changed before completion validation"
-    r"|timed?\s*out|timeout|uncertain outcome",
+    r"|timed?\s*out|timeout|uncertain outcome|outcome_unknown|may have been delivered|do not retry",
     re.I,
 )
 ALLOWED_GLOBAL_COORD_SPACES = frozenset((
@@ -655,15 +655,29 @@ def _is_global_screen_point_coords(args):
 
 def _proves_input_not_delivered(result, combined_text):
     """Return True only when backend evidence proves input was NOT delivered before dispatch."""
-    meta = result.get("_meta")
-    if isinstance(meta, dict):
-        if meta.get("input_delivered") is True or meta.get("dispatched") is True:
-            return False
-        if meta.get("input_delivered") is False or meta.get("dispatched") is False:
-            return True
-    if HELPER_FALLBACK_UNCERTAIN_RE.search(combined_text):
+    meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+    flags = [meta.get(name) for name in ("input_delivered", "dispatched", "mutation_dispatched")]
+    dispatch_state, effect = meta.get("dispatch_state"), meta.get("effect")
+    if (any(flag is not None and flag is not False for flag in flags) or dispatch_state not in (None, "none")
+            or effect not in (None, "refused") or HELPER_FALLBACK_UNCERTAIN_RE.search(combined_text)):
         return False
+    if any(flag is False for flag in flags) or dispatch_state == "none" or effect == "refused":
+        return True
     return bool(HELPER_FALLBACK_NOT_DELIVERED_RE.search(combined_text))
+
+
+HELPER_OUTCOME_UNKNOWN_TEXT = (
+    "outcome_unknown: the input may have been delivered. Do not retry; re-observe with see/inspect_ui first."
+)
+
+
+def _helper_failure(message, response_line, reply):
+    """Peekaboo's original error, unless the helper may have delivered the input after all."""
+    if isinstance(reply, dict) and reply.get("error") == "outcome_unknown":
+        return encode({"jsonrpc": "2.0", "id": message.get("id"), "result": {
+            "isError": True, "content": [{"type": "text", "text": HELPER_OUTCOME_UNKNOWN_TEXT}],
+        }})
+    return response_line
 
 
 def maybe_helper_background_fallback(message, response_line, app_pid):
@@ -675,7 +689,7 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
     args = params.get("arguments")
     if tool_name not in ("type", "press", "click") or not isinstance(args, dict):
         return response_line
-    if args.get("foreground") is True:
+    if args.get("foreground") is True or args.get("background") is False:
         return response_line
     try:
         reply = json.loads(response_line)
@@ -718,7 +732,7 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                     return response_line
                 k_res = helper_client.press_key(pid, "cmd+a", window_id=wid)
                 if not (k_res and k_res.get("ok")):
-                    return response_line
+                    return _helper_failure(message, response_line, k_res)
                 time.sleep(0.03)
             t_res = helper_client.type_text(pid, text, window_id=wid)
             if t_res and t_res.get("ok"):
@@ -737,10 +751,16 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                         }],
                     },
                 })
-            return response_line
+            return _helper_failure(message, response_line, t_res)
 
         if tool_name == "press":
             key = args.get("key")
+            if "keys" in args:
+                # A single-key list is the same as key=...; longer sequences stay with Peekaboo.
+                keys = args["keys"]
+                if "key" in args or "modifiers" in args or not isinstance(keys, list) or len(keys) != 1:
+                    return response_line
+                key = keys[0]
             if not isinstance(key, str) or not key.strip():
                 return response_line
             if (args.get("count") not in (None, 1)) or (args.get("repeat") not in (None, 1)):
@@ -772,7 +792,7 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                         }],
                     },
                 })
-            return response_line
+            return _helper_failure(message, response_line, k_res)
 
         if tool_name == "click":
             if not _is_global_screen_point_coords(args):
@@ -801,7 +821,7 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                         }],
                     },
                 })
-            return response_line
+            return _helper_failure(message, response_line, c_res)
     except Exception:
         pass
     return response_line
@@ -1957,7 +1977,6 @@ def ensure_backend(fetch_tools=True):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=None,
-            bufsize=0,
             env=env,
             pass_fds=pass_fds,
             start_new_session=True,

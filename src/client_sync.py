@@ -113,7 +113,7 @@ def render_codex(raw, servers):
             "",
         ])
     text = prefix + ("" if not prefix or prefix.endswith("\n") else "\n") + "\n".join([*block, END, ""])
-    if tomllib.loads(text)["mcp_servers"] != {**existing, **merged}:
+    if tomllib.loads(text).get("mcp_servers", {}) != {**existing, **merged}:
         raise ValueError("Unexpected TOML merge result")
     if raw is not None and text == source:
         return raw

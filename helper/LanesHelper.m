@@ -677,10 +677,18 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
                     Boolean selSettable = false;
                     if (AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute, &selSettable) == kAXErrorSuccess &&
                         selSettable && (role.length == 0 || [textRoles containsObject:role])) {
-                        if (AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess) {
+                        AXError setErr = AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute, (__bridge CFStringRef)text);
+                        if (setErr == kAXErrorSuccess) {
                             CFRelease(focusedRef);
                             CFRelease(app);
                             return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_selected_text"};
+                        }
+                        if (setErr == kAXErrorCannotComplete) {
+                            // Timed out: the app may still apply the write, so typing it again could duplicate it.
+                            CFRelease(focusedRef);
+                            CFRelease(app);
+                            return @{@"ok": @NO, @"error": @"outcome_unknown", @"pid": @(pid),
+                                     @"reason": @"AX text write timed out; the text may already be in the field"};
                         }
                     }
 
@@ -710,10 +718,19 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
                                 CFRelease(rangeRef);
                             }
                             if (hasRange && selRange.location >= 0 && selRange.length >= 0 &&
-                                (NSUInteger)(selRange.location + selRange.length) <= curStr.length) {
+                                (NSUInteger)selRange.location <= curStr.length &&
+                                (NSUInteger)selRange.length <= curStr.length - (NSUInteger)selRange.location) {
                                 NSString *updated = [curStr stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)selRange.location, (NSUInteger)selRange.length)
                                                                                     withString:text];
-                                if (AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)updated) == kAXErrorSuccess) {
+                                AXError setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)updated);
+                                if (setErr == kAXErrorCannotComplete) {
+                            // Timed out: the app may still apply the write, so typing it again could duplicate it.
+                            CFRelease(focusedRef);
+                            CFRelease(app);
+                            return @{@"ok": @NO, @"error": @"outcome_unknown", @"pid": @(pid),
+                                     @"reason": @"AX text write timed out; the text may already be in the field"};
+                        }
+                                if (setErr == kAXErrorSuccess) {
                                     CFRange newSel = CFRangeMake(selRange.location + (CFIndex)text.length, 0);
                                     AXValueRef axRange = AXValueCreate(kAXValueCFRangeType, &newSel);
                                     if (axRange) {
@@ -725,11 +742,19 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
                                     return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
                                 }
                             } else if (curStr.length == 0) {
-                                if (AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess) {
+                                AXError setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)text);
+                                if (setErr == kAXErrorSuccess) {
                                     CFRelease(focusedRef);
                                     CFRelease(app);
                                     return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
                                 }
+                                if (setErr == kAXErrorCannotComplete) {
+                            // Timed out: the app may still apply the write, so typing it again could duplicate it.
+                            CFRelease(focusedRef);
+                            CFRelease(app);
+                            return @{@"ok": @NO, @"error": @"outcome_unknown", @"pid": @(pid),
+                                     @"reason": @"AX text write timed out; the text may already be in the field"};
+                        }
                             }
                         }
                     }

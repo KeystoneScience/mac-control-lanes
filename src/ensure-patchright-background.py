@@ -1,6 +1,61 @@
 #!/usr/bin/env python3
+import json
 import pathlib
+import re
 import sys
+
+DETACHED_PAGE_MESSAGE = (
+    "- No page attached: Chrome disconnected the agent from this tab, usually because another extension "
+    "(such as a password manager) showed a popup in it. The tab may still be open in Chrome. "
+    "Navigate again to continue in a fresh tab."
+)
+
+
+def patch_response_source(source, bundle):
+    """Report a detached tab instead of crashing the response renderer.
+
+    Chrome detaches chrome.debugger from a tab when another extension's frame appears in it.
+    Playwright then drops the page, and the stock renderer crashes on renderTabMarkdown(undefined)
+    with "TypeError: Cannot read properties of undefined (reading 'url')".
+    """
+    changed = False
+    page_orig = (
+        '          if (tabHeaders.length !== 1)\n'
+        '            addSection("Open tabs", renderTabsMarkdown(tabHeaders));\n'
+        '          addSection("Page", renderTabMarkdown(tabHeaders.find((h) => h.current) ?? tabHeaders[0]));'
+    )
+    page_new = (
+        '          if (tabHeaders.length > 1)\n'
+        '            addSection("Open tabs", renderTabsMarkdown(tabHeaders));\n'
+        '          const pageHeader = tabHeaders.find((h) => h.current) ?? tabHeaders[0];\n'
+        '          addSection("Page", pageHeader ? renderTabMarkdown(pageHeader) : [DETACHED_PAGE_MESSAGE]);'
+    )
+    if page_new not in source:
+        if source.count(page_orig) != 1:
+            raise RuntimeError(f"unexpected Patchright response layout in {bundle}")
+        source = source.replace(page_orig, page_new, 1)
+        changed = True
+
+    anchor = "// packages/playwright-core/src/tools/backend/response.ts\n"
+    declaration = anchor + "var DETACHED_PAGE_MESSAGE = " + json.dumps(DETACHED_PAGE_MESSAGE) + ";\n"
+    if declaration not in source:
+        stale = re.compile(re.escape(anchor) + r'var DETACHED_PAGE_MESSAGE = "(?:[^"\\]|\\.)*";\n')
+        if stale.search(source):
+            source = stale.sub(lambda _: declaration, source, count=1)
+        elif source.count(anchor) == 1:
+            source = source.replace(anchor, declaration, 1)
+        else:
+            raise RuntimeError(f"unexpected Patchright response module layout in {bundle}")
+        changed = True
+    return source, changed
+
+
+def patch_response(path):
+    bundle = pathlib.Path(path)
+    source, changed = patch_response_source(bundle.read_text(), bundle)
+    if changed:
+        bundle.write_text(source)
+    return changed
 
 
 def patch_bundle(path):
@@ -224,6 +279,9 @@ end run`;
             raise RuntimeError(f"unexpected Patchright sendBrowserCommand layout in {bundle}")
         source = source.replace(bsend_orig, bsend_new, 1)
         changed = True
+
+    source, response_changed = patch_response_source(source, bundle)
+    changed = changed or response_changed
 
     if changed:
         bundle.write_text(source)

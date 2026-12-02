@@ -185,13 +185,19 @@ def install_engines(stage):
     patch = ROOT / "src/ensure-patchright-background.py"
     version = hashlib.sha256(lock.read_bytes() + patch.read_bytes()).hexdigest()[:16]
     dest = DATA / ("engines-" + version)
-    if not dest.exists():
+    bundle_path = Path("node_modules/patchright-core/lib/coreBundle.js")
+    if not (dest / bundle_path).is_file():  # missing, or damaged (files deleted): build it again
         work = stage / "engines"
         shutil.copytree(ROOT / "deps", work)
         subprocess.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=work, check=True)
-        bundle = work / "node_modules/patchright-core/lib/coreBundle.js"
-        subprocess.run([sys.executable, "-I", str(patch), str(bundle)], check=True)
+        subprocess.run([sys.executable, "-I", str(patch), str(work / bundle_path)], check=True)
+        if dest.is_symlink():
+            raise ValueError(f"Refusing symlinked engines directory: {dest}")
+        damaged = stage / "engines-damaged"
+        if dest.exists():
+            dest.rename(damaged)
         work.rename(dest)
+        shutil.rmtree(damaged, ignore_errors=True)
     if DEPS.is_symlink() and DEPS.resolve() == dest:
         return
     previous = DEPS.resolve() if DEPS.is_symlink() else None

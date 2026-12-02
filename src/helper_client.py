@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 ELECTRON_CHROMIUM_MARKERS = (
@@ -21,27 +22,44 @@ def socket_path():
     return Path(conf).expanduser() / "helper.sock"
 
 
+INPUT_OPS = ("click", "type", "key")
+
+
 def _request(payload, timeout=3.0, sock_path=None):
+    """Send one request; None when it was not delivered.
+
+    Once input (click/type/key) has been sent, a lost or malformed reply means the input
+    may already have happened, so it is reported as outcome_unknown rather than None.
+    """
     path = Path(sock_path) if sock_path else socket_path()
-    if not path.is_socket():
-        return None
+    failure = None
+    deadline = time.monotonic() + timeout
     try:
+        if not path.is_socket():
+            return None
+        request = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(timeout)
             conn.connect(str(path))
-            conn.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            if payload.get("op") in INPUT_OPS:
+                failure = {"ok": False, "error": "outcome_unknown", "lostReply": True}
+            conn.sendall(request)
             chunks = []
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return failure
+                conn.settimeout(remaining)
                 data = conn.recv(4096)
                 if not data:
-                    break
+                    return failure
                 chunks.append(data)
                 if b"\n" in data:
                     break
-        raw = b"".join(chunks).split(b"\n", 1)[0]
-        return json.loads(raw.decode("utf-8")) if raw else None
+        reply = json.loads(b"".join(chunks).split(b"\n", 1)[0].decode("utf-8"))
+        return reply if isinstance(reply, dict) and type(reply.get("ok")) is bool else failure
     except (OSError, ValueError):
-        return None
+        return failure
 
 
 def status(sock_path=None):

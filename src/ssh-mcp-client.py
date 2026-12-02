@@ -295,7 +295,6 @@ class Connection:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            bufsize=0,
         )
         self.stderr_thread = threading.Thread(target=self.read_stderr, daemon=True)
         self.stderr_thread.start()

@@ -1,4 +1,5 @@
 """Resolve a launcher using only the owning Mac's configuration."""
+import importlib
 import json
 import os
 import stat
@@ -24,20 +25,24 @@ def python(script):
     return [sys.executable, "-E", "-s", "-B", str(SRC / script)]
 
 
-def run_pruner(*args):
-    pruner = SRC / "prune-agent-output.py"
-    if pruner.is_file():
-        try:
-            subprocess.run(
-                python("prune-agent-output.py") + list(args),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
-        except Exception:
-            pass
+def run_pruner(mode):
+    """Start an hourly background sweep of this setup's old output; never delays the lane."""
+    try:
+        importlib.import_module("prune-agent-output").throttled_prune(mode, background=True)
+    except Exception:
+        pass
+
+
+def ensure_short_sockets_dir(env):
+    """Patchright's socket paths overflow macOS's 104-byte limit under a long TMPDIR; use a short private dir."""
+    if "PWTEST_SOCKETS_DIR" in env or len(env.get("TMPDIR", "")) <= 60:
+        return
+    directory = Path(f"/tmp/mcl-pw-{os.getuid()}")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError(f"Unsafe Playwright sockets directory: {directory}")
+    env["PWTEST_SOCKETS_DIR"] = str(directory)
 
 
 def run(kind, args):
@@ -89,6 +94,7 @@ def run(kind, args):
         if not (CHROME / directory).is_dir():
             raise ValueError(f"Chrome profile directory does not exist: {directory}")
         env = os.environ
+        ensure_short_sockets_dir(env)
         env.update(
             AGENT_CHROME_PROFILE_DIR=directory,
             AGENT_CHROME_PROFILE_LABEL=profile.get("label", args[0]),
@@ -116,7 +122,7 @@ def run(kind, args):
         lock_name = "chrome-" + directory.replace(" ", "-")
         output = DATA / "browser-output" / lock_name
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
-        run_pruner("chrome", lock_name)
+        run_pruner("chrome")
         modules = DEPS / "node_modules"
         if cfg.get("engine", "patchright") == "patchright":
             core = modules / "patchright-core/lib"

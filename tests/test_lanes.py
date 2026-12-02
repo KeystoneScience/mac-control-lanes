@@ -309,6 +309,26 @@ class LanesTest(unittest.TestCase):
         self.assertTrue(new_file.exists())
         self.assertTrue(outside.exists())
 
+    def test_pruner_coalesces_launches_without_waiting(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import importlib
+        import launch
+        pruner = importlib.import_module("prune-agent-output")
+        with patch.object(pruner, "DATA_ROOT", self.home), patch.object(subprocess, "Popen") as spawn:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(launch.run_pruner, ["chrome"] * 24))
+            spawn.assert_called_once()
+            self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+            self.assertEqual(spawn.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            stamp = self.home / ".prune-chrome.stamp"
+            os.utime(stamp, (0, 0))
+            with stamp.open("rb") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                launch.run_pruner("chrome")  # a sweep is still running: skip
+                spawn.assert_called_once()
+            launch.run_pruner("chrome")  # stamp is old and unlocked: sweep again
+            self.assertEqual(spawn.call_count, 2)
+
     def test_doctor_reports_missing_installation(self):
         result = subprocess.run([str(ROOT / "doctor.sh")], env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 1)
