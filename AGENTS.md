@@ -19,6 +19,8 @@ Check prerequisites in one shell command:
 
 If anything is missing and `brew` is on `PATH`, install it (`brew install python@3.12 node` and/or `brew install --cask google-chrome`) and re-verify. If `brew` is absent or macOS < 15, tell the user what is missing and stop.
 
+For a browser-only installation, skip steps 2 and 4b. Preview with `./install.sh --browser-only --dry-run`, then use `./install.sh --browser-only` at step 4. This persists `desktop = false` without replacing existing profiles, workers or remotes. It does not open System Settings or bootstrap Chrome in the foreground. For unattended jobs, configure `[workers.<id>]` with `label`, `use` and an optional `viewport = "1440x900"`; these are isolated headless profiles and may run while locked.
+
 ## 2. Peekaboo and macOS Privacy toggles
 
 Install Peekaboo and check Accessibility + Screen Recording permissions without blocking:
@@ -53,7 +55,11 @@ Use `--skip 'Profile N'` for any profile the user wants excluded; it is saved as
 
 ## 4. Run the rest of the installer and verify
 
-Warn the user briefly if any profile still needs the Playwright Extension or pairing token (automated bootstrapping via Peekaboo takes over the screen for ~1 min per profile), then run:
+Use `chrome_transport = "auto"` for consent-based CDP with extension fallback, `"cdp"` for CDP only (Patchright required), or `"extension"` to avoid CDP. Chrome 144+ supports consent under `chrome://inspect/#remote-debugging`; the user approves the connection. Chrome 157+ adds background URL opening, but a cold profile or window may still take focus. macOS 15+ is the installer minimum; previous live evidence covered macOS 27.2.1 / Chrome 158, not every supported version. CDP cannot take over an existing user tab; ask for its URL.
+
+For optional colored CDP Tab Groups, have the user **Load unpacked** `~/.local/share/mac-control-lanes/tab-groups-extension` at `chrome://extensions`. The companion uses native messaging and `tabGroups`, never `chrome.debugger`. Do not require it for basic CDP.
+
+In desktop mode with extension bootstrap enabled, warn the user briefly if any profile still needs the Playwright Extension or pairing token (automated bootstrapping via Peekaboo takes over the screen for ~1 min per profile), then run:
 
 ```sh
 ./install.sh
@@ -69,7 +75,9 @@ Fix failures yourself where possible:
 
 ### 4b. Lanes Helper Accessibility (Electron background control, optional but recommended)
 
-Step 4's `./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. After step 4 (the installer also opens that pane and waits up to 60 s), use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
+Skip this step for browser-only installs. Desktop installs build and start `Lanes Helper.app` as an invisible LaunchAgent. If the user wants Electron background control, ask them to grant **Lanes Helper** Accessibility in **System Settings → Privacy & Security → Accessibility**; add `~/.local/share/mac-control-lanes/Lanes Helper.app` if needed. Verify with `./doctor.sh`.
+
+The desktop lane is strictly background-only by default (`allow_foreground = false`). Do not try to flip privacy toggles via foreground automation. The owner may explicitly set `allow_foreground = true` to permit foreground input and temporary clipboard use. Keep signed-in Chrome and desktop work out of locked sessions; choose a headless worker instead.
 
 ## 5. Optional second Mac (SSH lanes)
 
@@ -82,7 +90,7 @@ Ask the user whether they have a second Mac to control over SSH. If yes:
 ## 6. Finish with a 5-line summary
 
 Reply with a concise **5-line summary**:
-1. Configured lanes (`peekaboo`, `chrome-<id>`, and any remote lanes) and what each is for.
+1. Configured lanes (`peekaboo` if enabled, `chrome-<id>`, headless workers, and any remote lanes) and what each is for.
 2. Reminder to restart MCP clients (Claude Code, Codex, Gemini CLI, Antigravity, Claude Desktop) to load the registered servers.
 3. Auto-update behavior: `com.mac-control-lanes.autoupdate` checks `origin/main` every 6 hours and at login, runs tests in staging, swaps `current`, verifies with `doctor.sh`, and rolls back on failure (manual update: `~/.local/share/mac-control-lanes/current/update.sh`).
 4. Health check command: `~/.local/share/mac-control-lanes/current/doctor.sh`.

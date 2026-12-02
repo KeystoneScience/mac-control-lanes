@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 ELECTRON_CHROMIUM_MARKERS = (
@@ -23,25 +24,35 @@ def socket_path():
 
 def _request(payload, timeout=3.0, sock_path=None):
     path = Path(sock_path) if sock_path else socket_path()
-    if not path.is_socket():
-        return None
+    failure = None
+    deadline = time.monotonic() + timeout
     try:
+        if not path.is_socket():
+            return None
+        request = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(timeout)
             conn.connect(str(path))
-            conn.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            if payload["op"] in ("click", "type", "key"):
+                failure = {"ok": False, "error": "outcome_unknown", "lostReply": True}
+            conn.sendall(request)
             chunks = []
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return failure
+                conn.settimeout(remaining)
                 data = conn.recv(4096)
                 if not data:
-                    break
+                    return failure
                 chunks.append(data)
                 if b"\n" in data:
                     break
         raw = b"".join(chunks).split(b"\n", 1)[0]
-        return json.loads(raw.decode("utf-8")) if raw else None
+        reply = json.loads(raw.decode("utf-8"))
+        return reply if isinstance(reply, dict) and type(reply.get("ok")) is bool else failure
     except (OSError, ValueError):
-        return None
+        return failure
 
 
 def status(sock_path=None):
@@ -57,7 +68,7 @@ def enable_ax(pid, sock_path=None):
     return _request({"op": "enable-ax", "pid": int(pid)}, timeout=2.0, sock_path=sock_path)
 
 
-def click(pid, window_id, x, y, button="left", count=1, sock_path=None):
+def click(pid, window_id, x, y, button="left", count=1, sock_path=None, *, no_activate=False):
     return _request(
         {
             "op": "click",
@@ -67,14 +78,17 @@ def click(pid, window_id, x, y, button="left", count=1, sock_path=None):
             "y": float(y),
             "button": str(button),
             "count": int(count),
+            **({"noActivate": True} if no_activate else {}),
         },
         timeout=5.0,
         sock_path=sock_path,
     )
 
 
-def type_text(pid, text, window_id=None, method=None, sock_path=None):
+def type_text(pid, text, window_id=None, method=None, sock_path=None, *, no_activate=False):
     req = {"op": "type", "pid": int(pid), "text": str(text)}
+    if no_activate:
+        req["noActivate"] = True
     if window_id is not None:
         req["windowId"] = int(window_id)
     if method is not None:
@@ -82,8 +96,10 @@ def type_text(pid, text, window_id=None, method=None, sock_path=None):
     return _request(req, timeout=max(10.0, len(text) * 0.02 + 5.0), sock_path=sock_path)
 
 
-def press_key(pid, chord, window_id=None, sock_path=None):
+def press_key(pid, chord, window_id=None, sock_path=None, *, no_activate=False):
     req = {"op": "key", "pid": int(pid), "chord": str(chord)}
+    if no_activate:
+        req["noActivate"] = True
     if window_id is not None:
         req["windowId"] = int(window_id)
     return _request(req, timeout=5.0, sock_path=sock_path)

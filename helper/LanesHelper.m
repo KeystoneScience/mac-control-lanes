@@ -311,6 +311,26 @@ static NSDictionary *checkWindowVisibility(pid_t pid, CGWindowID windowID) {
     return nil;
 }
 
+static NSDictionary *sessionState(void) {
+    if (gDryRun && [NSProcessInfo.processInfo.environment[@"MCL_HELPER_TEST_FORCE_LOCKED"] isEqual:@"1"]) return @{@"sessionState": @"locked", @"sessionReason": @"macOS session is locked (forced test)"};
+    if (gDryRun && [NSProcessInfo.processInfo.environment[@"MCL_HELPER_TEST_FORCE_SESSION_UNKNOWN"] isEqual:@"1"]) return @{@"sessionState": @"unknown", @"sessionReason": @"macOS session state unknown (forced test)"};
+    if (gDryRun) return @{@"sessionState": @"active"};
+    NSDictionary *dict = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (!dict) return @{@"sessionState": @"unknown", @"sessionReason": @"CGSessionCopyCurrentDictionary returned nil; refusing input outside verified GUI session"};
+    NSNumber *locked = dict[@"CGSSessionScreenIsLocked"];
+    if (locked && ![locked isKindOfClass:[NSNumber class]]) return @{@"sessionState": @"unknown", @"sessionReason": @"Invalid screen lock state"};
+    if (locked.boolValue) return @{@"sessionState": @"locked", @"sessionReason": @"macOS screen is locked"};
+    NSNumber *onConsole = dict[(NSString *)kCGSessionOnConsoleKey];
+    if (![onConsole isKindOfClass:[NSNumber class]]) return @{@"sessionState": @"unknown", @"sessionReason": @"Invalid console session state"};
+    if (!onConsole.boolValue) {
+        return @{@"sessionState": @"locked", @"sessionReason": @"GUI session is not on active console"};
+    }
+    NSNumber *loginDone = dict[(NSString *)kCGSessionLoginDoneKey];
+    if (![loginDone isKindOfClass:[NSNumber class]]) return @{@"sessionState": @"unknown", @"sessionReason": @"Invalid GUI session login state"};
+    if (!loginDone.boolValue) return @{@"sessionState": @"locked", @"sessionReason": @"GUI session login not complete"};
+    return @{@"sessionState": @"active"};
+}
+
 static BOOL hasEventPermission(void) {
     return gDryRun || AXIsProcessTrusted() || CGPreflightPostEventAccess();
 }
@@ -375,6 +395,76 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
         };
     });
     return map;
+}
+
+static NSDictionary *tryAXType(pid_t pid, AXUIElementRef focused, NSString *role, NSString *text, NSUInteger totalChars) {
+    NSSet *textRoles = [NSSet setWithObjects:@"AXTextArea", @"AXTextField", @"AXComboBox", @"AXSearchField", @"AXWebArea", nil];
+    NSSet *strictRoles = [NSSet setWithObjects:@"AXTextArea", @"AXTextField", @"AXComboBox", @"AXSearchField", nil];
+
+    Boolean selSettable = false;
+    if (AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute, &selSettable) == kAXErrorSuccess &&
+        selSettable && [textRoles containsObject:role]) {
+        AXError setErr = AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute, (__bridge CFStringRef)text);
+        if (setErr == kAXErrorSuccess) {
+            return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_selected_text"};
+        }
+        if (setErr == kAXErrorCannotComplete) {
+            return @{@"ok": @NO, @"error": @"outcome_unknown", @"reason": @"AXSelectedText write timed out or could not complete"};
+        }
+    }
+
+    Boolean valSettable = false;
+    if ([strictRoles containsObject:role] &&
+        AXUIElementIsAttributeSettable(focused, kAXValueAttribute, &valSettable) == kAXErrorSuccess &&
+        valSettable) {
+        CFTypeRef curRef = NULL;
+        NSString *curStr = nil;
+        if (AXUIElementCopyAttributeValue(focused, kAXValueAttribute, &curRef) == kAXErrorSuccess && curRef) {
+            if (CFGetTypeID(curRef) == CFStringGetTypeID()) {
+                curStr = [(__bridge NSString *)curRef copy];
+            }
+            CFRelease(curRef);
+        }
+        if (!curStr) return @{@"ok": @NO, @"error": @"ax_field_unverified"};
+        CFTypeRef rangeRef = NULL;
+        CFRange selRange = CFRangeMake(0, 0);
+        BOOL hasRange = NO;
+        if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
+            if (CFGetTypeID(rangeRef) == AXValueGetTypeID() &&
+                AXValueGetType((AXValueRef)rangeRef) == kAXValueCFRangeType &&
+                AXValueGetValue((AXValueRef)rangeRef, kAXValueCFRangeType, &selRange)) {
+                hasRange = YES;
+            }
+            CFRelease(rangeRef);
+        }
+        if (hasRange && selRange.location >= 0 && selRange.length >= 0 &&
+            (NSUInteger)selRange.location <= curStr.length && (NSUInteger)selRange.length <= curStr.length - (NSUInteger)selRange.location) {
+            NSString *updated = [curStr stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)selRange.location, (NSUInteger)selRange.length)
+                                                                withString:text];
+            AXError setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)updated);
+            if (setErr == kAXErrorSuccess) {
+                CFRange newSel = CFRangeMake(selRange.location + (CFIndex)text.length, 0);
+                AXValueRef axRange = AXValueCreate(kAXValueCFRangeType, &newSel);
+                if (axRange) {
+                    AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute, axRange);
+                    CFRelease(axRange);
+                }
+                return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
+            }
+            if (setErr == kAXErrorCannotComplete) {
+                return @{@"ok": @NO, @"error": @"outcome_unknown", @"reason": @"AXValue splice timed out or could not complete"};
+            }
+        } else if (curStr.length == 0) {
+            AXError setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)text);
+            if (setErr == kAXErrorSuccess) {
+                return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
+            }
+            if (setErr == kAXErrorCannotComplete) {
+                return @{@"ok": @NO, @"error": @"outcome_unknown", @"reason": @"AXValue write timed out or could not complete"};
+            }
+        }
+    }
+    return nil;
 }
 
 @interface LanesHelperEngine : NSObject
@@ -487,21 +577,95 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
     };
 }
 
+- (NSDictionary *)withVerifiedFocus:(pid_t)pid window:(CGWindowID)wid
+                             action:(NSDictionary *(^)(AXUIElementRef, NSString *))action {
+    if (!AXIsProcessTrusted()) return @{@"ok": @NO, @"error": @"ax_field_unverified"};
+    [self enableAXForPid:pid];
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, 0.25f);
+    CFTypeRef focusedRef = NULL;
+    AXError status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef);
+    CFRelease(app);
+    if (status != kAXErrorSuccess || !focusedRef || CFGetTypeID(focusedRef) != AXUIElementGetTypeID()) {
+        if (focusedRef) CFRelease(focusedRef);
+        return @{@"ok": @NO, @"error": wid ? @"window_target_unverified" : @"ax_field_unverified"};
+    }
+    AXUIElementRef focused = (AXUIElementRef)focusedRef;
+    AXUIElementSetMessagingTimeout(focused, 0.25f);
+    if (wid) {
+        CGWindowID actual = axElementWindowID(focused);
+        if (actual != wid) {
+            CFRelease(focusedRef);
+            if (!actual) return @{@"ok": @NO, @"error": @"window_target_unverified"};
+            return @{@"ok": @NO, @"error": @"wrong_window_focused", @"pid": @(pid),
+                     @"windowId": @(wid), @"focusedWindowId": @(actual)};
+        }
+    }
+    CFTypeRef roleRef = NULL, subroleRef = NULL;
+    AXError roleStatus = AXUIElementCopyAttributeValue(focused, kAXRoleAttribute, &roleRef);
+    AXError subroleStatus = AXUIElementCopyAttributeValue(focused, kAXSubroleAttribute, &subroleRef);
+    id role = CFBridgingRelease(roleRef), subrole = CFBridgingRelease(subroleRef);
+    NSString *secureRole = (__bridge NSString *)kAXSecureTextFieldSubrole;
+    BOOL subroleKnown = subroleStatus == kAXErrorAttributeUnsupported || subroleStatus == kAXErrorNoValue ||
+        (subroleStatus == kAXErrorSuccess && [subrole isKindOfClass:NSString.class]);
+    NSDictionary *result;
+    if ([role isEqual:secureRole] || [subrole isEqual:secureRole]) {
+        result = @{@"ok": @NO, @"error": @"secure_text_field"};
+    } else if (roleStatus != kAXErrorSuccess || ![role isKindOfClass:NSString.class] || ![role length] || !subroleKnown) {
+        result = @{@"ok": @NO, @"error": @"ax_field_unverified"};
+    } else {
+        result = action(focused, role);
+    }
+    CFRelease(focusedRef);
+    return result;
+}
+
 - (NSDictionary *)handleRequest:(NSDictionary *)req {
     NSString *op = [req[@"op"] isKindOfClass:[NSString class]] ? req[@"op"] : nil;
     if (!op) return @{@"ok": @NO, @"error": @"missing op"};
 
+    BOOL noActivate = NO;
+    if ([@[@"click", @"type", @"key"] containsObject:op]) {
+        NSDictionary *session = sessionState();
+        NSString *state = session[@"sessionState"];
+        if (![state isEqual:@"active"]) {
+            return @{@"ok": @NO, @"error": [state isEqual:@"locked"] ? @"screen_locked" : @"session_state_unknown",
+                     @"sessionState": state, @"reason": session[@"sessionReason"]};
+        }
+        id flag = req[@"noActivate"];
+        if (flag && CFGetTypeID((__bridge CFTypeRef)flag) != CFBooleanGetTypeID()) {
+            return @{@"ok": @NO, @"error": @"invalid_argument"};
+        }
+        noActivate = [flag boolValue];
+    }
+    pid_t pid = 0;
+    if (([op isEqual:@"type"] || [op isEqual:@"key"]) && parsePid(req[@"pid"], &pid)) {
+        pid_t before = gDryRun ? 0 : frontmostPid();
+        NSMutableDictionary *result = [[self performRequest:req op:op noActivate:noActivate] mutableCopy];
+        if (![result[@"ok"] boolValue] && ![result[@"error"] isEqual:@"outcome_unknown"]) return result;
+        pid_t after = gDryRun ? 0 : frontmostPid();
+        result[@"activated"] = after == pid && before != pid ? @YES : @NO;
+        result[@"frontmostUnchanged"] = after == before ? @YES : @NO;
+        return result;
+    }
+    return [self performRequest:req op:op noActivate:noActivate];
+}
+
+- (NSDictionary *)performRequest:(NSDictionary *)req op:(NSString *)op noActivate:(BOOL)noActivate {
     if ([op isEqualToString:@"status"]) {
         [self.lock lock];
         NSArray *cached = [[self.axEnabledPids allKeys] sortedArrayUsingSelector:@selector(compare:)];
         [self.lock unlock];
-        return @{
+        NSMutableDictionary *result = [@{
             @"ok": @YES,
+            @"supportsNoActivate": @YES,
             @"trusted": @(AXIsProcessTrusted() ? YES : NO),
             @"postEvent": @(CGPreflightPostEventAccess() ? YES : NO),
             @"pid": @(getpid()),
             @"cachedPids": cached,
-        };
+        } mutableCopy];
+        [result addEntriesFromDictionary:sessionState()];
+        return result;
     }
 
     if ([op isEqualToString:@"enable-ax"]) {
@@ -575,8 +739,8 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
         pid_t beforeFront = frontmostPid();
         CGPoint pt = CGPointMake(x, y);
         CGPoint winPt = CGPointMake(pt.x - bounds.origin.x, pt.y - bounds.origin.y);
-        BOOL targetFocused = activateWindowTargetOnly(pid, wid);
-        usleep(12000);
+        BOOL targetFocused = !noActivate && activateWindowTargetOnly(pid, wid);
+        if (!noActivate) usleep(12000);
 
         void (^stampAndPost)(CGEventType, int64_t) = ^(CGEventType type, int64_t clickState) {
             CGEventRef ev = CGEventCreateMouseEvent(NULL, type, pt, cgBtn);
@@ -645,103 +809,14 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
         }
 
         NSString *prefMethod = [req[@"method"] isKindOfClass:[NSString class]] ? [req[@"method"] lowercaseString] : nil;
-        if (!gDryRun && ![prefMethod isEqualToString:@"cgevent"] && AXIsProcessTrusted()) {
-            [self enableAXForPid:pid];
-            AXUIElementRef app = AXUIElementCreateApplication(pid);
-            AXUIElementSetMessagingTimeout(app, 0.25f);
-            CFTypeRef focusedRef = NULL;
-            if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) == kAXErrorSuccess &&
-                focusedRef && CFGetTypeID(focusedRef) == AXUIElementGetTypeID()) {
-                AXUIElementRef focused = (AXUIElementRef)focusedRef;
-                AXUIElementSetMessagingTimeout(focused, 0.25f);
-
-                // For window-scoped typing, only write if the focused AX element belongs to the requested window.
-                BOOL windowMatches = YES;
-                if (wid > 0) {
-                    CGWindowID focusedWid = axElementWindowID(focused);
-                    windowMatches = (focusedWid > 0 && focusedWid == wid);
-                }
-
-                if (windowMatches) {
-                    CFTypeRef roleRef = NULL;
-                    NSString *role = @"";
-                    if (AXUIElementCopyAttributeValue(focused, kAXRoleAttribute, &roleRef) == kAXErrorSuccess && roleRef) {
-                        if (CFGetTypeID(roleRef) == CFStringGetTypeID()) {
-                            role = (__bridge NSString *)roleRef;
-                        }
-                        CFRelease(roleRef);
-                    }
-                    NSSet *textRoles = [NSSet setWithObjects:@"AXTextArea", @"AXTextField", @"AXComboBox", @"AXSearchField", @"AXWebArea", nil];
-                    NSSet *strictRoles = [NSSet setWithObjects:@"AXTextArea", @"AXTextField", @"AXComboBox", @"AXSearchField", nil];
-
-                    Boolean selSettable = false;
-                    if (AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute, &selSettable) == kAXErrorSuccess &&
-                        selSettable && (role.length == 0 || [textRoles containsObject:role])) {
-                        if (AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess) {
-                            CFRelease(focusedRef);
-                            CFRelease(app);
-                            return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_selected_text"};
-                        }
-                    }
-
-                    Boolean valSettable = false;
-                    if ([strictRoles containsObject:role] &&
-                        AXUIElementIsAttributeSettable(focused, kAXValueAttribute, &valSettable) == kAXErrorSuccess &&
-                        valSettable) {
-                        // Require a confirmed string-valued AXValue read before splicing or using the empty-field shortcut.
-                        CFTypeRef curRef = NULL;
-                        NSString *curStr = nil;
-                        if (AXUIElementCopyAttributeValue(focused, kAXValueAttribute, &curRef) == kAXErrorSuccess && curRef) {
-                            if (CFGetTypeID(curRef) == CFStringGetTypeID()) {
-                                curStr = [(__bridge NSString *)curRef copy];
-                            }
-                            CFRelease(curRef);
-                        }
-                        if (curStr != nil) {
-                            CFTypeRef rangeRef = NULL;
-                            CFRange selRange = CFRangeMake(0, 0);
-                            BOOL hasRange = NO;
-                            if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
-                                if (CFGetTypeID(rangeRef) == AXValueGetTypeID() &&
-                                    AXValueGetType((AXValueRef)rangeRef) == kAXValueCFRangeType &&
-                                    AXValueGetValue((AXValueRef)rangeRef, kAXValueCFRangeType, &selRange)) {
-                                    hasRange = YES;
-                                }
-                                CFRelease(rangeRef);
-                            }
-                            if (hasRange && selRange.location >= 0 && selRange.length >= 0 &&
-                                (NSUInteger)(selRange.location + selRange.length) <= curStr.length) {
-                                NSString *updated = [curStr stringByReplacingCharactersInRange:NSMakeRange((NSUInteger)selRange.location, (NSUInteger)selRange.length)
-                                                                                    withString:text];
-                                if (AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)updated) == kAXErrorSuccess) {
-                                    CFRange newSel = CFRangeMake(selRange.location + (CFIndex)text.length, 0);
-                                    AXValueRef axRange = AXValueCreate(kAXValueCFRangeType, &newSel);
-                                    if (axRange) {
-                                        AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute, axRange);
-                                        CFRelease(axRange);
-                                    }
-                                    CFRelease(focusedRef);
-                                    CFRelease(app);
-                                    return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
-                                }
-                            } else if (curStr.length == 0) {
-                                if (AXUIElementSetAttributeValue(focused, kAXValueAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess) {
-                                    CFRelease(focusedRef);
-                                    CFRelease(app);
-                                    return @{@"ok": @YES, @"pid": @(pid), @"typed": @(totalChars), @"method": @"ax_value"};
-                                }
-                            }
-                        }
-                    }
-                }
-                CFRelease(focusedRef);
-            } else if (focusedRef) {
-                CFRelease(focusedRef);
-            }
-            CFRelease(app);
+        if (!gDryRun) {
+            NSDictionary *result = [self withVerifiedFocus:pid window:wid action:^NSDictionary *(AXUIElementRef focused, NSString *role) {
+                return [prefMethod isEqual:@"cgevent"] ? nil : tryAXType(pid, focused, role, text, totalChars);
+            }];
+            if (result) return result;
         }
 
-        if (wid > 0 && !gDryRun) {
+        if (wid > 0 && !gDryRun && !noActivate) {
             if (!activateWindowTargetOnly(pid, wid)) {
                 return @{@"ok": @NO, @"error": @"window_not_targeted", @"pid": @(pid), @"windowId": @(wid)};
             }
@@ -856,7 +931,13 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
         if (gDryRun) {
             return @{@"ok": @YES, @"dryRun": @YES, @"pid": @(pid), @"chord": chord};
         }
-        if (wid > 0) {
+        if (noActivate) {
+            NSDictionary *refusal = [self withVerifiedFocus:pid window:wid action:^NSDictionary *(AXUIElementRef __unused focused, NSString *__unused role) {
+                return nil;
+            }];
+            if (refusal) return refusal;
+        }
+        if (wid > 0 && !noActivate) {
             if (!activateWindowTargetOnly(pid, wid)) {
                 return @{@"ok": @NO, @"error": @"window_not_targeted", @"pid": @(pid), @"windowId": @(wid)};
             }
@@ -882,10 +963,9 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
 @end
 
 static void handleClientConnection(int cfd, LanesHelperEngine *engine, dispatch_queue_t engineQueue) {
-    struct timeval sndTimeout;
-    sndTimeout.tv_sec = 2;
-    sndTimeout.tv_usec = 0;
-    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, sizeof(sndTimeout));
+    struct timeval timeout = { .tv_sec = 2, .tv_usec = 0 };
+    if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) return;
 
     @autoreleasepool {
         uint64_t deadlineNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 2000000000ULL;
@@ -954,7 +1034,7 @@ static void handleClientConnection(int cfd, LanesHelperEngine *engine, dispatch_
     }
 }
 
-int main(int argc, const char *argv[]) {
+int main(void) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         NSApplication *app = [NSApplication sharedApplication];

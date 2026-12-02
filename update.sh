@@ -193,6 +193,9 @@ sync_helper() {
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import install
+from settings import CONFIG, load
+if CONFIG.is_file() and not load().get("desktop", True):
+    sys.exit(0)
 res = install.install_helper()
 print(json.dumps(res))
 ' "$CURRENT_LINK/src" 2>>"$LOG_FILE"); then
@@ -220,13 +223,17 @@ runtime = settings.DATA / "runtime.json"
 if not runtime.is_file() or not settings.CONFIG.is_file():
     sys.exit(0)  # never installed with install.sh; nothing to provision
 cfg = settings.load()
-if settings.DEPS.exists():
-    with tempfile.TemporaryDirectory(dir=settings.DATA) as temp:
-        install.install_engines(pathlib.Path(temp))
+with tempfile.TemporaryDirectory(dir=settings.DATA) as temp:
+    install.install_engines(pathlib.Path(temp))
 install.write_runtime(json.loads(runtime.read_text())["node"], cfg.get("repo", settings.DEFAULT_REPO))
-install.keep_peekaboo_running(settings.resolved_paths(cfg))
+if hasattr(install, "install_tab_group_extension_and_host"):
+    install.install_tab_group_extension_and_host()
+if sys.argv[2] == "browser-runtime":
+    sys.exit(0)
+if cfg.get("desktop", True):
+    install.keep_peekaboo_running(settings.resolved_paths(cfg))
 client_sync.apply(client_sync.plan(cfg, settings.lanes(cfg)))
-' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE"
+' "$CURRENT_LINK/src" "${1:-all}" >/dev/null 2>>"$LOG_FILE"
 }
 
 run_doctor() {
@@ -282,6 +289,10 @@ if [ -f "$PENDING_FILE" ]; then
 fi
 
 if [ "$REMOTE_SHA" = "$CURRENT_SHA" ]; then
+    if ! provision_release browser-runtime; then
+        log_msg "failed to reconcile installed release $SHORT_SHA"
+        exit 1
+    fi
     # Retry a helper build that failed or is missing (cheap no-op when the source hash already matches).
     sync_helper || true
     printf 'no change (already at %s)\n' "$SHORT_SHA"

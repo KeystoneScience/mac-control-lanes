@@ -1,6 +1,65 @@
 #!/usr/bin/env python3
+import json
 import pathlib
+import re
 import sys
+
+DETACHED_PAGE_MESSAGE = (
+    "- No page attached: Chrome detached chrome.debugger from this tab, usually because another "
+    "extension (such as iCloud Passwords, 1Password, or Bitwarden) injected an extension iframe. "
+    "The tab may still be open in Chrome. To prevent password-manager detaches permanently without "
+    "disabling extensions, enable chrome://inspect/#remote-debugging in Chrome so Mac Control Lanes "
+    "can use its persistent native CDP broker."
+)
+
+
+def patch_response_source(source, bundle):
+    changed = False
+    # Chrome detaches chrome.debugger from a tab when another extension's frame
+    # appears in it (for example iCloud Passwords' autofill list on a login page
+    # with a saved password). If that happens while a tool runs, Playwright drops
+    # the page, the context has no tabs left and the stock response renderer
+    # crashes on renderTabMarkdown(undefined) with
+    # "TypeError: Cannot read properties of undefined (reading 'url')".
+    # Report the detached tab instead of crashing.
+    page_orig = (
+        '          if (tabHeaders.length !== 1)\n'
+        '            addSection("Open tabs", renderTabsMarkdown(tabHeaders));\n'
+        '          addSection("Page", renderTabMarkdown(tabHeaders.find((h) => h.current) ?? tabHeaders[0]));'
+    )
+    page_new = (
+        '          if (tabHeaders.length > 1)\n'
+        '            addSection("Open tabs", renderTabsMarkdown(tabHeaders));\n'
+        '          const pageHeader = tabHeaders.find((h) => h.current) ?? tabHeaders[0];\n'
+        '          addSection("Page", pageHeader ? renderTabMarkdown(pageHeader) : [DETACHED_PAGE_MESSAGE]);'
+    )
+    if page_new not in source:
+        if source.count(page_orig) != 1:
+            raise RuntimeError(f"unexpected Patchright response layout in {bundle}")
+        source = source.replace(page_orig, page_new, 1)
+        changed = True
+
+    message_anchor = "// packages/playwright-core/src/tools/backend/response.ts\n"
+    message_decl = message_anchor + "var DETACHED_PAGE_MESSAGE = " + json.dumps(DETACHED_PAGE_MESSAGE) + ";\n"
+    if message_decl not in source:
+        stale = re.compile(re.escape(message_anchor) + r'var DETACHED_PAGE_MESSAGE = "(?:[^"\\]|\\.)*";\n')
+        if stale.search(source):
+            source = stale.sub(lambda _: message_decl, source, count=1)
+        elif source.count(message_anchor) == 1:
+            source = source.replace(message_anchor, message_decl, 1)
+        else:
+            raise RuntimeError(f"unexpected Patchright response module layout in {bundle}")
+        changed = True
+
+    return source, changed
+
+
+def patch_response(path):
+    bundle = pathlib.Path(path)
+    source, changed = patch_response_source(bundle.read_text(), bundle)
+    if changed:
+        bundle.write_text(source)
+    return changed
 
 
 def patch_bundle(path):
@@ -223,6 +282,38 @@ end run`;
         if source.count(bsend_orig) != 1:
             raise RuntimeError(f"unexpected Patchright sendBrowserCommand layout in {bundle}")
         source = source.replace(bsend_orig, bsend_new, 1)
+        changed = True
+
+    source, response_changed = patch_response_source(source, bundle)
+    changed = changed or response_changed
+
+    # Allow chrome-tab-janitor.cjs to supply a native CDP broker browser
+    # (immune to chrome.debugger cross-extension detaches) before falling back
+    # to the Playwright Extension relay.
+    broker_orig = (
+        'async function createExtensionBrowser(channel, executablePath, customUserDataDir, profileDirName, clientName) {\n'
+        '  customUserDataDir ??= process.env.PWTEST_EXTENSION_USER_DATA_DIR;\n'
+        '  const userDataDir = customUserDataDir ?? (executablePath ? void 0 : defaultUserDataDirForChannel(channel));\n'
+        '  const profileDirectory = profileDirName ?? (userDataDir ? await findPlaywrightExtensionProfile(userDataDir) : void 0);'
+    )
+    broker_new = (
+        'async function createExtensionBrowser(channel, executablePath, customUserDataDir, profileDirName, clientName) {\n'
+        '  customUserDataDir ??= process.env.PWTEST_EXTENSION_USER_DATA_DIR;\n'
+        '  const userDataDir = customUserDataDir ?? (executablePath ? void 0 : defaultUserDataDirForChannel(channel));\n'
+        '  const profileDirectory = profileDirName ?? (userDataDir ? await findPlaywrightExtensionProfile(userDataDir) : void 0);\n'
+        '  if (typeof globalThis.__mclCreateBrowser === "function") {\n'
+        '    const brokerBrowser = await globalThis.__mclCreateBrowser({ playwright, channel, executablePath, customUserDataDir, userDataDir, profileDirectory, clientName });\n'
+        '    if (brokerBrowser)\n'
+        '      return brokerBrowser;\n'
+        '  }\n'
+        '  if (String(process.env.AGENT_CHROME_TRANSPORT || "").trim().toLowerCase() === "cdp") {\n'
+        '    throw new Error("chrome_transport=cdp requires the native CDP broker hook (re-run ./install.sh to refresh engines)");\n'
+        '  }'
+    )
+    if broker_new not in source:
+        if source.count(broker_orig) != 1:
+            raise RuntimeError(f"unexpected Patchright createExtensionBrowser layout in {bundle}")
+        source = source.replace(broker_orig, broker_new, 1)
         changed = True
 
     if changed:

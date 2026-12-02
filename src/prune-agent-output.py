@@ -15,6 +15,7 @@ Safety guarantees:
 - Never touches ~/Desktop, ~/Downloads, ~/Documents, ~/Pictures, or symlinks.
 - Never fails a lane start (all filesystem/permission errors are swallowed silently).
 """
+import fcntl
 import os
 from pathlib import Path
 import stat
@@ -98,7 +99,7 @@ def prune_browser_output(lane_name=None, root=None):
                 remaining.append((st.st_mtime, st.st_size, fp))
             except OSError:
                 pass
-        if dp != BROWSER_OUTPUT_ROOT_R:
+        if dp != BROWSER_OUTPUT_ROOT_R and dp.parent != BROWSER_OUTPUT_ROOT_R:
             try:
                 if not any(dp.iterdir()):
                     dp.rmdir()
@@ -199,18 +200,45 @@ def prune_peekaboo_observations():
             pass
 
 
-def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    lane = sys.argv[2] if len(sys.argv) > 2 else None
+def sweep(mode):
+    if mode == "chrome":
+        prune_browser_output()
+        prune_empty_playwright_artifacts()
+    elif mode == "peekaboo":
+        prune_peekaboo_observations()
+
+
+def throttled_prune(mode, *, background=True):
+    if mode not in {"chrome", "peekaboo"}:
+        return
     try:
-        if mode == "chrome":
-            prune_browser_output(lane)
-            prune_empty_playwright_artifacts()
-        elif mode == "peekaboo":
-            prune_peekaboo_observations()
-    except Exception:
+        stamp = DATA_ROOT / f".prune-{mode}.stamp"
+        fd = os.open(stamp, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "r+b", buffering=0) as guard:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            if info.st_size and time.time() - info.st_mtime < 3600:
+                return
+            if background:
+                subprocess.Popen([sys.executable, "-I", "-B", __file__, mode, "--scheduled"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 pass_fds=(fd,), start_new_session=True)
+            else:
+                sweep(mode)
+            guard.write(b"1")
+    except OSError:
         pass
 
 
 if __name__ == "__main__":
-    main()
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if sys.argv[2:] == ["--scheduled"]:
+        sweep(mode)
+    elif mode == "chrome" and len(sys.argv) == 3:
+        prune_browser_output(sys.argv[2])
+        prune_empty_playwright_artifacts()
+    else:
+        throttled_prune(mode, background=False)

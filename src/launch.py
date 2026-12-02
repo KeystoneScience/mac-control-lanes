@@ -1,4 +1,5 @@
 """Resolve a launcher using only the owning Mac's configuration."""
+import importlib
 import json
 import os
 import stat
@@ -7,7 +8,8 @@ import sys
 import time
 from pathlib import Path
 
-from settings import CHROME, DATA, DEFAULT_REPO, DEPS, SRC, atomic_write, lanes, load, peekaboo_bridge_running, resolved_paths
+from settings import (CHROME, CONF, DATA, DEFAULT_REPO, DEPS, SRC, TAB_GROUP_EXT_ID, atomic_write,
+                      lanes, load, peekaboo_bridge_running, resolved_paths, worker_paths)
 
 
 def current_extension_token(profile_dir):
@@ -24,20 +26,19 @@ def python(script):
     return [sys.executable, "-E", "-s", "-B", str(SRC / script)]
 
 
-def run_pruner(*args):
-    pruner = SRC / "prune-agent-output.py"
-    if pruner.is_file():
-        try:
-            subprocess.run(
-                python("prune-agent-output.py") + list(args),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
-        except Exception:
-            pass
+def run_pruner(mode):
+    importlib.import_module("prune-agent-output").throttled_prune(mode, background=True)
+
+
+def _ensure_short_pw_sockets_dir(env):
+    if "PWTEST_SOCKETS_DIR" in env or len(env.get("TMPDIR", "")) <= 60:
+        return
+    directory = Path(f"/tmp/mcl-pw-{os.getuid()}")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError(f"Unsafe Playwright sockets directory: {directory}")
+    env["PWTEST_SOCKETS_DIR"] = str(directory)
 
 
 def run(kind, args):
@@ -46,9 +47,12 @@ def run(kind, args):
     paths = resolved_paths(cfg)
     os.environ["MCL_REPO"] = cfg.get("repo", DEFAULT_REPO)
     os.environ["MCL_DATA_DIR"] = str(DATA)
+    os.environ["MCL_CONFIG_DIR"] = str(CONF)
     os.environ["MCL_LOCK_DIR"] = str(paths["locks_dir"])
     os.environ["MCL_MCP_CACHE_DIR"] = str(paths["mcp_cache_dir"])
     os.environ["MCL_REMOTE_CACHE_DIR"] = str(paths["remote_cache_dir"])
+    if kind in ("desktop", "desktop-backend") and not cfg.get("desktop", True):
+        raise ValueError("Desktop lane disabled in browser-only mode")
     if kind == "remote":
         remote = cfg["remotes"][args[0]]
         if list(args) not in [s["args"] for s in lanes(cfg).values()]:
@@ -61,10 +65,11 @@ def run(kind, args):
         command = python("ssh-mcp-client.py") + [remote["ssh_host"], remote_bin, *args[2:]]
     elif kind == "desktop" and not args:
         run_pruner("peekaboo")
+        mode_flag = "--peekaboo" if cfg.get("allow_foreground", False) else "--peekaboo-background"
         # The backend is started lazily (and again after each idle stop) through "desktop-backend",
         # so the bridge check below runs at every start, not once per client session.
         command = python("serialized-mcp.py") + [
-            "peekaboo", "--peekaboo", "--", *python("launch.py"), "desktop-backend",
+            "peekaboo", mode_flag, "--", *python("launch.py"), "desktop-backend",
         ]
     elif kind == "desktop-backend" and not args:
         socket = Path.home() / "Library/Application Support/Peekaboo/bridge.sock"
@@ -79,17 +84,39 @@ def run(kind, args):
             if peekaboo_bridge_running(paths["peekaboo_app"], socket):
                 time.sleep(1.5)  # the freshly started host accepts before it is ready to serve
         pin = ["--bridge-socket", str(socket)] if peekaboo_bridge_running(paths["peekaboo_app"], socket) else []
-        command = [
-            str(paths["peekaboo_cli"]), "mcp", *pin,
-            "--allow-foreground", "--allow-temporary-clipboard",
-        ]
+        command = [str(paths["peekaboo_cli"]), "mcp", *pin]
+        if cfg.get("allow_foreground", False):
+            command.extend(["--allow-foreground", "--allow-temporary-clipboard"])
+    elif kind == "tab-group-host" and list(args) in ([], [f"chrome-extension://{TAB_GROUP_EXT_ID}/"]):
+        modules = DEPS / "node_modules"
+        core = modules / "patchright-core/lib"
+        os.environ["AGENT_CHROME_CORE_LIB"] = str(core if core.is_dir() else modules / "playwright-core/lib")
+        node = json.loads((DATA / "runtime.json").read_text())["node"]
+        command = [node, str(SRC / "tab-group-host.cjs")]
+    elif kind == "chrome" and len(args) == 2 and args[0] == "--worker":
+        key = args[1]
+        profile, output = worker_paths(cfg, key, create=True)
+        node = json.loads((DATA / "runtime.json").read_text())["node"]
+        command = [node, str(DEPS / "node_modules/patchright-core/lib/entry/mcp.js"),
+                   "--browser", "chrome", "--headless", "--user-data-dir", str(profile),
+                   "--viewport-size", cfg["workers"][key].get("viewport", "1440x900"),
+                   "--output-dir", str(output), "--output-max-size", "209715200", "--sandbox"]
+        env = {name: value for name, value in os.environ.items()
+               if name in {"HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "TZ"} or name.startswith("LC_")}
+        _ensure_short_pw_sockets_dir(env)
+        run_pruner("chrome")
+        return os.execve(node, command, env)
     elif kind == "chrome" and len(args) == 1:
         profile = cfg["profiles"][args[0]]
         directory = profile["directory"]
         if not (CHROME / directory).is_dir():
             raise ValueError(f"Chrome profile directory does not exist: {directory}")
         env = os.environ
+        engine = cfg.get("engine", "patchright")
+        transport = cfg.get("chrome_transport", "auto") if engine == "patchright" else "extension"
+        _ensure_short_pw_sockets_dir(env)
         env.update(
+            AGENT_CHROME_TRANSPORT=transport,
             AGENT_CHROME_PROFILE_DIR=directory,
             AGENT_CHROME_PROFILE_LABEL=profile.get("label", args[0]),
             AGENT_CHROME_PROFILE_ACCOUNT=profile.get("account", ""),
@@ -98,12 +125,12 @@ def run(kind, args):
         env.pop("PLAYWRIGHT_MCP_EXTENSION_TOKEN", None)
         token = paths["tokens_dir"] / directory
         saved = None
-        if token.exists():
+        if transport != "cdp" and token.exists():
             st = token.lstat()
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
                 raise ValueError("Pairing token must be an owned regular file with mode 0600")
             saved = token.read_text().strip()
-        live = current_extension_token(CHROME / directory)
+        live = current_extension_token(CHROME / directory) if transport != "cdp" else None
         if live and live != saved:
             # Extension installed after setup, or its token was rotated: pair automatically.
             try:
@@ -114,11 +141,13 @@ def run(kind, args):
         if saved:
             env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = saved
         lock_name = "chrome-" + directory.replace(" ", "-")
-        output = DATA / "browser-output" / lock_name
-        output.mkdir(mode=0o700, parents=True, exist_ok=True)
-        run_pruner("chrome", lock_name)
+        output_root = DATA / "browser-output"
+        output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output = output_root / lock_name
+        output.mkdir(mode=0o700, exist_ok=True)
+        run_pruner("chrome")
         modules = DEPS / "node_modules"
-        if cfg.get("engine", "patchright") == "patchright":
+        if engine == "patchright":
             core = modules / "patchright-core/lib"
             entry = core / "entry/mcp.js"
             extra = ["--output-max-size", "209715200"]
@@ -129,6 +158,7 @@ def run(kind, args):
             extra = ["--background"]
         env["AGENT_CHROME_CORE_LIB"] = str(core)
         node = json.loads((DATA / "runtime.json").read_text())["node"]
+        env["AGENT_CHROME_NODE"] = node
         command = python("serialized-mcp.py") + [
             lock_name, "--chrome", "--",
             node, "--require", str(SRC / "chrome-tab-janitor.cjs"), str(entry),

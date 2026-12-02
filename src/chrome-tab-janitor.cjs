@@ -24,6 +24,12 @@
 const fs = require('fs');
 const path = require('path');
 
+let brokerClient = null;
+let brokerLoadError;
+try {
+  brokerClient = require('./cdp-broker-client.cjs');
+} catch (err) { brokerLoadError = err; }
+
 const EXTENSION_ID = 'mmlmfjhmonkocbjadbfplnigmagldckm';
 const CONNECT_PAGE = `chrome-extension://${EXTENSION_ID}/connect.html`;
 const REQUEST_TIMEOUT_MS = 2000;
@@ -41,6 +47,7 @@ function getIdleDetachMs() {
 }
 
 const sessions = new Set();
+const brokerSessions = new Set();
 let nextRequestId = 0;
 let notifyStatus = () => {};
 
@@ -566,6 +573,7 @@ class ExtensionSession {
 
 async function closeAgentTabs() {
   const live = [...sessions];
+  const liveBroker = [...brokerSessions];
   const attempted = [];
   const closedIds = [];
   const failedIds = [];
@@ -575,12 +583,20 @@ async function closeAgentTabs() {
     closedIds.push(...res.closedIds);
     failedIds.push(...res.failedIds);
   }
+  for (const handle of liveBroker) {
+    const res = await brokerClient.closeBrokerSession(handle);
+    attempted.push(...res.attempted);
+    closedIds.push(...res.closedIds);
+    failedIds.push(...res.failedIds);
+    brokerSessions.delete(handle);
+    try { await handle.browser.close(); } catch {}
+  }
   return {
     closed: closedIds.length,
     attempted,
     closedIds,
     failedIds,
-    connected: live.length > 0,
+    connected: live.length > 0 || liveBroker.length > 0,
   };
 }
 
@@ -594,10 +610,60 @@ async function reattachAgentTabs() {
     failed.push(...session.failedAttachTabs);
     pending.push(...session.idleDetached.keys());
   }
-  return { reattached, failed, pending, connected: live.length > 0 };
+  return { reattached, failed, pending, connected: live.length > 0 || brokerSessions.size > 0 };
+}
+
+async function createBrokerBrowser({ playwright, executablePath, customUserDataDir, userDataDir, profileDirectory, clientName }) {
+  if (!brokerClient) {
+    if (process.env.AGENT_CHROME_TRANSPORT?.trim().toLowerCase() === 'cdp')
+      throw brokerLoadError;
+    return null;
+  }
+  const mode = brokerClient.getTransportMode();
+  if (mode === 'extension')
+    return null;
+  const effectiveUserDataDir = brokerClient.canonicalUserDataDir(customUserDataDir || userDataDir);
+  const available = await brokerClient.isChromeRemoteDebuggingAvailable(effectiveUserDataDir);
+  if (!available) {
+    if (mode === 'cdp')
+      throw new Error('Chrome remote debugging (DevToolsActivePort) is not enabled or listening. Enable chrome://inspect/#remote-debugging in Chrome.');
+    return null;
+  }
+  let handle;
+  try {
+    const background = process.env.PWTEST_EXTENSION_BACKGROUND === 'true';
+    handle = await brokerClient.openBrokerSession({
+      profileDirectory,
+      executablePath,
+      customUserDataDir: effectiveUserDataDir,
+      clientName,
+      background,
+      ...(process.env.AGENT_CDP_FORCE_RETRY === '1' && { forceRetry: true }),
+    });
+    const browser = await playwright.chromium.connectOverCDP(handle.wsUrl, {
+      isLocal: true,
+      timeout: 15000,
+      noDefaults: true,
+    });
+    handle.browser = browser;
+    brokerSessions.add(handle);
+    browser.once('disconnected', () => {
+      brokerSessions.delete(handle);
+    });
+    return browser;
+  } catch (error) {
+    if (handle) {
+      try { await brokerClient.closeBrokerSession(handle); } catch {}
+    }
+    if (mode === 'cdp')
+      throw error;
+    warn(`CDP broker unavailable (${error && error.message}); falling back to Playwright Extension`);
+    return null;
+  }
 }
 
 function installSocketHook() {
+  globalThis.__mclCreateBrowser = createBrokerBrowser;
   const coreLib = process.env.AGENT_CHROME_CORE_LIB;
   if (!coreLib)
     throw new Error('AGENT_CHROME_CORE_LIB is not set');
@@ -649,4 +715,4 @@ if (require.main !== module && process.env.AGENT_CHROME_JANITOR_TEST !== '1') {
   }
 }
 
-module.exports = { ExtensionSession, getIdleDetachMs };
+module.exports = { ExtensionSession, getIdleDetachMs, createBrokerBrowser };

@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Mac Control Lanes Tabs",
+  "version": "1.0.0",
+  "description": "Groups native-CDP agent tabs into colored Chrome Tab Groups without using chrome.debugger.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwphjyi9FeDS8pNzpcuU79MHroL/ITJwR1z35qnE69E0yyVMyPAsDnakLmmKb4Wew3k4ZbDQhJubmZsJ1yysCUvbt9yfDNhpSe6cM7MNz6saJ5pnahFEpZ03cVmAahObJGzG/HVIyG3HRV2L7ri6pNH036sfW78lshFRc4PhB0de5lY+DimppTGX1esQN0YI/rQITPkbqrGMlcVvmbeWcOjWp49v8tZgTmkS0hZ7q3kJPh2520iMkY4cgNsCQeVOUi8lXeTgIoK391jhXXfEGe9/7ZU27qW9tHNFfjwOzVbgbvfTt3uNSSaagLu0QXvb03hx26SNqQzJPUQIAgsi7xQIDAQAB",
+  "permissions": ["tabs", "tabGroups", "nativeMessaging"],
+  "background": { "service_worker": "background.js" }
+}
