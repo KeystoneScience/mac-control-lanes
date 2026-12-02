@@ -30,7 +30,7 @@ let package = Package(
         .testTarget(
             name: "MCLContractsTests",
             dependencies: ["MCLContracts"],
-            path: "Tests/MCLContractsTests"
+            path: "SwiftTests/MCLContractsTests"
         ),
 
         // Astra-01: MCP stdio JSON-RPC, ultra-lean tool catalogs, Unix socket IPC
@@ -42,7 +42,7 @@ let package = Package(
         .testTarget(
             name: "MCLProtocolTests",
             dependencies: ["MCLProtocol", "MCLContracts"],
-            path: "Tests/MCLProtocolTests"
+            path: "SwiftTests/MCLProtocolTests"
         ),
 
         // Astra-02: Unified AX/DOM semantic projection, row collapsing, diffs, find, image dedup
@@ -54,7 +54,7 @@ let package = Package(
         .testTarget(
             name: "MCLSemanticsTests",
             dependencies: ["MCLSemantics", "MCLContracts"],
-            path: "Tests/MCLSemanticsTests"
+            path: "SwiftTests/MCLSemanticsTests"
         ),
 
         // Sol-01: Top-20 macOS app declarative routing & safety matrix
@@ -66,7 +66,7 @@ let package = Package(
         .testTarget(
             name: "MCLRoutingTests",
             dependencies: ["MCLRouting", "MCLContracts"],
-            path: "Tests/MCLRoutingTests"
+            path: "SwiftTests/MCLRoutingTests"
         ),
 
         // Astra-03: ScreenCaptureKit window capture, fast scoped AX, SessionOracle, PermissionProbe
@@ -78,7 +78,7 @@ let package = Package(
         .testTarget(
             name: "MCLDesktopObserveTests",
             dependencies: ["MCLDesktopObserve", "MCLContracts"],
-            path: "Tests/MCLDesktopObserveTests"
+            path: "SwiftTests/MCLDesktopObserveTests"
         ),
 
         // Astra-04: Background-first 4-tier input waterfall, atomic gates, receipts, verify_state, wait_for_user
@@ -90,7 +90,7 @@ let package = Package(
         .testTarget(
             name: "MCLDesktopInputTests",
             dependencies: ["MCLDesktopInput", "MCLContracts"],
-            path: "Tests/MCLDesktopInputTests"
+            path: "SwiftTests/MCLDesktopInputTests"
         ),
 
         // Astra-05: Native Swift Chrome CDP broker, password-manager OOPIF immunity, TabLedger, headless worker
@@ -102,7 +102,7 @@ let package = Package(
         .testTarget(
             name: "MCLBrowserCDPTests",
             dependencies: ["MCLBrowserCDP", "MCLContracts"],
-            path: "Tests/MCLBrowserCDPTests"
+            path: "SwiftTests/MCLBrowserCDPTests"
         ),
 
         // Astra-06: Compact browser interaction engine, read-only SQLite auth status, Tab Groups v2 rendezvous
@@ -115,7 +115,7 @@ let package = Package(
         .testTarget(
             name: "MCLBrowserEngineTests",
             dependencies: ["MCLBrowserEngine", "MCLContracts"],
-            path: "Tests/MCLBrowserEngineTests"
+            path: "SwiftTests/MCLBrowserEngineTests"
         ),
 
         // Astra-07: Apple Silicon Virtualization.framework runner & authenticated vsock guest/host transport
@@ -127,7 +127,7 @@ let package = Package(
         .testTarget(
             name: "MCLVirtualizationTests",
             dependencies: ["MCLVirtualization", "MCLContracts"],
-            path: "Tests/MCLVirtualizationTests"
+            path: "SwiftTests/MCLVirtualizationTests"
         ),
         .executableTarget(
             name: "lanes-vm",
@@ -144,7 +144,7 @@ let package = Package(
         .testTarget(
             name: "MacControlLanesAppTests",
             dependencies: ["MCLContracts"],
-            path: "Tests/MacControlLanesAppTests"
+            path: "SwiftTests/MacControlLanesAppTests"
         ),
         .executableTarget(
             name: "lanes-login",
@@ -161,7 +161,7 @@ let package = Package(
         .testTarget(
             name: "lanesctlTests",
             dependencies: ["MCLContracts"],
-            path: "Tests/lanesctlTests"
+            path: "SwiftTests/lanesctlTests"
         ),
     ]
 )
