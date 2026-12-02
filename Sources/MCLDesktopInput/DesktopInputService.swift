@@ -65,7 +65,12 @@ public actor DesktopInputService: DesktopInputProtocol {
         var summary = failed ? receipt.overallOutcome.rawValue : "ok \(done)"
         if failed || receipt.skippedCount > 0 {
             object["done"] = .int(Int64(done))
-            if failed { summary += " done=\(done)" }
+            if failed {
+                summary += " done=\(done)"
+                if let reason = receipt.steps.last?.reason, !reason.isEmpty {
+                    summary += " reason=\(reason)"
+                }
+            }
         }
         if receipt.skippedCount > 0 {
             object["skipped"] = .int(Int64(receipt.skippedCount))
@@ -88,6 +93,34 @@ public actor DesktopInputService: DesktopInputProtocol {
             requestID: key.requestID, targetHandle: window, baseReceipt: base, overallOutcome: outcome, steps: steps,
             skippedCount: count - steps.filter { $0.outcome != .refusedBeforeDispatch }.count,
             recommendedNext: outcome == .verifiedEffect ? "none" : "observe")
+    }
+
+    static func formatReadSummary(op: String, value: JSONValue) -> String {
+        switch op {
+        case "app.list":
+            guard let items = value.arrayValue else { return op }
+            if items.isEmpty { return "(no apps)" }
+            return items.compactMap { item in
+                guard let app = item["app"]?.stringValue, let bundle = item["bundleId"]?.stringValue else { return nil }
+                return "\(app) \(bundle)"
+            }.joined(separator: "\n")
+        case "window.list":
+            guard let items = value.arrayValue else { return op }
+            if items.isEmpty { return "(no windows)" }
+            return items.compactMap { item in
+                guard let win = item["window"]?.stringValue, let bundle = item["bundleId"]?.stringValue else { return nil }
+                let state = item["minimized"]?.boolValue == true ? "min" : (item["onScreen"]?.boolValue == true ? "on" : "off")
+                let title = item["title"]?.stringValue.flatMap { $0.isEmpty ? nil : " \"\($0)\"" } ?? ""
+                return "\(win) \(bundle) \(state)\(title)"
+            }.joined(separator: "\n")
+        case "clipboard.read":
+            return value.stringValue ?? "(empty)"
+        default:
+            if let data = try? JSONEncoder().encode(value), let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                return text
+            }
+            return op
+        }
     }
 
     public func executeAct(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
@@ -245,7 +278,8 @@ public actor DesktopInputService: DesktopInputProtocol {
                 try await driver.sessionCheck(context: context)
                 let value = try await driver.readManagement(fields, context: context)
                 try await driver.sessionCheck(context: context)
-                return .text(op, structured: .object(["result": value]))
+                let summary = Self.formatReadSummary(op: op, value: value)
+                return .text(summary, structured: .object(["result": value]))
             }
             let exclusive = op == "window.focus" || op == "clipboard.write"
             if exclusive && !context.allowForeground { throw failure(.foregroundDisallowed) }

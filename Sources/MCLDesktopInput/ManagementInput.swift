@@ -267,8 +267,8 @@ extension LiveMacOSInputDriver {
             guard launchQualified(bundle), let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
                 Bundle(url: url)?.bundleIdentifier == bundle
             else { throw failure(.unsupported, "requires_user_launch") }
-            let runningApplication = {
-                NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first { !$0.isTerminated }
+            let runningApplications = {
+                NSRunningApplication.runningApplications(withBundleIdentifier: bundle).filter { !$0.isTerminated }
             }
             let hasOnScreenWindow: (NSRunningApplication) -> Bool = { app in
                 (try? self.rows().contains { row in
@@ -281,28 +281,34 @@ extension LiveMacOSInputDriver {
                     return bounds.width >= 50 && bounds.height >= 50
                 }) == true
             }
-            if runningApplication() != nil {
+            if !runningApplications().isEmpty {
                 return .init(check: {
                     try check()
-                    guard runningApplication() != nil else { throw failure(.staleRef) }
+                    guard !runningApplications().isEmpty else { throw failure(.staleRef) }
                 }) { fence in
-                    guard let current = runningApplication() else { throw failure(.staleRef) }
-                    if hasOnScreenWindow(current) { return InputEffect(true, reason: "already_running") }
-                    if !context.allowForeground || current.isHidden {
+                    let apps = runningApplications()
+                    guard !apps.isEmpty else { throw failure(.staleRef) }
+                    if apps.contains(where: hasOnScreenWindow) { return InputEffect(true, reason: "already_running") }
+                    if !context.allowForeground {
+                        apps.forEach { if $0.isHidden { $0.unhide() } }
                         return InputEffect(true, reason: "already_running")
                     }
-                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: Self.backgroundLaunchConfiguration())
+                    apps.forEach { if $0.isHidden { $0.unhide() } }
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    config.createsNewApplicationInstance = false
+                    config.promptsUserIfNeeded = false
+                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
                     let settled = try await settledInput(fence, timeout: 2.0, maxAttempts: 20) {
                         try self.sessionCheck(context: context)
-                        guard let current = runningApplication() else { return false }
-                        return hasOnScreenWindow(current)
+                        return runningApplications().contains(where: hasOnScreenWindow)
                     }
-                    return InputEffect(settled, reason: settled ? "reopened_window" : "window_timeout")
+                    return InputEffect(settled, reason: settled ? "reopened_window" : "window_timeout", interference: .expectedForeground)
                 }
             }
             return .init(check: {
                 try check()
-                guard self.launchQualified(bundle), runningApplication() == nil else { throw failure(.staleRef) }
+                guard self.launchQualified(bundle), runningApplications().isEmpty else { throw failure(.staleRef) }
             }) { fence in
                 let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: Self.backgroundLaunchConfiguration())
                 try self.sessionCheck(context: context)

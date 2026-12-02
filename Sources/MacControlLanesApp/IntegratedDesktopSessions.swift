@@ -1,4 +1,5 @@
 #if MCL_INTEGRATED_TRANSPORTS
+import AppKit
 import Foundation
 import MCLContracts
 import MCLDesktopInput
@@ -40,8 +41,22 @@ import MCLDesktopObserve
     func retire(_ context: SessionContext) { sessions.removeValue(forKey: InputScope(context)) }
 
     func observe(_ args: [String: JSONValue], context: SessionContext) async throws -> MCPCallResult {
-        guard let window = args["window"]?.stringValue else { throw MCLError(code: .invalidRequest, message: "Missing window.") }
+        guard let requestedWindow = args["window"]?.stringValue else { throw MCLError(code: .invalidRequest, message: "Missing window.") }
         let service = session(context), image = args["image"]
+        let window: String
+        if requestedWindow == "frontmost" {
+            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let listed = try await service.observer.listWindows(appBundleID: nil)
+            try service.driver.registerListedWindows(listed, context: context)
+            guard let chosen = listed.first(where: { $0.isOnScreen && $0.process.bundleID == frontBundle })
+                ?? listed.first(where: \.isOnScreen)
+                ?? listed.first else {
+                throw MCLError(code: .staleRef, message: "No frontmost window available.")
+            }
+            window = chosen.handle
+        } else {
+            window = requestedWindow
+        }
         let find = args["find"].map { FindQuery(text: $0["text"]?.stringValue, role: $0["role"]?.stringValue,
             withinRef: $0["within"]?.stringValue, limit: args["limit"]?.intValue ?? 5) }
         var crop: RectValue?
@@ -60,7 +75,12 @@ import MCLDesktopObserve
                 metadata["inputReceipt"] = .bool(true)
             } catch { metadata["inputReceipt"] = .bool(false) }
         }
-        return MCPCallResult(content: result.content, isError: result.isError, structuredContent: .object(metadata))
+        var content = result.content
+        if let receipt = metadata["receipt"]?.stringValue,
+           case .text(let body)? = content.first {
+            content[0] = .text("receipt=\(receipt) window=\(window)\n" + body)
+        }
+        return MCPCallResult(content: content, isError: result.isError, structuredContent: .object(metadata))
     }
 
     func executeAct(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
@@ -91,7 +111,14 @@ import MCLDesktopObserve
             if let app, app.hasPrefix("app_"), try bundle(for: app) != scope {
                 throw MCLError(code: .staleRef, message: "App identity changed.")
             }
-            return .text("window.list", structured: .object(["result": .array(rows.map { row in
+            let summary = rows.isEmpty ? "(no windows)" : rows.map { row in
+                let state = row.isMinimized ? "min" : (row.isOnScreen ? "on" : "off")
+                let b = row.bounds
+                let box = "(\(Int(b.x.rounded())),\(Int(b.y.rounded())),\(Int(b.width.rounded())),\(Int(b.height.rounded())))"
+                let title = row.title.isEmpty ? "" : " \"\(row.title)\""
+                return "\(row.handle) \(row.process.bundleID) \(state) \(box)\(title)"
+            }.joined(separator: "\n")
+            return .text(summary, structured: .object(["result": .array(rows.map { row in
                 var fields: [String: JSONValue] = [
                     "window": .string(row.handle),
                     "bundleId": .string(row.process.bundleID),

@@ -346,11 +346,20 @@ final class BrokerRuntime {
     private static let guestTools = passiveTools.union(["act", "manage"])
 
     static func statusResult(_ snapshot: BrokerSnapshot, allowForeground: Bool, lockedUse: LockedUseStatus? = nil) -> MCPCallResult {
-        let report = SystemStatusReport(sessionState: snapshot.sessionState, permissions: snapshot.permissions,
-            allowForegroundDefault: allowForeground && snapshot.allowForegroundDefault, vm: VMStatusSnapshot(state: snapshot.vm),
+        let allowFG = allowForeground && snapshot.allowForegroundDefault
+        var perms = snapshot.permissions
+        if snapshot.role == .host && allowFG && perms.clipboard == .disabled {
+            perms = PermissionSnapshot(accessibility: perms.accessibility, screenRecording: perms.screenRecording,
+                eventSynthesis: perms.eventSynthesis, automation: perms.automation, clipboard: .readWrite)
+        }
+        let report = SystemStatusReport(sessionState: snapshot.sessionState, permissions: perms,
+            allowForegroundDefault: allowFG, vm: VMStatusSnapshot(state: snapshot.vm),
             activeSessions: snapshot.activeSessions, lockedUse: lockedUse)
         let structured = try? JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(report))
-        return .text("\(snapshot.role.rawValue) · \(snapshot.sessionState.rawValue)", structured: structured)
+        let summary = snapshot.role == .guest
+            ? "\(snapshot.role.rawValue) · \(snapshot.sessionState.rawValue)"
+            : "\(snapshot.role.rawValue) · \(snapshot.sessionState.rawValue) · fg=\(allowFG) · ax=\(perms.accessibility.rawValue) sr=\(perms.screenRecording.rawValue) ev=\(perms.eventSynthesis.rawValue) cb=\(perms.clipboard.rawValue)"
+        return .text(summary, structured: structured)
     }
 }
 
