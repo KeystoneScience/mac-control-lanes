@@ -163,7 +163,7 @@ extension LiveMacOSInputDriver {
         case .type, .selectText:
             guard ["AXTextArea", "AXTextField", "AXComboBox"].contains(read(node, kAXRoleAttribute) as? String ?? "")
             else { return nil }
-            let source = try boundedText(node)
+            guard let source = try? boundedText(node), let selected = selectedRange(node) else { return nil }
             let sameText: PreparedInput.Check = {
                 try check()
                 guard try self.boundedText(node).utf16.elementsEqual(source.utf16) else { throw failure(.staleRef) }
@@ -184,7 +184,6 @@ extension LiveMacOSInputDriver {
                         })
                 }
             }
-            guard let selected = selectedRange(node) else { throw failure(.staleRef) }
             let replacement = try action.fields.string("text", empty: true, max: 16384)
             let replaceAll = action.fields["mode"]?.stringValue == "replace"
             let wholeSelection = selected == NSRange(location: 0, length: source.utf16.count)
@@ -210,7 +209,10 @@ extension LiveMacOSInputDriver {
                     selectedSettable: useSelection, wholeSelection: wholeSelection, replaceAll: replaceAll,
                     plainValueAvailable: plain, notes: notes)
             else { return nil }
+            let needsFocus = action.intent == .type && action.ref != nil && !CFEqual(node, observed.responder)
+            if needsFocus, try !canSet(node, kAXFocusedAttribute) { return nil }
             return route.plan(check: pre, splice: splice, insertion: replacement) { route, text in
+                if needsFocus { try self.write(node, kAXFocusedAttribute, NSNumber(value: true)) }
                 try self.write(
                     node, route == .selectedText ? kAXSelectedTextAttribute : kAXValueAttribute, text as CFString)
             } readback: {

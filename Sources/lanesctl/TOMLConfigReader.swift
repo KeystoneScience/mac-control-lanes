@@ -25,14 +25,14 @@ struct LaneConfig {
         func add(_ name: String, _ args: [String]) throws {
             guard routes.updateValue(args, forKey: name) == nil else { throw CLIError("Duplicate configured lane: \(name)") }
         }
-        if desktop { try add(prefix.isEmpty ? "peekaboo" : "peekaboo-" + prefix, ["desktop"]) }
+        if desktop { try add(prefix.isEmpty ? "mac-desktop" : "mac-desktop-" + prefix, ["desktop"]) }
         for (id, table) in entries("profiles") {
             let alias = table["lane"]?.stringValue ?? ""
             try add(alias.isEmpty ? "chrome-" + stem + id : alias, ["chrome", id])
         }
         for id in entries("workers").keys { try add(stem + "chrome-headless-" + id, ["chrome", "--worker", id]) }
         for (id, table) in entries("remotes") {
-            if table["desktop"]?.boolValue != false { try add("peekaboo-" + id, ["remote", id, "desktop"]) }
+            if table["desktop"]?.boolValue != false { try add("mac-desktop-" + id, ["remote", id, "desktop"]) }
             for profile in table["profiles"]?.arrayValue ?? [] {
                 if let key = profile.stringValue { try add("chrome-" + id + "-" + key, ["remote", id, "chrome", key]) }
             }

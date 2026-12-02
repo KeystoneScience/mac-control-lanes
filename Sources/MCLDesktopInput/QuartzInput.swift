@@ -53,6 +53,105 @@ enum QuartzChord {
 }
 
 extension LiveMacOSInputDriver {
+    private func unicodeEvents(_ text: String) -> [CGEvent]? {
+        let units = Array(text.utf16)
+        guard units.count <= 16_384 else { return nil }
+        var events: [CGEvent] = []
+        var printable: [UniChar] = []
+        func flush() -> Bool {
+            guard !printable.isEmpty else { return true }
+            for down in [true, false] {
+                guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { return false }
+                event.flags = []
+                printable.withUnsafeBufferPointer { buffer in
+                    event.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+                }
+                events.append(event)
+            }
+            printable.removeAll(keepingCapacity: true)
+            return true
+        }
+        var index = 0
+        while index < units.count {
+            let unit = units[index]
+            if unit == 10 || unit == 13 {
+                guard flush(), let pair = QuartzChord.events("return", make: { code, down, flags in
+                    let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+                    event?.flags = flags
+                    return event
+                }) else { return nil }
+                events += pair
+                if unit == 13, index + 1 < units.count, units[index + 1] == 10 { index += 1 }
+            } else if unit == 9 {
+                guard flush(), let pair = QuartzChord.events("tab", make: { code, down, flags in
+                    let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+                    event?.flags = flags
+                    return event
+                }) else { return nil }
+                events += pair
+            } else {
+                guard !(unit < 0x20 || (0x7F...0x9F).contains(unit)) else { return nil }
+                printable.append(unit)
+                if printable.count == 20, !flush() { return nil }
+            }
+            index += 1
+        }
+        return flush() ? events : nil
+    }
+
+    private func keyEvents(_ chord: String) -> [CGEvent]? {
+        QuartzChord.events(chord) { code, down, flags in
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+            event?.flags = flags
+            return event
+        }
+    }
+
+    private func elementCenter(_ element: AXUIElement) -> CGPoint? {
+        guard let rawPosition = read(element, kAXPositionAttribute), let rawSize = read(element, kAXSizeAttribute),
+            CFGetTypeID(rawPosition) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID()
+        else { return nil }
+        var position = CGPoint.zero, size = CGSize.zero
+        guard AXValueGetType(rawPosition as! AXValue) == .cgPoint,
+            AXValueGetType(rawSize as! AXValue) == .cgSize,
+            AXValueGetValue(rawPosition as! AXValue, .cgPoint, &position),
+            AXValueGetValue(rawSize as! AXValue, .cgSize, &size), size.width > 0, size.height > 0
+        else { return nil }
+        return CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+    }
+
+    private func foregroundTarget(_ observed: NativeInputObservation, action: InputAction, fence: InputFence, pid: pid_t) async throws {
+        guard let app = NSRunningApplication(processIdentifier: pid),
+            app.activate(options: [.activateIgnoringOtherApps]) else {
+            throw failure(.outcomeUnknown)
+        }
+        if read(observed.window, kAXMinimizedAttribute) as? Bool == true, try canSet(observed.window, kAXMinimizedAttribute) {
+            try write(observed.window, kAXMinimizedAttribute, NSNumber(value: false))
+        }
+        _ = AXUIElementPerformAction(observed.window, kAXRaiseAction as CFString)
+        if try canSet(observed.window, kAXMainAttribute) {
+            try write(observed.window, kAXMainAttribute, NSNumber(value: true))
+        }
+        if action.intent == .type, let ref = action.ref, let element = observed.elements[ref] {
+            var focused = false
+            if try canSet(element, kAXFocusedAttribute) {
+                do {
+                    try write(element, kAXFocusedAttribute, NSNumber(value: true))
+                    focused = true
+                } catch { focused = false }
+            }
+            if !focused, let center = elementCenter(element),
+                let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left),
+                let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left)
+            {
+                try fence.check(); down.postToPid(pid); try fence.check(); up.postToPid(pid)
+            }
+        }
+        guard try await settledInput(fence, timeout: 0.5, maxAttempts: 25, matches: {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        }) else { throw failure(.outcomeUnknown) }
+    }
+
     func eventPlan(
         _ action: InputAction, observed: NativeInputObservation, tier: DispatchTier,
         check: @escaping PreparedInput.Check
@@ -62,116 +161,125 @@ extension LiveMacOSInputDriver {
         let foreground = tier == .controlledForeground
         guard CGPreflightPostEventAccess() else { throw failure(.permissionDenied) }
         var events: [CGEvent] = []
-        var point: CGPoint?
+        var points: [CGPoint] = []
         switch action.intent {
         case .press:
-            guard let chord = action.fields["chord"]?.stringValue,
-                let pair = QuartzChord.events(
-                    chord,
-                    make: { code, down, flags in
-                        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
-                        event?.flags = flags
-                        return event
-                    })
-            else { return nil }
+            guard let chord = action.fields["chord"]?.stringValue, let pair = keyEvents(chord) else { return nil }
             events = pair
         case .type where foreground:
-            guard action.fields["mode"]?.stringValue != "replace", let text = action.fields["text"]?.stringValue,
-                (1...20).contains(text.utf16.count),
-                !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
-            else { return nil }
-            let units = Array(text.utf16)
-            for down in [true, false] {
-                guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { return nil }
-                event.flags = []
-                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                events.append(event)
+            guard let text = action.fields["text"]?.stringValue, let typed = unicodeEvents(text) else { return nil }
+            if action.fields["mode"]?.stringValue == "replace" {
+                guard let selectAll = keyEvents("cmd+a"), let delete = keyEvents("delete") else { return nil }
+                events += selectAll + delete
             }
+            events += typed
         case .click, .scroll:
             guard let at = action.fields["at"], let location = observed.point(at) else { return nil }
-            point = location
+            points = [location]
             if action.intent == .scroll {
                 let dir = action.fields["dir"]?.stringValue
                 let ticks = Int32(action.fields["ticks"]?.intValue ?? 3)
                 let vertical = dir == "up" ? ticks : dir == "down" ? -ticks : 0
                 let horizontal = dir == "left" ? ticks : dir == "right" ? -ticks : 0
-                guard
-                    let event = CGEvent(
-                        scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: vertical, wheel2: horizontal,
-                        wheel3: 0)
-                else { return nil }
+                guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                                          wheel1: vertical, wheel2: horizontal, wheel3: 0) else { return nil }
                 event.location = location
                 events = [event]
             } else {
                 let button: CGMouseButton
                 let types: [CGEventType]
                 switch action.fields["button"]?.stringValue {
-                case "right":
-                    button = .right
-                    types = [.rightMouseDown, .rightMouseUp]
-                case "middle":
-                    button = .center
-                    types = [.otherMouseDown, .otherMouseUp]
-                default:
-                    button = .left
-                    types = [.leftMouseDown, .leftMouseUp]
+                case "right": button = .right; types = [.rightMouseDown, .rightMouseUp]
+                case "middle": button = .center; types = [.otherMouseDown, .otherMouseUp]
+                default: button = .left; types = [.leftMouseDown, .leftMouseUp]
                 }
                 for count in 1...(action.fields["count"]?.intValue ?? 1) {
                     for type in types {
-                        guard
-                            let event = CGEvent(
-                                mouseEventSource: nil, mouseType: type, mouseCursorPosition: location,
-                                mouseButton: button)
+                        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location, mouseButton: button)
                         else { return nil }
                         event.setIntegerValueField(.mouseEventClickState, value: Int64(count))
                         events.append(event)
                     }
                 }
             }
-            for event in events {
-                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(desc.windowID))
-                event.setIntegerValueField(
-                    .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(desc.windowID))
-            }
+        case .drag:
+            guard let from = action.fields["from"], let to = action.fields["to"],
+                let start = observed.point(from), let end = observed.point(to),
+                let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
+                let move = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: end, mouseButton: .left),
+                let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)
+            else { return nil }
+            points = [start, end]
+            events = [down, move, up]
+        case .hover:
+            guard let at = action.fields["at"], let location = observed.point(at),
+                let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: location, mouseButton: .left)
+            else { return nil }
+            points = [location]
+            events = [event]
         default: return nil
         }
+        for event in events where action.intent == .click || action.intent == .scroll || action.intent == .drag {
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(desc.windowID))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(desc.windowID))
+        }
         let eventList = events
-        let originalPoint = point
+        let originalPoints = points
+        let initialText = action.intent == .type ? action.ref.flatMap { observed.elements[$0] }.flatMap { read($0, kAXValueAttribute) as? String } : nil
         let gate: PreparedInput.Check = {
             try check()
             guard CGPreflightPostEventAccess() else { throw failure(.permissionDenied) }
-            if let originalPoint, let at = action.fields["at"] {
-                guard observed.point(at) == originalPoint else { throw failure(.staleRef) }
-                try self.checkHit(
-                    originalPoint, observed: observed, expected: action.ref.flatMap { observed.elements[$0] })
+            for (index, point) in originalPoints.enumerated() {
+                let field = action.intent == .drag ? (index == 0 ? "from" : "to") : "at"
+                guard let token = action.fields[field], observed.point(token) == point else { throw failure(.staleRef) }
+                if !foreground || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    try self.checkHit(point, observed: observed, expected: action.ref.flatMap { observed.elements[$0] })
+                }
             }
         }
         return PreparedInput(check: gate) { fence in
             let before = NSWorkspace.shared.frontmostApplication?.processIdentifier
             if foreground {
-                guard NSRunningApplication(processIdentifier: pid)?.activate(options: []) == true else {
-                    throw failure(.outcomeUnknown)
-                }
-                try fence.check()
+                try await self.foregroundTarget(observed, action: action, fence: fence, pid: pid)
                 try gate()
             }
-            try QuartzChord.post(
-                eventList, keyPair: action.intent == .press || action.intent == .type,
-                gate: {
+            try QuartzChord.post(eventList, keyPair: action.intent == .press, gate: {
                 try fence.check()
                 try gate()
                 if foreground && NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
                     throw failure(.busy, "human_intervention")
                 }
                 try fence.check()
-                }, send: { $0.postToPid(pid) })
+            }, send: { $0.postToPid(pid) })
             try fence.check()
             try gate()
             let after = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            if after != (foreground ? pid : before) {
+            guard after == (foreground ? pid : before) else {
                 return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected)
             }
-            return InputEffect(observed.witness(action), interference: foreground ? .expectedForeground : .noneObserved)
+            if foreground && action.intent == .press {
+                guard try await settledInput(fence, timeout: 0.12, maxAttempts: 6, matches: {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                }) else { return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected) }
+            }
+            if foreground && action.intent == .type {
+                let verified = try await settledInput(fence, timeout: 0.5, maxAttempts: 25) {
+                    guard let element = action.ref.flatMap({ observed.elements[$0] }) else { return true }
+                    if let value = self.read(element, kAXValueAttribute) as? String {
+                        if action.fields["mode"]?.stringValue == "replace" { return value == action.fields["text"]?.stringValue }
+                        if let initialText { return value != initialText }
+                        return true
+                    }
+                    if let initialCount = (self.read(element, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue,
+                        let text = action.fields["text"]?.stringValue
+                    {
+                        return initialText == nil ? initialCount >= text.utf16.count : initialCount != initialText!.utf16.count
+                    }
+                    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                }
+                return InputEffect(verified, reason: verified ? nil : "readback_timeout", interference: .expectedForeground)
+            }
+            return InputEffect(true, interference: foreground ? .expectedForeground : .noneObserved)
         }
     }
 }

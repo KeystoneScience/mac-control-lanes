@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import pwd
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -16,6 +17,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE_ID = "com.mac-control-lanes.app"
+TAB_GROUPS = "Contents/Resources/tab-groups-extension"
+TAB_GROUP_FILES = ("manifest.json", "background.js")
 GUARDIAN_APP = "Contents/Helpers/MCLLockScreenGuardian.app"
 GUARDIAN = GUARDIAN_APP + "/Contents/MacOS/MCLLockScreenGuardian"
 AUTHPLUGIN_BUNDLE = "Contents/Library/Security/MCLAuthorizationPlugin.bundle"
@@ -78,6 +81,16 @@ def signing_identifier(bundle_id, relative):
     return bundle_id + "." + Path(relative).name
 
 
+def stage_tab_groups(app):
+    destination = app / TAB_GROUPS
+    destination.mkdir(mode=0o700)
+    destination.chmod(0o700)
+    for name in TAB_GROUP_FILES:
+        target = destination / name
+        shutil.copyfile(ROOT / "packaging/tab-groups-extension" / name, target)
+        target.chmod(0o644)
+
+
 def nested_info(bundle_id, version, build):
     """Exact Info.plist policies for the nested guardian app and authorization plug-in."""
     guardian = dict(CFBundleIdentifier=bundle_id + ".guardian", CFBundleExecutable="MCLLockScreenGuardian",
@@ -105,6 +118,7 @@ def contents(app, arch, vm, mode):
     nested = [GUARDIAN_APP, AUTHPLUGIN_BUNDLE]
     expected = set(binaries + [login, "Contents/Info.plist", "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources"] +
                    [f"{item}/Contents/{leaf}" for item in nested for leaf in ("Info.plist", "_CodeSignature/CodeResources")])
+    expected.update(f"{TAB_GROUPS}/{name}" for name in TAB_GROUP_FILES)
     if mode == "release" and (app / "Contents/CodeResources").exists():
         expected.add("Contents/CodeResources")
     directories = {str(parent) for item in expected for parent in Path(item).parents}
@@ -246,6 +260,8 @@ if __name__ == "__main__":
     command, *args = sys.argv[1:]
     if command == "output":
         output_dir(*args)
+    elif command == "stage-tab-groups":
+        stage_tab_groups(Path(*args))
     elif command == "manifest":
         manifest(args)
     elif command == "audit":

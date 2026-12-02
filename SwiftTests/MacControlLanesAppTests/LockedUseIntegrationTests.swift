@@ -55,16 +55,22 @@ import Testing
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let catalog = String(decoding: try encoder.encode(tools), as: UTF8.self)
-        let process = Process(), output = Pipe()
-        process.executableURL = URL(fileURLWithPath: python)
-        process.arguments = ["-B", "-c", "import sys, tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode_ordinary(sys.argv[1])))", catalog]
-        process.standardOutput = output
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        try #require(process.terminationStatus == 0)
-        let count = try #require(Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
-        #expect(count <= 1_000, "desktop catalog is \(count) o200k_base tokens")
+        func count(_ value: String) throws -> Int {
+            let process = Process(), output = Pipe()
+            process.executableURL = URL(fileURLWithPath: python)
+            process.arguments = ["-B", "-c", "import sys, tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode_ordinary(sys.argv[1])))", value]
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            try #require(process.terminationStatus == 0)
+            return try #require(Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        let catalogCount = try count(catalog)
+        let catalogWithInstructionsCount = try count(catalog + "\n" + CompactCatalog.instructions)
+        print("desktop catalog: \(catalogCount) o200k_base tokens; with instructions: \(catalogWithInstructionsCount)")
+        #expect(catalogCount <= 1_000, "desktop catalog is \(catalogCount) o200k_base tokens")
+        #expect(catalogWithInstructionsCount <= 1_200, "desktop catalog plus instructions is \(catalogWithInstructionsCount) o200k_base tokens")
     }
 }
 

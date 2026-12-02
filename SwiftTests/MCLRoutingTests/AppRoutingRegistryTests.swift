@@ -37,7 +37,7 @@ private let commandThenAX: [DispatchTier] = [.documentCommand, .accessibility]
 private let commandThenNative: [DispatchTier] = [.documentCommand, .accessibility, .controlledForeground]
 
 private let apps: [AppExpectation] = [
-    .init("com.apple.Notes", nativeAction, ax, foreground, commandThenAX),
+    .init("com.apple.Notes", nativeAction, nativeAction, foreground, commandThenAX),
     .init("com.apple.Safari", command, command, command, command),
     .init("com.google.Chrome", command, command, command, command),
     .init("com.apple.MobileSMS", nativeAction, foreground, foreground, commandThenAX),
@@ -107,7 +107,7 @@ struct AppRoutingRegistryTests {
     @Test func notesUsesCheckedSelectionAndForbidsWholeValueOverwrite() {
         let typing = registry.route(bundleID: "com.apple.Notes", intent: .type)
         #expect(typing.preferSelectedText)
-        #expect(typing.preferredTiers == [.accessibility])
+        #expect(typing.preferredTiers == [.accessibility, .controlledForeground])
         #expect(typing.notes?.contains("stable note ID") == true)
         #expect(typing.notes?.contains("same note ID") == true)
         #expect(typing.notes?.contains("AXSelectedText") == true)

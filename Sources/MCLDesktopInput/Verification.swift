@@ -222,14 +222,18 @@ extension DesktopInputService {
 extension LiveMacOSInputDriver {
     func windowEvidence(_ handle: String, context: SessionContext) throws -> (Window, [String: Any]?) {
         try sessionCheck(context: context)
-        guard let win = windows[InputScope(context)]?[handle], let proc = win.target.process else {
+        guard var win = windows[InputScope(context)]?[handle], let proc = win.target.process else {
             throw failure(.staleRef)
+        }
+        if win.ax == nil, let refreshed = currentAXWindow(pid: proc.pid, windowID: win.target.windowID ?? 0) {
+            win.ax = refreshed
+            windows[InputScope(context)]?[handle] = win
         }
         let matches = try rows().filter { $0[kCGWindowNumber as String] as? UInt32 == win.target.windowID }
         guard !matches.isEmpty else { return (win, nil) }
         guard matches.count == 1, matches.first?[kCGWindowOwnerPID as String] as? Int32 == proc.pid,
             identity(proc.pid) == proc,
-            Self.windowID(win.ax) == win.target.windowID
+            win.ax == nil || Self.windowID(win.ax!) == win.target.windowID
         else { throw failure(.staleRef) }
         return (win, matches.first)
     }
@@ -270,8 +274,9 @@ extension LiveMacOSInputDriver {
             }
             if let predicates = expect["elements"]?.arrayValue {
                 try checkWindow(win, context: context)
-                let title = read(win.ax, kAXTitleAttribute) as? String
-                var nodes: [AXUIElement] = [win.ax]
+                guard let ax = win.ax else { return .unknown }
+                let title = read(ax, kAXTitleAttribute) as? String
+                var nodes: [AXUIElement] = [ax]
                 var seen = Set<AXUIElement>()
                 var index = 0
                 let deadline = ContinuousClock.now + .milliseconds(250)

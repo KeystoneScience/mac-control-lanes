@@ -74,6 +74,7 @@ import Testing
         let overrides = try harness.file("override.toml", "engine='native'\nsurface='compat'\n[desktop]\nenabled=false\nallow_foreground=false")
         let overridden = try harness.run(["status", "--config", overrides.path, "--json"]).json(); #expect(overridden["desktop"] == .bool(false)); #expect(overridden["allow_foreground"] == .bool(false)); #expect(overridden["surface"] == .string("compat"))
         let defaults = try harness.run(["status", "--json"]).json(); #expect(defaults["allow_foreground"] == .bool(true)); #expect(defaults["engine"] == .string("native")); #expect(defaults["surface"] == .string("compact"))
+        #expect(defaults["lanes"] == .array([.string("mac-desktop")]))
         let migrated = try harness.file("staged.toml", "engine='patchright'\n[v2]\nengine='native'\nsurface='compat'\n")
         let staged = try harness.run(["status", "--config", migrated.path, "--json"]).json(); #expect(staged["engine"] == .string("native")); #expect(staged["surface"] == .string("compat"))
     }
@@ -116,7 +117,7 @@ import Testing
         _ = try harness.file("config.toml", "engine='patchright'\nlocal_prefix='work'\n[profiles.main]\nlane='browser-main'\n[workers.batch]\n[remotes.studio]\nssh_host='studio'\nprofiles=['main']")
         let script = "#!/bin/sh\nprintf '%s\\n' \"${0##*/}\" \"$@\"\n"
         for name in ["desktop", "chrome", "remote"] { _ = try harness.file("v1/bin/agent-\(name)-mcp", script, mode: 0o700) }
-        for (lane, expected) in [("peekaboo-work", "agent-desktop-mcp\n"), ("browser-main", "agent-chrome-mcp\nmain\n"), ("work-chrome-headless-batch", "agent-chrome-mcp\n--worker\nbatch\n"), ("chrome-studio-main", "agent-remote-mcp\nstudio\nchrome\nmain\n")] {
+        for (lane, expected) in [("mac-desktop-work", "agent-desktop-mcp\n"), ("mac-desktop-studio", "agent-remote-mcp\nstudio\ndesktop\n"), ("browser-main", "agent-chrome-mcp\nmain\n"), ("work-chrome-headless-batch", "agent-chrome-mcp\n--worker\nbatch\n"), ("chrome-studio-main", "agent-remote-mcp\nstudio\nchrome\nmain\n")] {
             let result = try harness.run(["mcp", "--lane", lane, "--engine", "compat", "--surface", "compat"]); #expect(result.code == 0); #expect(result.out == expected)
         }
         try FileManager.default.removeItem(at: harness.root.appendingPathComponent("v1/bin")); _ = try harness.file("v1/current/python.sh", script, mode: 0o700); _ = try harness.file("v1/current/src/launch.py", "")

@@ -69,14 +69,19 @@ public actor ForegroundLeaseManager {
     private var held: [UUID: Held] = [:]
     private let probe: Probe
     private let minimumIdle: TimeInterval
+    private let allowImplicitForeground: Bool
+    private let sleep: @Sendable (Duration) async throws -> Void
     private let now: @Sendable () -> ContinuousClock.Instant
 
     public init(
-        minimumIdle: TimeInterval = 3, probe: @escaping Probe = ActivitySample.live,
+        minimumIdle: TimeInterval = 3, allowImplicitForeground: Bool = false, probe: @escaping Probe = ActivitySample.live,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
         self.minimumIdle = minimumIdle
+        self.allowImplicitForeground = allowImplicitForeground
         self.probe = probe
+        self.sleep = sleep
         self.now = now
     }
 
@@ -94,7 +99,7 @@ public actor ForegroundLeaseManager {
         return token
     }
 
-    func acquire(_ target: InputTarget, context: SessionContext, exclusive: Bool, digest: String, token: String?) throws
+    func acquire(_ target: InputTarget, context: SessionContext, exclusive: Bool, digest: String, token: String?) async throws
         -> Lease
     {
         if exclusive && !context.allowForeground { throw failure(.foregroundDisallowed) }
@@ -110,12 +115,35 @@ public actor ForegroundLeaseManager {
         let validity = LeaseValidity()
         var fence = InputFence(checkBody: { try validity.check() })
         if exclusive {
-            guard let token, let grant = grants[token], grant.scope == InputScope(context), grant.target == target,
-                grant.digest == digest, grant.expiry > now()
-            else { throw failure(.needsForeground) }
-            let initial = probe()
-            guard initial.idle.isFinite, initial.lastHardwareInput.isFinite, initial.idle >= minimumIdle else {
-                throw failure(.busy, "human_active")
+            let initial: ActivitySample
+            let grant: Grant?
+            if let token {
+                guard let stored = grants[token], stored.scope == InputScope(context), stored.target == target,
+                    stored.digest == digest, stored.expiry > now()
+                else { throw failure(.needsForeground) }
+                grant = stored
+                let sample = probe()
+                guard sample.idle.isFinite, sample.lastHardwareInput.isFinite, sample.idle >= minimumIdle else {
+                    throw failure(.busy, "human_active")
+                }
+                initial = sample
+            } else {
+                guard allowImplicitForeground else { throw failure(.needsForeground) }
+                var sample = probe()
+                guard sample.idle.isFinite, sample.lastHardwareInput.isFinite else { throw failure(.busy, "human_active") }
+                if sample.idle < 0.4 {
+                    let deadline = now().advanced(by: .seconds(1.5))
+                    repeat {
+                        try await sleep(.milliseconds(100))
+                        sample = probe()
+                        guard sample.idle.isFinite, sample.lastHardwareInput.isFinite else {
+                            throw failure(.busy, "human_active")
+                        }
+                    } while sample.idle < 0.4 && now() < deadline
+                }
+                guard sample.idle >= 0.4 else { throw failure(.busy, "human_active") }
+                grant = nil
+                initial = sample
             }
             fence = InputFence { [probe, now] in
                 try validity.check()
@@ -125,9 +153,11 @@ public actor ForegroundLeaseManager {
                 else {
                     throw failure(.busy, "human_intervention")
                 }
-                guard grant.expiry > now() else { throw failure(.needsForeground, "grant_expired") }
+                if let grant {
+                    guard grant.expiry > now() else { throw failure(.needsForeground, "grant_expired") }
+                }
             }
-            grants.removeValue(forKey: token)
+            if let token { grants.removeValue(forKey: token) }
         }
         let id = UUID()
         held[id] = Held(target: target, exclusive: exclusive)

@@ -175,6 +175,7 @@ let package = Package(
         .testTarget(
             name: "MacControlLanesAppTests",
             dependencies: [
+                "MacControlLanesApp",
                 "MCLContracts",
                 "MCLProtocol",
                 "MCLSemantics",

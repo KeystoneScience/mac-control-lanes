@@ -87,6 +87,14 @@ struct WindowGeometryEdit {
 }
 
 extension LiveMacOSInputDriver {
+    func process(for app: String, scope: InputScope) -> ProcessIdentity? {
+        if let process = apps[scope]?[app] { return process }
+        guard app.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil else { return nil }
+        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: app).compactMap { identity($0.processIdentifier) }
+        guard matches.count == 1 else { return nil }
+        return matches[0]
+    }
+
     static func closeWitnessSettled(
         matchPIDs: [Int32?], expectedPID: pid_t, processStillMatches: Bool,
         currentAXWindowID: UInt32?, expectedWindowID: UInt32
@@ -115,19 +123,19 @@ extension LiveMacOSInputDriver {
     func listWindows(_ scope: InputScope, process: ProcessIdentity?, generation: UInt64) throws -> JSONValue {
         guard AXIsProcessTrusted() else { throw failure(.permissionDenied) }
         var results: [JSONValue] = []
-        var byPID: [pid_t: [AXUIElement]] = [:]
         for row in try rows() {
             guard let id = row[kCGWindowNumber as String] as? UInt32,
                 let pid = row[kCGWindowOwnerPID as String] as? pid_t,
                 row[kCGWindowLayer as String] as? Int == 0, process == nil || process?.pid == pid,
-                let owner = identity(pid), process == nil || process == owner
+                let owner = identity(pid), process == nil || process == owner,
+                let rawBounds = row[kCGWindowBounds as String] as? [String: Any],
+                let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
+                bounds.width >= 50, bounds.height >= 50
             else { continue }
-            if byPID[pid] == nil {
-                byPID[pid] = read(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
-            }
-            guard let ax = byPID[pid]?.first(where: { Self.windowID($0) == id }) else { continue }
+            let ax = currentAXWindow(pid: pid, windowID: id)
+            let minimized = ax.flatMap { read($0, kAXMinimizedAttribute) as? Bool } == true
             let prior = windows[scope]?.values.first {
-                $0.target.windowID == id && $0.target.process == owner && CFEqual($0.ax, ax)
+                $0.target.windowID == id && $0.target.process == owner && ($0.ax == nil || ax == nil || CFEqual($0.ax!, ax!))
             }
             let target =
                 prior?.target
@@ -137,6 +145,11 @@ extension LiveMacOSInputDriver {
                 .object([
                     "window": .string(target.handle), "app": .string(appToken(owner, scope: scope)),
                     "bundleId": .string(owner.bundleID),
+                    "onScreen": .bool(!minimized && row[kCGWindowIsOnscreen as String] as? Bool == true),
+                    "minimized": .bool(minimized),
+                    "bounds": .array([bounds.minX, bounds.minY, bounds.width, bounds.height].map {
+                        .int(Int64($0.rounded()))
+                    }),
                 ]))
         }
         return .array(results)
@@ -152,7 +165,7 @@ extension LiveMacOSInputDriver {
                     return .object(["app": .string(appToken(proc, scope: scope)), "bundleId": .string(proc.bundleID)])
                 })
         case "window.list":
-            let proc = args["app"]?.stringValue.flatMap { apps[scope]?[$0] }
+            let proc = args["app"]?.stringValue.flatMap { process(for: $0, scope: scope) }
             if args["app"] != nil, proc == nil || proc != proc.flatMap({ identity($0.pid) }) {
                 throw failure(.staleRef)
             }
@@ -173,16 +186,19 @@ extension LiveMacOSInputDriver {
         try sessionCheck(context: context)
         let scope = InputScope(context)
         if let key = args["window"]?.stringValue {
-            guard let win = windows[scope]?[key], let proc = win.target.process, identity(proc.pid) == proc,
-                Self.windowID(win.ax) == win.target.windowID
-            else { throw failure(.staleRef) }
+            guard let win = windows[scope]?[key], let proc = win.target.process, identity(proc.pid) == proc else {
+                throw failure(.staleRef)
+            }
+            let identityMatches = win.ax == nil || Self.windowID(win.ax!) == win.target.windowID
+            let currentRow = try row(win.target)
+            guard identityMatches || currentRow != nil else { throw failure(.staleRef) }
             try protected(proc.bundleID)
             return win.target
         }
         switch try args.string("op") {
         case "app.quit":
             let key = try args.string("app")
-            guard let proc = apps[scope]?[key], identity(proc.pid) == proc else { throw failure(.staleRef) }
+            guard let proc = process(for: key, scope: scope), identity(proc.pid) == proc else { throw failure(.staleRef) }
             try protected(proc.bundleID)
             return InputTarget(handle: key, generation: context.generation, process: proc)
         case "app.launch":
@@ -196,12 +212,13 @@ extension LiveMacOSInputDriver {
     func checkWindow(_ win: Window, context: SessionContext) throws {
         try sessionCheck(context: context)
         guard AXIsProcessTrusted() else { throw failure(.permissionDenied) }
-        guard let proc = win.target.process, identity(proc.pid) == proc, Self.windowID(win.ax) == win.target.windowID,
+        guard let proc = win.target.process, identity(proc.pid) == proc, let ax = win.ax,
+            Self.windowID(ax) == win.target.windowID,
             try row(win.target) != nil
         else { throw failure(.staleRef) }
-        try secureCheck(win.ax, bundle: proc.bundleID, title: read(win.ax, kAXTitleAttribute) as? String)
+        try secureCheck(ax, bundle: proc.bundleID, title: read(ax, kAXTitleAttribute) as? String)
         var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(win.ax, "AXSheets" as CFString, &value)
+        let status = AXUIElementCopyAttributeValue(ax, "AXSheets" as CFString, &value)
         if status == .attributeUnsupported || status == .noValue { return }
         guard status == .success, let sheets = value as? [AXUIElement], sheets.isEmpty else {
             throw failure(.protectedSurface)
@@ -234,30 +251,63 @@ extension LiveMacOSInputDriver {
             }
         case "app.launch":
             let bundle = try args.string("app")
-            let running = {
-                NSRunningApplication.runningApplications(withBundleIdentifier: bundle).contains { !$0.isTerminated }
-            }
-            if running() {
-                return .init(check: {
-                    try check()
-                    guard running() else { throw failure(.staleRef) }
-                }) { _ in InputEffect(true, reason: "already_running") }
-            }
             guard launchQualified(bundle), let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
                 Bundle(url: url)?.bundleIdentifier == bundle
             else { throw failure(.unsupported, "requires_user_launch") }
+            let runningApplication = {
+                NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first { !$0.isTerminated }
+            }
+            let hasOnScreenWindow: (NSRunningApplication) -> Bool = { app in
+                (try? self.rows().contains { row in
+                    guard row[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier,
+                        row[kCGWindowLayer as String] as? Int == 0,
+                        row[kCGWindowIsOnscreen as String] as? Bool == true,
+                        let raw = row[kCGWindowBounds as String] as? [String: Any],
+                        let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary)
+                    else { return false }
+                    return bounds.width >= 50 && bounds.height >= 50
+                }) == true
+            }
+            if runningApplication() != nil {
+                return .init(check: {
+                    try check()
+                    guard runningApplication() != nil else { throw failure(.staleRef) }
+                }) { fence in
+                    guard let current = runningApplication() else { throw failure(.staleRef) }
+                    if hasOnScreenWindow(current) { return InputEffect(true, reason: "already_running") }
+                    if !context.allowForeground {
+                        if current.isHidden { current.unhide() }
+                        return InputEffect(true, reason: "already_running")
+                    }
+                    current.unhide()
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    config.createsNewApplicationInstance = false
+                    config.promptsUserIfNeeded = false
+                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+                    let settled = try await settledInput(fence, timeout: 2.0, maxAttempts: 20) {
+                        try self.sessionCheck(context: context)
+                        guard let current = runningApplication() else { return false }
+                        return hasOnScreenWindow(current)
+                    }
+                    return InputEffect(settled, reason: settled ? "reopened_window" : "window_timeout", interference: .expectedForeground)
+                }
+            }
             return .init(check: {
                 try check()
-                guard self.launchQualified(bundle), !running() else { throw failure(.staleRef) }
-            }) { _ in
+                guard self.launchQualified(bundle), runningApplication() == nil else { throw failure(.staleRef) }
+            }) { fence in
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = false
                 config.createsNewApplicationInstance = false
                 config.promptsUserIfNeeded = false
                 let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
                 try self.sessionCheck(context: context)
-                return InputEffect(
-                    launched.bundleIdentifier == bundle && !launched.isTerminated, reason: "process_only")
+                let settled = try await settledInput(fence, timeout: 2.0, maxAttempts: 20) {
+                    try self.sessionCheck(context: context)
+                    return launched.bundleIdentifier == bundle && !launched.isTerminated
+                }
+                return InputEffect(settled, reason: settled ? "process_only" : "launch_timeout")
             }
         case "app.quit":
             guard let proc = target.process, let app = NSRunningApplication(processIdentifier: proc.pid) else {
@@ -272,8 +322,67 @@ extension LiveMacOSInputDriver {
             }
         default: break
         }
-        guard let win = windows[InputScope(context)]?[target.handle], let proc = target.process else {
+        guard var win = windows[InputScope(context)]?[target.handle], let proc = target.process else {
             throw failure(.staleRef)
+        }
+        if win.ax == nil, let refreshed = currentAXWindow(pid: proc.pid, windowID: target.windowID ?? 0) {
+            win.ax = refreshed
+            windows[InputScope(context)]?[target.handle] = win
+        }
+        if operation == "window.focus" {
+            let app = NSRunningApplication(processIdentifier: proc.pid)
+            guard let app, !app.isTerminated else { throw failure(.staleRef) }
+            let focusCheck: PreparedInput.Check = {
+                try check()
+                try self.protected(proc.bundleID)
+                guard self.identity(proc.pid) == proc, let row = try self.row(target),
+                    row[kCGWindowOwnerPID as String] as? Int32 == proc.pid
+                else { throw failure(.staleRef) }
+                if let ax = self.currentAXWindow(pid: proc.pid, windowID: target.windowID ?? 0) {
+                    try self.secureCheck(ax, bundle: proc.bundleID, title: self.read(ax, kAXTitleAttribute) as? String)
+                }
+            }
+            return .init(check: focusCheck) { fence in
+                app.unhide()
+                win.ax = win.ax ?? self.currentAXWindow(pid: proc.pid, windowID: target.windowID ?? 0)
+                if let ax = win.ax {
+                    if self.read(ax, kAXMinimizedAttribute) as? Bool == true, try self.canSet(ax, kAXMinimizedAttribute) {
+                        try self.write(ax, kAXMinimizedAttribute, NSNumber(value: false))
+                    }
+                    _ = AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
+                    if try self.canSet(ax, kAXMainAttribute) { try self.write(ax, kAXMainAttribute, NSNumber(value: true)) }
+                }
+                let isOnScreen = {
+                    guard let row = try? self.row(target),
+                        row[kCGWindowIsOnscreen as String] as? Bool == true,
+                        row[kCGWindowLayer as String] as? Int == 0,
+                        let raw = row[kCGWindowBounds as String] as? [String: Any],
+                        let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary)
+                    else { return false }
+                    return bounds.width >= 50 && bounds.height >= 50
+                }
+                let needsReopen = win.ax == nil || !isOnScreen()
+                if needsReopen {
+                    guard context.allowForeground else { throw failure(.foregroundDisallowed) }
+                    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: proc.bundleID) else {
+                        throw failure(.unsupported)
+                    }
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    config.createsNewApplicationInstance = false
+                    config.promptsUserIfNeeded = false
+                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+                }
+                guard app.activate(options: [.activateIgnoringOtherApps]) else { throw failure(.outcomeUnknown) }
+                let settled = try await settledInput(fence, timeout: 1.5, maxAttempts: 15) {
+                    try self.sessionCheck(context: context)
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == proc.pid else { return false }
+                    win.ax = self.currentAXWindow(pid: proc.pid, windowID: target.windowID ?? 0) ?? win.ax
+                    if let ax = win.ax { self.windows[InputScope(context)]?[target.handle] = win; return Self.windowID(ax) == target.windowID }
+                    return isOnScreen()
+                }
+                return InputEffect(settled, reason: settled ? "focused" : "focus_timeout", interference: .expectedForeground)
+            }
         }
         let gate: PreparedInput.Check = {
             try check()
@@ -290,51 +399,26 @@ extension LiveMacOSInputDriver {
                     try gate()
                     try plan.check()
                 }, write: plan.write)
-        case "window.focus":
-            let app = AXUIElementCreateApplication(proc.pid)
-            guard let responder = element(app, kAXFocusedUIElementAttribute) else {
-                throw failure(.wrongElementFocused)
-            }
-            let focused: PreparedInput.Check = {
-                try gate()
-                guard let focus = self.element(app, kAXFocusedWindowAttribute), CFEqual(focus, win.ax) else {
-                    throw failure(.wrongWindowFocused)
-                }
-                guard let node = self.element(app, kAXFocusedUIElementAttribute), CFEqual(node, responder),
-                    let owner = self.element(node, kAXWindowAttribute), CFEqual(owner, win.ax)
-                else { throw failure(.wrongElementFocused) }
-                try self.secureCheck(node, bundle: proc.bundleID, title: nil)
-            }
-            return .init(check: focused) { fence in
-                guard NSRunningApplication(processIdentifier: proc.pid)?.activate(options: []) == true else {
-                    throw failure(.outcomeUnknown)
-                }
-                return try await InputEffect(
-                    settledInput(fence) {
-                        try focused()
-                        return NSWorkspace.shared.frontmostApplication?.processIdentifier == proc.pid
-                    }, interference: .expectedForeground)
-            }
         case "window.minimize", "window.restore":
             let desired = operation == "window.minimize"
-            guard try canSet(win.ax, kAXMinimizedAttribute) else { throw failure(.unsupported) }
+            guard let ax = win.ax, try canSet(ax, kAXMinimizedAttribute) else { throw failure(.unsupported) }
             return .init(check: gate) { fence in
-                try self.write(win.ax, kAXMinimizedAttribute, NSNumber(value: desired))
+                try self.write(ax, kAXMinimizedAttribute, NSNumber(value: desired))
                 return try await InputEffect(
                     settledInput(fence) {
                         try gate()
-                        return self.read(win.ax, kAXMinimizedAttribute) as? Bool == desired
+                        return self.read(ax, kAXMinimizedAttribute) as? Bool == desired
                     })
             }
         case "window.close", "window.zoom":
             let attr = operation == "window.close" ? kAXCloseButtonAttribute : kAXZoomButtonAttribute
-            guard let button = element(win.ax, attr) else { throw failure(.unsupported) }
+            guard let ax = win.ax, let button = element(ax, attr) else { throw failure(.unsupported) }
             let original = try row(target).flatMap(bounds)
             guard
                 let plan = try advertisedAction(
                     check: {
                 try gate()
-                        guard let current = self.element(win.ax, attr), CFEqual(current, button) else {
+                        guard let current = self.element(ax, attr), CFEqual(current, button) else {
                             throw failure(.staleRef)
                         }
                     }, enabled: { self.read(button, kAXEnabledAttribute) as? Bool == true },
@@ -355,7 +439,7 @@ extension LiveMacOSInputDriver {
                                 matchPIDs: matches.map { $0[kCGWindowOwnerPID as String] as? Int32 },
                                 expectedPID: proc.pid,
                                 processStillMatches: self.identity(proc.pid) == proc,
-                                currentAXWindowID: Self.windowID(win.ax),
+                                currentAXWindowID: Self.windowID(ax),
                                 expectedWindowID: expectedID)
                         }
                         let row = try self.windowEvidence(target.handle, context: context).1
@@ -370,21 +454,22 @@ extension LiveMacOSInputDriver {
                 throw failure(.visibilityUnverified)
             }
             let edit = try WindowGeometryEdit(geometry, old: old)
-            if edit.desired.origin != old.origin, try !canSet(win.ax, kAXPositionAttribute) {
+            guard let ax = win.ax else { throw failure(.unsupported) }
+            if edit.desired.origin != old.origin, try !canSet(ax, kAXPositionAttribute) {
                 throw failure(.unsupported)
             }
-            if edit.desired.size != old.size, try !canSet(win.ax, kAXSizeAttribute) { throw failure(.unsupported) }
+            if edit.desired.size != old.size, try !canSet(ax, kAXSizeAttribute) { throw failure(.unsupported) }
             return edit.plan(
                 check: gate, bounds: { try self.row(target).flatMap(self.bounds) },
                 move: { point in
                     var origin = point
                     guard let value = AXValueCreate(.cgPoint, &origin) else { throw failure(.internalError) }
-                    try self.write(win.ax, kAXPositionAttribute, value)
+                    try self.write(ax, kAXPositionAttribute, value)
                 },
                 resize: { dimensions in
                     var size = dimensions
                     guard let value = AXValueCreate(.cgSize, &size) else { throw failure(.internalError) }
-                    try self.write(win.ax, kAXSizeAttribute, value)
+                    try self.write(ax, kAXSizeAttribute, value)
                 })
         default: throw failure(.unsupported)
         }

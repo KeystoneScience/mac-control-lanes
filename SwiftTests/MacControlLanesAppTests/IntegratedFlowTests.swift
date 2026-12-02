@@ -43,6 +43,47 @@ import Testing
         }
         #expect(fixture.writes == ["first", "second"])
     }
+
+    @MainActor @Test func windowListAcceptsBundleIDsRegistersHandlesAndReturnsState() async throws {
+        let fixture = DesktopFixtureState()
+        var bridgeDriver: DesktopFixtureDriver?
+        let context = SessionContext(clientID: "paired", laneID: "desktop", laneKind: .desktop, generation: 44)
+        let sessions = IntegratedDesktopSessions(projector: SemanticEngine(), router: AppRoutingRegistry(), journal: RequestLedger(),
+            oracle: SessionOracle { .init(locked: false, onConsole: true, loginDone: true) },
+            permissions: PermissionProbe { .init(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) },
+            makeBackend: { DesktopFixtureObserver() }, makeBridge: {
+                let driver = DesktopFixtureDriver(fixture)
+                bridgeDriver = driver
+                return ObservationInputBridge(makeDriver: { driver }, focusedElement: { _, _ in DesktopFixtureObserver.editor })
+            })
+        let listed = await sessions.executeManage(
+            arguments: ["op": .string("window.list"), "app": .string("com.apple.TextEdit")], context: context)
+        let row = try #require(listed.structuredContent?["result"]?.arrayValue?.first)
+        #expect(!listed.isError)
+        #expect(row["app"] == .string("com.apple.TextEdit"))
+        #expect(row["minimized"] == .bool(false))
+        #expect(row["bounds"] == .array([.int(0), .int(0), .int(200), .int(100)]))
+        #expect(bridgeDriver?.listedWindows.map(\.windowID) == [9])
+        let tokenListed = await sessions.executeManage(
+            arguments: ["op": .string("window.list"), "app": .string("app_textedit")], context: context)
+        #expect(!tokenListed.isError)
+    }
+
+    @MainActor @Test func unfocusedObservationStillRegistersAnInputReceipt() async throws {
+        let fixture = DesktopFixtureState()
+        let context = SessionContext(clientID: "paired", laneID: "desktop", laneKind: .desktop, generation: 45)
+        let sessions = IntegratedDesktopSessions(projector: SemanticEngine(), router: AppRoutingRegistry(), journal: RequestLedger(),
+            oracle: SessionOracle { .init(locked: false, onConsole: true, loginDone: true) },
+            permissions: PermissionProbe { .init(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) },
+            makeBackend: { DesktopFixtureObserver() }, makeBridge: {
+                let driver = DesktopFixtureDriver(fixture, expectedResponder: DesktopFixtureObserver.root)
+                return ObservationInputBridge(makeDriver: { driver }, focusedElement: { _, _ in throw fixtureError })
+            })
+        let listed = await sessions.executeManage(arguments: ["op": .string("window.list")], context: context)
+        let window = try #require(listed.structuredContent?["result"]?.arrayValue?.first?["window"])
+        let observed = try await sessions.observe(["window": window], context: context)
+        #expect(observed.structuredContent?["inputReceipt"] == .bool(true))
+    }
 }
 
 private struct DesktopFixtureObserver: BoundAXScanning {
@@ -65,11 +106,19 @@ private var fixtureError: MCLError { .init(code: .staleRef, message: "Fixture re
 
 @MainActor private final class DesktopFixtureDriver: ObservationRegisteringDriver {
     let state: DesktopFixtureState
+    let expectedResponder: AXUIElement
     var registered: (String, NativeInputObservation)?
-    init(_ state: DesktopFixtureState) { self.state = state }
+    var listedWindows: [WindowDescriptor] = []
+    init(_ state: DesktopFixtureState, expectedResponder: AXUIElement = DesktopFixtureObserver.editor) {
+        self.state = state
+        self.expectedResponder = expectedResponder
+    }
+    func registerListedWindows(_ descriptors: [WindowDescriptor], context: SessionContext) throws {
+        listedWindows = descriptors
+    }
     func registerObservation(receipt: String, observation: NativeInputObservation, context: SessionContext) throws {
         guard observation.descriptor.generation == context.generation, observation.window == DesktopFixtureObserver.root,
-              observation.responder == DesktopFixtureObserver.editor else { throw fixtureError }
+              observation.responder == expectedResponder else { throw fixtureError }
         registered = (receipt, observation)
     }
     func sessionCheck(context: SessionContext) throws {}
@@ -94,7 +143,12 @@ private var fixtureError: MCLError { .init(code: .staleRef, message: "Fixture re
         return .satisfied(text)
     }
     func manageTarget(_ args: InputArguments, context: SessionContext) throws -> InputTarget { throw fixtureError }
-    func readManagement(_ args: InputArguments, context: SessionContext) throws -> JSONValue { throw fixtureError }
+    func readManagement(_ args: InputArguments, context: SessionContext) throws -> JSONValue {
+        if args["op"] == .string("app.list") {
+            return .array([.object(["app": .string("app_textedit"), "bundleId": .string("com.apple.TextEdit")])])
+        }
+        throw fixtureError
+    }
     func prepareManagement(_ args: InputArguments, target: InputTarget, context: SessionContext) throws -> PreparedInput { throw fixtureError }
     func signal(until: InputArguments, context: SessionContext) -> Bool? { nil }
 }

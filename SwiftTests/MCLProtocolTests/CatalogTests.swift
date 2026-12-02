@@ -66,8 +66,16 @@ import Testing
         Self.reject("act", act(.array([click, move]), grant: true))
         try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.list"), "app": .string("a")])
         for fields: Fields in [["op": .string("app.launch")], ["op": .string("window.list"), "space": .string("s")],
-            ["op": .string("window.focus"), "window": .string("w")], ["op": .string("clipboard.read"), "text": .string("v")],
+            ["op": .string("clipboard.read"), "text": .string("v")],
             ["op": .string("app.launch"), "app": .string("/Applications/X.app")]] { Self.reject("manage", fields) }
+        try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.focus"), "window": .string("w")])
+        try SchemaValidator.validate(name: "manage", arguments: ["op": .string("clipboard.write"), "text": .string("v")])
+        try SchemaValidator.validate(name: "manage", arguments: [
+            "op": .string("window.focus"), "window": .string("w"), "foregroundGrant": .string("opaque")
+        ])
+        try SchemaValidator.validate(name: "manage", arguments: [
+            "op": .string("clipboard.write"), "text": .string("v"), "foregroundGrant": .string("opaque")
+        ])
     }
 
     @Test func fillFormFieldLimitMatchesCatalogAndValidation() throws {

@@ -97,6 +97,27 @@ import Testing
         #expect(first(await fixture.act(args))?["reason"] == .string("busy"))
         #expect(fixture.driver.activations == 1)
     }
+
+    @Test func implicitForegroundSupportsBatchesAndStrictVeto() async throws {
+        let fixture = Fixture(tiers: [.controlledForeground], implicitForeground: true)
+        fixture.driver.tier = .controlledForeground
+        let result = await fixture.act(fixture.args(.array([fixture.press, fixture.press])))
+        #expect(result?["overallOutcome"] == .string("verified_effect"))
+        #expect(result?["steps"]?.arrayValue?.compactMap { $0["tier"]?.intValue } == [3, 3])
+
+        let denied = await fixture.act(fixture.args(fixture.press, id: "denied"), fixture.context(foreground: false))
+        #expect(first(denied)?["reason"] == .string("foreground_disallowed"))
+    }
+
+    @Test func implicitManageForegroundNeedsNoOutOfBandGrant() async throws {
+        let fixture = Fixture(implicitForeground: true)
+        let context = fixture.context(foreground: true, clipboard: true)
+        let result = await fixture.manage([
+            "op": .string("clipboard.write"), "text": .string("safe"), "requestID": .string("implicit-clip")
+        ], context)
+        #expect(result?["overallOutcome"] == .string("verified_effect"))
+        #expect(fixture.driver.managementWrites == 1)
+    }
     @Test func grantCannotChangeLanePayloadOrBypassWorkingAX() async throws {
         let fixture = Fixture()
         var args = fixture.args(fixture.press)

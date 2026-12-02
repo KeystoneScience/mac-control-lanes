@@ -101,6 +101,35 @@ extension MCLDesktopInputTests {
         #expect(throws: MCLError.self) { try next.fence.check() }
     }
 
+    @Test func implicitLeaseWaitsForBriefHumanActivityAndKeepsFence() async throws {
+        let time = MockTime()
+        let manager = ForegroundLeaseManager(
+            allowImplicitForeground: true,
+            probe: { time.sample },
+            sleep: { _ in
+                time.advance(0.1)
+                if time.now >= 1000.4 { time.human() }
+                await Task.yield()
+            })
+        time.advance(-19.8)
+        let context = SessionContext(clientID: "owner", laneID: "desktop", laneKind: .desktop)
+        let target = InputTarget(handle: "window", generation: 1, process: .init(pid: 5, startTimeMicros: 1, bundleID: "com.example.App"), windowID: 9)
+        let lease = try await manager.acquire(target, context: context, exclusive: true, digest: "edit", token: nil)
+        try lease.fence.check()
+        await manager.release(lease)
+        let disallowed = SessionContext(
+            clientID: context.clientID,
+            laneID: context.laneID,
+            laneKind: context.laneKind,
+            surface: context.surface,
+            allowForeground: false,
+            allowClipboard: context.allowClipboard,
+            generation: context.generation)
+        await #expect(throws: MCLError.self) {
+            try await manager.acquire(target, context: disallowed, exclusive: true, digest: "edit", token: nil)
+        }
+    }
+
     @Test func shortestVerifyDeadlineAllowsTwoSeparatedSamples() async {
         let fixture = Fixture()
         let time = fixture.time

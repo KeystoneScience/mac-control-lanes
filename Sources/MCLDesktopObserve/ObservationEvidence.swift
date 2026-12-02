@@ -112,7 +112,6 @@ public struct ObservationEvidence: Sendable {
         let matches = nodes.filter { $0.ref == ref }
         guard matches.count == 1, let node = matches.first else { throw staleEvidence() }
         guard !node.secure else { throw MCLError(code: .secureTextField, message: "Protected accessibility element.") }
-        guard surface != .menu else { throw MCLError(code: .windowTargetUnverified, message: "Application menus are not window-bound.") }
         let result: AXUIElement
         do { result = try lease.resolve(node) }
         catch is AXReadFailure { throw MCLError(code: .securityUnverified, message: "Cannot verify live accessibility ancestry and security state.") }

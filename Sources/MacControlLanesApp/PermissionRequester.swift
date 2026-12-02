@@ -3,7 +3,89 @@ import AppKit
 import CoreGraphics
 import Foundation
 import IOKit.hid
+import MCLContracts
 import ScreenCaptureKit
+
+struct TabGroupsExtensionStatus: Equatable, Sendable {
+    var loaded = 0
+    var profiles = 0
+
+    static func inspect(chromeRoot: URL) -> Self {
+        let manager = FileManager.default
+        let directories = (try? manager.contentsOfDirectory(at: chromeRoot, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
+        let localState = dictionary(at: chromeRoot.appendingPathComponent("Local State"))
+        let registry = (localState?["profile"] as? [String: Any])?["info_cache"] as? [String: Any]
+        var status = Self()
+        for directory in directories {
+            let name = directory.lastPathComponent
+            guard !["Guest Profile", "System Profile"].contains(name), registry?[name] != nil || registry == nil,
+                  type(at: directory) == .typeDirectory else { continue }
+            let files = ["Secure Preferences", "Preferences"].map { directory.appendingPathComponent($0) }
+            status.profiles += 1
+            let states = files.compactMap { file -> Bool? in
+                guard let extensions = dictionary(at: file)?["extensions"] as? [String: Any],
+                      let settings = extensions["settings"] as? [String: Any],
+                      let entry = settings[MCLConstants.tabGroupsExtensionID] as? [String: Any] else { return nil }
+                if let state = entry["state"], state as? Int != 1 { return false }
+                if let reasons = entry["disable_reasons"] {
+                    return (reasons as? [Any])?.isEmpty == true || reasons as? Int == 0
+                }
+                return true
+            }
+            if states.contains(true), !states.contains(false) { status.loaded += 1 }
+        }
+        return status
+    }
+
+    private static func dictionary(at file: URL) -> [String: Any]? {
+        guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize, size <= 32 * 1024 * 1024,
+              let data = try? Data(contentsOf: file) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private static func type(at url: URL) -> FileAttributeType? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
+    }
+
+    static func prepareFolder(home: URL, resources: URL?) throws -> URL {
+        let manager = FileManager.default
+        let names = ["background.js", "manifest.json"]
+        var folder = home
+        for component in [".local", "share", "mac-control-lanes", "tab-groups-extension"] {
+            folder.appendPathComponent(component, isDirectory: true)
+            if let existing = type(at: folder) {
+                guard existing == .typeDirectory else { throw CocoaError(.fileWriteInvalidFileName) }
+            } else {
+                try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            }
+        }
+        let missing = try names.filter { name in
+            guard let existing = type(at: folder.appendingPathComponent(name)) else { return true }
+            guard existing == .typeRegular else { throw CocoaError(.fileWriteInvalidFileName) }
+            return false
+        }
+        guard !missing.isEmpty else { return folder }
+        guard let source = resources?.appendingPathComponent("tab-groups-extension") else { throw CocoaError(.fileNoSuchFile) }
+        let staging = folder.appendingPathComponent(".setup-" + UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: staging) }
+        for name in names {
+            let bundled = source.appendingPathComponent(name), staged = staging.appendingPathComponent(name)
+            guard type(at: bundled) == .typeRegular else { throw CocoaError(.fileNoSuchFile) }
+            if missing.contains(name) {
+                try manager.copyItem(at: bundled, to: staged)
+                try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: staged.path)
+            } else if !manager.contentsEqual(atPath: bundled.path, andPath: folder.appendingPathComponent(name).path) {
+                throw CocoaError(.fileWriteFileExists)
+            }
+        }
+        for name in missing {
+            try manager.linkItem(at: staging.appendingPathComponent(name), to: folder.appendingPathComponent(name))
+        }
+        return folder
+    }
+}
 
 @MainActor
 final class PermissionRequester {
@@ -123,6 +205,29 @@ final class PermissionRequester {
 
     func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    func openChromeTabGroupsSetup() async -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser, resources = Bundle.main.resourceURL
+        let folder: URL
+        do {
+            folder = try await Task.detached(priority: .userInitiated) {
+                try TabGroupsExtensionStatus.prepareFolder(home: home, resources: resources)
+            }.value
+        } catch {
+            return "Couldn’t prepare the tab-groups-extension folder. Check that Mac Control Lanes is installed and that you can write to its data folder."
+        }
+        let workspace = NSWorkspace.shared
+        workspace.activateFileViewerSelecting([folder])
+        guard let chrome = workspace.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
+            return "The extension folder is highlighted in Finder. Install Google Chrome, then choose Set Up again."
+        }
+        do {
+            _ = try await workspace.open([URL(string: "chrome://extensions")!], withApplicationAt: chrome, configuration: .init())
+            return "In Chrome's Extensions tab, turn on Developer mode (top right), click Load unpacked, and pick the highlighted tab-groups-extension folder."
+        } catch {
+            return "In Chrome's Extensions tab, turn on Developer mode (top right), click Load unpacked, and pick the highlighted tab-groups-extension folder."
+        }
     }
 
     func relaunchApp() {

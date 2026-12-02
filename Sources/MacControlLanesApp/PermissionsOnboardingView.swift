@@ -8,6 +8,8 @@ final class PermissionsOnboardingModel: ObservableObject {
     @Published private(set) var localCLIPaired = false
     @Published private(set) var isRequesting = false
     @Published private(set) var screenRecordingChanged = false
+    @Published private(set) var tabGroups: TabGroupsExtensionStatus?
+    @Published private(set) var settingUpTabGroups = false
     @Published var showAdvanced = false
     @Published var feedback: String?
 
@@ -55,6 +57,22 @@ final class PermissionsOnboardingModel: ObservableObject {
         feedback = "MacControlLanes.app is highlighted in Finder — you can drag it right into any System Settings privacy list."
     }
 
+    func refreshTabGroups() async {
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Google/Chrome")
+        let status = await Task.detached(priority: .utility) { TabGroupsExtensionStatus.inspect(chromeRoot: root) }.value
+        if !Task.isCancelled { tabGroups = status }
+    }
+
+    func setUpTabGroups() {
+        guard !settingUpTabGroups else { return }
+        settingUpTabGroups = true
+        Task {
+            feedback = await PermissionRequester.shared.openChromeTabGroupsSetup()
+            await refreshTabGroups()
+            settingUpTabGroups = false
+        }
+    }
+
     func relaunch() {
         PermissionRequester.shared.relaunchApp()
     }
@@ -93,7 +111,7 @@ struct PermissionsOnboardingView: View {
             Divider()
             footer
         }
-        .frame(width: 560, height: 590)
+        .frame(width: 560, height: 620)
         .background(.regularMaterial)
     }
 
@@ -148,7 +166,7 @@ struct PermissionsOnboardingView: View {
 
     private var optionalSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Optional · Locked Screen Use")
+            Text("Optional")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
@@ -160,6 +178,28 @@ struct PermissionsOnboardingView: View {
                 tint: .orange,
                 description: "Detects if you touch your keyboard or mouse during Locked Use and relocks right away.",
                 prominent: false)
+
+            setupRow(title: "Chrome Colored Tab Groups", icon: "rectangle.stack.badge.plus", tint: .indigo,
+                     description: "Groups automated Chrome tabs into colored tabs so you can tell them apart from yours.") {
+                if let status = model.tabGroups {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        if status.loaded > 0 {
+                            Label("Loaded (\(status.loaded))", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.green)
+                                .help("Enabled in \(status.loaded) of \(status.profiles) Chrome profiles. This does not check the native connection.")
+                        }
+                        if status.loaded == 0 || status.loaded < status.profiles {
+                            Button(status.loaded == 0 ? "Set Up" : "Add More", action: model.setUpTabGroups)
+                                .buttonStyle(.bordered)
+                                .controlSize(status.loaded == 0 ? .regular : .small)
+                                .disabled(model.settingUpTabGroups)
+                        }
+                    }
+                } else {
+                    ProgressView().controlSize(.small).accessibilityLabel("Checking Chrome profiles")
+                }
+            }
         }
     }
 
@@ -173,14 +213,34 @@ struct PermissionsOnboardingView: View {
     {
         let status = model.permissions.status(for: permission)
         let isGranted = status == .granted
-        return HStack(alignment: .center, spacing: 14) {
+        return setupRow(title: permission.title, step: step, icon: isGranted ? "checkmark" : icon,
+                        tint: isGranted ? .green : tint, description: description, granted: isGranted) {
+            if isGranted {
+                Label("Allowed", systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.green)
+            } else if prominent {
+                Button("Allow") { model.request(permission) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isRequesting)
+            } else {
+                Button("Allow") { model.request(permission) }
+                    .buttonStyle(.bordered)
+                    .disabled(model.isRequesting)
+            }
+        }
+    }
+
+    private func setupRow(title: String, step: Int? = nil, icon: String, tint: Color, description: String,
+                          granted: Bool = false, @ViewBuilder action: () -> some View) -> some View {
+        HStack(alignment: .center, spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill((isGranted ? Color.green : tint).opacity(0.13))
+                    .fill(tint.opacity(0.13))
                     .frame(width: 38, height: 38)
-                Image(systemName: isGranted ? "checkmark" : icon)
+                Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isGranted ? .green : tint)
+                    .foregroundStyle(tint)
             }
 
             VStack(alignment: .leading, spacing: 3) {
@@ -193,7 +253,7 @@ struct PermissionsOnboardingView: View {
                             .padding(.vertical, 2)
                             .background(Color.secondary.opacity(0.12), in: Capsule())
                     }
-                    Text(permission.title)
+                    Text(title)
                         .font(.body.weight(.semibold))
                 }
                 Text(description)
@@ -203,28 +263,13 @@ struct PermissionsOnboardingView: View {
             }
 
             Spacer(minLength: 10)
-
-            if isGranted {
-                Label("Allowed", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.green)
-            } else if prominent {
-                Button("Allow") { model.request(permission) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-                    .disabled(model.isRequesting)
-            } else {
-                Button("Allow") { model.request(permission) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .disabled(model.isRequesting)
-            }
+            action()
         }
         .padding(14)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.68), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isGranted ? Color.green.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+                .strokeBorder(granted ? Color.green.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
         }
     }
 
@@ -371,12 +416,13 @@ struct PermissionsOnboardingView: View {
 final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
     private let model = PermissionsOnboardingModel()
     private var refreshTask: Task<Void, Never>?
+    private var tabGroupsTask: Task<Void, Never>?
 
     var windowIfLoaded: NSWindow? { window }
 
     init() {
         let panel = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 590),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false)
@@ -416,7 +462,15 @@ final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
         model.update(permissions: permissions, localCLIPaired: localCLIPaired)
     }
 
+    func setUpTabGroups() { model.setUpTabGroups() }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        tabGroupsTask?.cancel()
+        tabGroupsTask = Task { [model] in await model.refreshTabGroups() }
+    }
+
     func windowWillClose(_ notification: Notification) {
+        tabGroupsTask?.cancel()
         refreshTask?.cancel()
         refreshTask = nil
     }

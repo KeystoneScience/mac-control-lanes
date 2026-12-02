@@ -31,7 +31,8 @@ import MCLDesktopObserve
         let handler = context.laneKind == .desktop ? lockedSessionHandler : nil
         let session = Session(observer: DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions,
                                                                backend: makeBackend(), lockedSessionHandler: handler),
-                              driver: driver, input: DesktopInputService(driver: driver, router: router, ledger: journal))
+                              driver: driver, input: DesktopInputService(
+                                driver: driver, router: router, ledger: journal, allowImplicitForeground: true))
         sessions[key] = session
         return session
     }
@@ -71,6 +72,12 @@ import MCLDesktopObserve
         do {
             let app = arguments["app"]?.stringValue
             func bundle(for token: String) throws -> String {
+                if token.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil {
+                    return token
+                }
+                guard token.hasPrefix("app_") else {
+                    throw MCLError(code: .staleRef, message: "App token has no unique current process.")
+                }
                 let apps = try service.driver.readManagement(["op": .string("app.list")], context: context).arrayValue ?? []
                 guard let bundle = apps.first(where: { $0["app"] == .string(token) })?["bundleId"]?.stringValue,
                       apps.filter({ $0["bundleId"] == .string(bundle) }).count == 1 else {
@@ -80,12 +87,19 @@ import MCLDesktopObserve
             }
             let scope = try app.map(bundle(for:))
             let rows = try await service.observer.listWindows(appBundleID: scope)
-            guard try app.map(bundle(for:)) == scope else { throw MCLError(code: .staleRef, message: "App identity changed.") }
+            try service.driver.registerListedWindows(rows, context: context)
+            if let app, app.hasPrefix("app_"), try bundle(for: app) != scope {
+                throw MCLError(code: .staleRef, message: "App identity changed.")
+            }
             return .text("window.list", structured: .object(["result": .array(rows.map { row in
                 var fields: [String: JSONValue] = [
                     "window": .string(row.handle),
                     "bundleId": .string(row.process.bundleID),
                     "onScreen": .bool(row.isOnScreen),
+                    "minimized": .bool(row.isMinimized),
+                    "bounds": .array([row.bounds.x, row.bounds.y, row.bounds.width, row.bounds.height].map {
+                        .int(Int64($0.rounded()))
+                    }),
                 ]
                 if !row.title.isEmpty { fields["title"] = .string(row.title) }
                 if let app { fields["app"] = .string(app) }

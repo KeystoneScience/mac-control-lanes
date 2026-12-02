@@ -40,7 +40,7 @@ public struct InputImageGeometry: Sendable {
     let qualified: @MainActor (InputAction, DispatchTier) -> Bool
     let witness: @MainActor (InputAction) -> Bool
     let menuPaths: Set<[String]>
-    let complete: Bool
+    let complete: Bool, isMenu: Bool
 
     /// `fresh` independently checks the document/editor and geometry epochs, not the window title.
     /// `point` maps a verified current image point or element ref to global Quartz points.
@@ -48,6 +48,7 @@ public struct InputImageGeometry: Sendable {
         descriptor: WindowDescriptor, window: AXUIElement, responder: AXUIElement, elements: [String: AXUIElement],
         expires: ContinuousClock.Instant, complete: Bool, plainTextRefs: Set<String> = [],
         menuPaths: Set<[String]> = [], imageGeometry: InputImageGeometry? = nil,
+        isMenu: Bool = false,
         fresh: @escaping @MainActor () -> Bool, point: @escaping @MainActor (JSONValue) -> CGPoint? = { _ in nil },
         qualified: @escaping @MainActor (InputAction, DispatchTier) -> Bool,
         witness: @escaping @MainActor (InputAction) -> Bool = { _ in false }
@@ -60,6 +61,7 @@ public struct InputImageGeometry: Sendable {
         self.complete = complete
         self.plainTextRefs = plainTextRefs
         self.menuPaths = menuPaths
+        self.isMenu = isMenu
         self.fresh = fresh
         self.point = { token in
             if token.arrayValue != nil, let imageGeometry {
@@ -81,7 +83,7 @@ public struct InputImageGeometry: Sendable {
     let spaces: (any InputSpaceAdapter)?
     struct Window {
         let target: InputTarget
-        let ax: AXUIElement
+        var ax: AXUIElement?
     }
     var receipts: [InputScope: [String: NativeInputObservation]] = [:]
     var windows: [InputScope: [String: Window]] = [:]
@@ -111,12 +113,14 @@ public struct InputImageGeometry: Sendable {
 
     public init(
         router: any AppRouterProtocol, document: DocumentHook? = nil,
-        launchQualified: @escaping @MainActor (String) -> Bool = { _ in false }, spaces: (any InputSpaceAdapter)? = nil,
+        launchQualified: (@MainActor (String) -> Bool)? = nil, spaces: (any InputSpaceAdapter)? = nil,
         approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in false }
     ) {
         self.router = router
         self.document = document
-        self.launchQualified = launchQualified
+        self.launchQualified = launchQualified ?? { [router] bundle in
+            !router.isProtectedSurface(bundleID: bundle, role: nil, subrole: nil, windowTitle: nil)
+        }
         self.spaces = spaces ?? NativeSpaceInventory()
         self.approval = approval
     }
@@ -128,13 +132,28 @@ public struct InputImageGeometry: Sendable {
         let scope = InputScope(context)
         let desc = observation.descriptor
         guard !receipt.isEmpty, observation.expires > .now, receipts[scope]?[receipt] == nil,
-            Self.windowID(observation.window) == desc.windowID, identity(desc.process.pid) == desc.process
+            (observation.isMenu || Self.windowID(observation.window) == desc.windowID), identity(desc.process.pid) == desc.process
         else { throw failure(.staleRef) }
         let target = InputTarget(
             handle: desc.handle, generation: desc.generation, process: desc.process, windowID: desc.windowID)
         windows[scope, default: [:]][desc.handle] = Window(target: target, ax: observation.window)
         receipts[scope, default: [:]] = (receipts[scope] ?? [:]).filter { $0.value.expires > .now }
         receipts[scope, default: [:]][receipt] = observation
+    }
+
+    public func registerListedWindows(_ descriptors: [WindowDescriptor], context: SessionContext) throws {
+        try sessionCheck(context: context)
+        let scope = InputScope(context)
+        var axByID: [UInt32: AXUIElement] = [:]
+        for descriptor in descriptors {
+            guard identity(descriptor.process.pid) == descriptor.process else { throw failure(.staleRef) }
+            if axByID[descriptor.windowID] == nil, let ax = currentAXWindow(pid: descriptor.process.pid, windowID: descriptor.windowID) {
+                axByID[descriptor.windowID] = ax
+            }
+            let target = InputTarget(
+                handle: descriptor.handle, generation: descriptor.generation, process: descriptor.process, windowID: descriptor.windowID)
+            windows[scope, default: [:]][descriptor.handle] = Window(target: target, ax: axByID[descriptor.windowID])
+        }
     }
 
     public func sessionCheck(context: SessionContext) throws {
@@ -160,6 +179,12 @@ public struct InputImageGeometry: Sendable {
         guard start.tv_sec > 0, (0..<1_000_000).contains(start.tv_usec) else { return nil }
         return ProcessIdentity(
             pid: pid, startTimeMicros: UInt64(start.tv_sec) * 1_000_000 + UInt64(start.tv_usec), bundleID: bundle)
+    }
+
+    func currentAXWindow(pid: pid_t, windowID: UInt32) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        guard let raw = read(app, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        return raw.first { Self.windowID($0) == windowID }
     }
 
     typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<UInt32>) -> AXError
@@ -197,7 +222,7 @@ public struct InputImageGeometry: Sendable {
         return (names as? [String])?.contains(action) == true
     }
     func rows() throws -> [[String: Any]] {
-        guard let rows = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        guard let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         else { throw failure(.visibilityUnverified) }
         return rows
     }
@@ -241,7 +266,7 @@ public struct InputImageGeometry: Sendable {
         let scope = InputScope(context)
         guard let observed = receipts[scope]?[receipt], observed.expires > .now,
             let window = windows[scope]?[observed.descriptor.handle],
-            Self.matches(window.target, descriptor: observed.descriptor), CFEqual(window.ax, observed.window),
+            Self.matches(window.target, descriptor: observed.descriptor), (window.ax.map { CFEqual($0, observed.window) } ?? false),
             observed.fresh()
         else { throw failure(.staleRef) }
         return InputBinding(target: window.target, receipt: receipt, complete: observed.complete)
@@ -251,27 +276,41 @@ public struct InputImageGeometry: Sendable {
         guard AXIsProcessTrusted() else { throw failure(.permissionDenied) }
         guard rebound.target == binding.target, let observed = receipts[InputScope(context)]?[binding.receipt],
             let proc = binding.target.process,
-            identity(proc.pid) == proc, Self.windowID(observed.window) == binding.target.windowID
+            identity(proc.pid) == proc, observed.isMenu || Self.windowID(observed.window) == binding.target.windowID
         else { throw failure(.staleRef) }
-        try checkWindow(Window(target: binding.target, ax: observed.window), context: context)
-        guard let info = try row(binding.target), info[kCGWindowIsOnscreen as String] as? Bool == true,
-            read(observed.window, kAXMinimizedAttribute) as? Bool == false, !observed.descriptor.isShelved,
-            let box = bounds(info), box.width >= 50, box.height >= 50
-        else { throw failure(.windowShelved) }
+        if observed.isMenu {
+            guard action.intent == .menu else { throw failure(.notApplicable) }
+        } else {
+            try checkWindow(Window(target: binding.target, ax: observed.window), context: context)
+        }
+        guard let info = try row(binding.target), let box = bounds(info), box.width >= 50, box.height >= 50 else {
+            throw failure(.windowShelved)
+        }
+        let route = router.route(bundleID: proc.bundleID, intent: action.intent)
+        let foregroundCapable = route.preferredTiers.contains(.controlledForeground)
+        let strictBackgroundKeyboard = !context.allowForeground && action.intent == .type
+        if !foregroundCapable || strictBackgroundKeyboard {
+            guard info[kCGWindowIsOnscreen as String] as? Bool == true,
+                read(observed.window, kAXMinimizedAttribute) as? Bool == false, !observed.descriptor.isShelved
+            else { throw failure(.windowShelved) }
+        }
         let original = observed.descriptor.bounds
         guard box == CGRect(x: original.x, y: original.y, width: original.width, height: original.height) else {
             throw failure(.staleRef)
         }
         let app = AXUIElementCreateApplication(proc.pid)
-        guard let key = element(app, kAXFocusedWindowAttribute), CFEqual(key, observed.window) else {
-            throw failure(.wrongWindowFocused)
+        let key = element(app, kAXFocusedWindowAttribute)
+        let responder = element(app, kAXFocusedUIElementAttribute)
+        let requiresFocusedResponder = !context.allowForeground && action.intent == .type
+        if requiresFocusedResponder {
+            guard let key, CFEqual(key, observed.window) else { throw failure(.wrongWindowFocused) }
+            guard let responder, CFEqual(responder, observed.responder),
+                let owner = element(responder, kAXWindowAttribute), CFEqual(owner, key)
+            else { throw failure(.wrongElementFocused) }
         }
-        guard let responder = element(app, kAXFocusedUIElementAttribute), CFEqual(responder, observed.responder),
-            let owner = element(responder, kAXWindowAttribute), CFEqual(owner, key)
-        else { throw failure(.wrongElementFocused) }
-        let title = read(key, kAXTitleAttribute) as? String
-        try secureCheck(key, bundle: proc.bundleID, title: title)
-        try secureCheck(responder, bundle: proc.bundleID, title: title)
+        let title = read(key ?? observed.window, kAXTitleAttribute) as? String
+        try secureCheck(observed.window, bundle: proc.bundleID, title: title)
+        if let responder { try secureCheck(responder, bundle: proc.bundleID, title: title) }
         if let ref = action.ref {
             guard let node = observed.elements[ref] else { throw failure(.staleRef) }
             if action.intent == .menu {
@@ -280,23 +319,22 @@ public struct InputImageGeometry: Sendable {
                     observed.menuPaths.contains(action.fields["path"]?.arrayValue?.compactMap(\.stringValue) ?? [])
                 else { throw failure(.staleRef) }
             } else {
-                guard let nodeWindow = element(node, kAXWindowAttribute), CFEqual(nodeWindow, key) else {
+                guard let nodeWindow = element(node, kAXWindowAttribute), CFEqual(nodeWindow, observed.window) else {
                     throw failure(.windowTargetUnverified)
                 }
             }
             try secureCheck(node, bundle: proc.bundleID, title: title)
-            if action.intent == .type && !CFEqual(node, responder) { throw failure(.wrongElementFocused) }
+            if action.intent == .type && !context.allowForeground && !CFEqual(node, responder) {
+                throw failure(.wrongElementFocused)
+            }
         }
         for field in ["at", "from", "to"] where action.fields[field]?.arrayValue != nil {
             guard let token = action.fields[field], let point = observed.point(token), box.contains(point) else {
                 throw failure(.staleRef)
             }
-            try checkHit(point, observed: observed)
-        }
-        if proc.bundleID == "com.apple.Notes", [.type, .setValue, .selectText].contains(action.intent),
-            observed.descriptor.documentID?.isEmpty != false
-        {
-            throw failure(.windowTargetUnverified, "note identity unavailable")
+            if !context.allowForeground || NSWorkspace.shared.frontmostApplication?.processIdentifier == proc.pid {
+                try checkHit(point, observed: observed)
+            }
         }
     }
     public func approvedSensitiveAction(_ action: InputAction, binding: InputBinding, context: SessionContext) -> Bool {

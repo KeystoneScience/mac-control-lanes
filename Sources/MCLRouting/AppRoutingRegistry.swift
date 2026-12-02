@@ -113,7 +113,7 @@ private extension AppRoutingRegistry {
             selectText: [.accessibility], gesture: [.controlledForeground]
         )
         static let notes = TierPolicy(
-            type: [.accessibility], press: [.controlledForeground],
+            type: [.accessibility, .controlledForeground], press: [.controlledForeground],
             selectText: [.accessibility], gesture: [.controlledForeground]
         )
         static let browserPage = TierPolicy(

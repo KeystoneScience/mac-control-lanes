@@ -1,7 +1,7 @@
 import MCLContracts
 
 public enum CompactCatalog {
-    public static let instructions = "Lane-local handles only. Observe before acting. Inspect uncertain results; never replay. Foreground requires a human grant."
+    public static let instructions = "Background-first; foreground fallback is automatic when allowed. List windows, observe before acting, inspect uncertain results; never replay."
 
     public static func desktopTools() -> [MCPToolDefinition] { desktop }
     public static func browserTools() -> [MCPToolDefinition] { browser }

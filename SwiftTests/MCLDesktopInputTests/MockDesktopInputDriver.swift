@@ -128,16 +128,18 @@ final class MockTime: Sendable {
 @MainActor struct Fixture {
     let driver: MockDesktopInputDriver, time: MockTime, service: DesktopInputService, leases: ForegroundLeaseManager
     init(
-        bundle: String = "com.apple.Notes", tiers: [DispatchTier] = [.accessibility, .pidQuartz, .controlledForeground]
+        bundle: String = "com.apple.Notes", tiers: [DispatchTier] = [.accessibility, .pidQuartz, .controlledForeground],
+        implicitForeground: Bool = false
     ) {
         let driver = MockDesktopInputDriver(bundle: bundle)
         let time = MockTime()
-        let leases = ForegroundLeaseManager(probe: { time.sample })
+        let leases = ForegroundLeaseManager(allowImplicitForeground: implicitForeground, probe: { time.sample })
         self.driver = driver
         self.time = time
         self.leases = leases
         service = DesktopInputService(
-            driver: driver, router: MockRouter(tiers: tiers), ledger: RequestLedger(), leases: leases, clock: time.clock
+            driver: driver, router: MockRouter(tiers: tiers), ledger: RequestLedger(), leases: leases,
+            allowImplicitForeground: implicitForeground, clock: time.clock
         )
     }
     func context(foreground: Bool = true, clipboard: Bool = false, lane: String = "desktop") -> SessionContext {

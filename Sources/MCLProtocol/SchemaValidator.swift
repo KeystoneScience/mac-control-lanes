@@ -91,8 +91,8 @@ public enum SchemaValidator {
         try matrix(fields, rules: ["app.list": ("", ""), "app.launch": ("app", ""), "app.quit": ("app", ""),
             "window.list": ("", "app"), "window.geometry": ("window geometry", ""), "window.close": ("window", ""),
             "window.minimize": ("window", ""), "window.restore": ("window", ""), "window.zoom": ("window", ""),
-            "window.focus": ("window foregroundGrant", ""), "window.place": ("window space", ""), "space.list": ("", ""),
-            "clipboard.read": ("", ""), "clipboard.write": ("text foregroundGrant", "")], common: "op requestID")
+            "window.focus": ("window", "foregroundGrant"), "window.place": ("window space", ""), "space.list": ("", ""),
+            "clipboard.read": ("", ""), "clipboard.write": ("text", "foregroundGrant")], common: "op requestID")
         if fields["op"] == .string("app.launch"), fields["app"]?.stringValue?.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) == nil {
             throw invalid("app.launch needs an exact bundle identifier.")
         }

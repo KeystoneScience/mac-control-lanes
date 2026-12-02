@@ -17,7 +17,7 @@ public struct InputClock: Sendable {
 
 public actor DesktopInputService: DesktopInputProtocol {
     let driver: any DesktopInputDriverProtocol, router: any AppRouterProtocol, clock: InputClock
-    let ledger: RequestLedger, leases: ForegroundLeaseManager
+    let ledger: RequestLedger, leases: ForegroundLeaseManager, allowImplicitForeground: Bool
     struct EvidenceKey: Hashable {
         let scope: InputScope
         let window: String
@@ -36,12 +36,13 @@ public actor DesktopInputService: DesktopInputProtocol {
 
     public init(
         driver: any DesktopInputDriverProtocol, router: any AppRouterProtocol, ledger: RequestLedger,
-        leases: ForegroundLeaseManager = .shared, clock: InputClock = .init()
+        leases: ForegroundLeaseManager? = nil, allowImplicitForeground: Bool = false, clock: InputClock = .init()
     ) {
         self.driver = driver
         self.router = router
         self.ledger = ledger
-        self.leases = leases
+        self.leases = leases ?? ForegroundLeaseManager(allowImplicitForeground: allowImplicitForeground)
+        self.allowImplicitForeground = allowImplicitForeground
         self.clock = clock
     }
 
@@ -151,7 +152,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                     }
                     if selected == nil, route.preferredTiers.contains(.controlledForeground) {
                         guard context.allowForeground else { throw failure(.foregroundDisallowed) }
-                        guard token != nil, steps.count == 1 else { throw failure(.needsForeground) }
+                        if token != nil { guard steps.count == 1 else { throw failure(.invalidRequest) } }
                         if let old = lease {
                             await leases.release(old)
                             lease = nil
@@ -252,7 +253,7 @@ public actor DesktopInputService: DesktopInputProtocol {
             let exclusive = op == "window.focus" || op == "clipboard.write"
             if exclusive && !context.allowForeground { throw failure(.foregroundDisallowed) }
             let token = fields["foregroundGrant"] == nil ? nil : try fields.string("foregroundGrant")
-            if exclusive && token == nil { throw failure(.needsForeground) }
+            if exclusive && token == nil && !allowImplicitForeground { throw failure(.needsForeground) }
             let digest = try InputDigest.intent(tool: "manage", arguments: args)
             let key = try key(args, context: context, fallback: journalDigest(args, "manage", context))
             switch try await ledger.admit(key, digest: journalDigest(args, "manage", context)) {

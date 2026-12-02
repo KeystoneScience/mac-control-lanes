@@ -11,8 +11,12 @@ extension BoundAXScan {
             try captured.withLockUnchecked { state in
                 let (exact, elements) = state
                 let query = AXQuery(), tree = NativeAXTree(query: query, pid: window.process.pid)
-                guard surface != .menu, let result = elements[node.ref],
-                      try ExactAX.windows(window.process.pid, query: query)[window.windowID] == exact else { throw staleEvidence() }
+                guard let result = elements[node.ref] else { throw staleEvidence() }
+                if surface != .menu {
+                    guard try ExactAX.windows(window.process.pid, query: query)[window.windowID] == exact else {
+                        throw staleEvidence()
+                    }
+                }
                 var current = node
                 var visited = Set<String>()
                 while visited.insert(current.ref).inserted, let candidate = elements[current.ref] {
@@ -27,6 +31,13 @@ extension BoundAXScan {
                               CFEqual(raw, expected) else { throw staleEvidence() }
                         current = parent
                     } else {
+                        if surface == .menu {
+                            let app = AXUIElementCreateApplication(window.process.pid)
+                            guard let raw = try query.attributes(app, ["AXMenuBar"])[0],
+                                CFGetTypeID(raw) == AXUIElementGetTypeID(), CFEqual(raw, candidate)
+                            else { throw staleEvidence() }
+                            return result
+                        }
                         if result != exact {
                             guard let raw = try query.attributes(result, ["AXWindow"])[0], CFGetTypeID(raw) == AXUIElementGetTypeID(),
                                   CFEqual(raw, exact) else { throw staleEvidence() }

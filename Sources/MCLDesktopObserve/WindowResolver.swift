@@ -90,8 +90,7 @@ enum NativeWindows {
     }
 
     static func inventory(bundleID: String?, windowID: UInt32?, accessibility: Bool) throws -> [WindowDescriptor] {
-        let options: CGWindowListOption = windowID == nil ? [.excludeDesktopElements] : [.optionIncludingWindow, .excludeDesktopElements]
-        guard let list = CGWindowListCopyWindowInfo(options, windowID ?? kCGNullWindowID) as? [[String: Any]] else {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             throw MCLError(code: .windowTargetUnverified, message: "Window inventory is unavailable.")
         }
         let displays = displayBounds()
@@ -99,12 +98,20 @@ enum NativeWindows {
         var processes: [pid_t: ProcessIdentity] = [:]
         var windowsByPID: [pid_t: [UInt32: AXUIElement]] = [:]
         let query = AXQuery()
-        return list.compactMap { row in
+        let rows = list.compactMap { row -> WindowDescriptor? in
             guard let pid = row[kCGWindowOwnerPID as String] as? Int32, let id = row[kCGWindowNumber as String] as? UInt32, id != 0,
                   windowID == nil || windowID == id,
                   let rawBounds = row[kCGWindowBounds as String] as? [String: Any], let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
                   [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height].allSatisfy(\.isFinite),
                   !bounds.isEmpty, !bounds.isInfinite else { return nil }
+            if windowID == nil {
+                let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? (row[kCGWindowLayer as String] as? Int)
+                guard layer == 0 else { return nil }
+                if let alpha = row[kCGWindowAlpha as String] as? NSNumber, alpha.doubleValue <= 0 { return nil }
+                guard bounds.width >= 50, bounds.height >= 50,
+                    !(bounds.height <= 40 && (row[kCGWindowName as String] as? String ?? "").isEmpty)
+                else { return nil }
+            }
             if processes[pid] == nil {
                 guard let start = startTime(pid), let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return nil }
                 processes[pid] = ProcessIdentity(pid: pid, startTimeMicros: start, bundleID: bundle)
@@ -119,10 +126,19 @@ enum NativeWindows {
             let shelved = shelf(stage: stage, layer: row[kCGWindowLayer as String] as? Int, bounds: bounds, displays: displays ?? [], subrole: metadata?[2] as? String,
                                logicalSize: axSize(metadata?[3]), minimized: minimized)
             guard startTime(pid) == process.startTimeMicros else { return nil }
+            let title = row[kCGWindowName as String] as? String ?? ""
+            if windowID == nil, accessibility, !onScreen, title.isEmpty, !windowsByPID[pid, default: [:]].isEmpty, element == nil {
+                return nil
+            }
             let document = metadata?[0] as? String ?? (metadata?[0] as? URL)?.absoluteString
-            return WindowDescriptor(handle: "", windowID: id, process: process, title: row[kCGWindowName as String] as? String ?? "",
+            return WindowDescriptor(handle: "", windowID: id, process: process, title: title,
                                     bounds: RectValue(bounds), isMinimized: minimized, isOnScreen: onScreen, isShelved: shelved,
                                     documentID: document.flatMap { $0.isEmpty ? nil : $0 })
+        }
+        return rows.sorted {
+            let left = ($0.isOnScreen ? 0 : 1, $0.title.isEmpty ? 1 : 0, -($0.bounds.width * $0.bounds.height))
+            let right = ($1.isOnScreen ? 0 : 1, $1.title.isEmpty ? 1 : 0, -($1.bounds.width * $1.bounds.height))
+            return left < right
         }
     }
 

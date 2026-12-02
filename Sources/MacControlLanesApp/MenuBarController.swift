@@ -53,6 +53,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         for line in [sessions, gui, grants, vm] { line.isEnabled = false; advancedMenu.addItem(line) }
         advancedMenu.addItem(.separator())
         if runtime.lockedUse != nil { installLockedUseMenu(in: advancedMenu) }
+        _ = action(in: advancedMenu, "Chrome Tab Groups Setup…", #selector(setUpTabGroups), symbol: "rectangle.stack.badge.plus")
         pairCLI = action(in: advancedMenu, "Reconnect Local CLI (lanesctl)…", #selector(pairLocalCLI), symbol: "terminal")
         pair = action(in: advancedMenu, "Pair External Client…", #selector(pairClient), symbol: "person.badge.plus")
         revoke = action(in: advancedMenu, "Revoke All Paired Clients", #selector(revokeClients), symbol: "person.crop.circle.badge.xmark")
@@ -177,6 +178,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard ProcessInfo.processInfo.environment["MCL_STATE_DIR"] == nil else { return }
         guard !PermissionRequester.snapshot().requiredPermissionsGranted else { return }
         showPermissions()
+    }
+
+    @objc private func setUpTabGroups() {
+        showPermissions()
+        onboarding.setUpTabGroups()
     }
 
     @objc private func pairLocalCLI() {
