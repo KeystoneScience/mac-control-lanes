@@ -87,6 +87,7 @@ class CDPBrokerTest(unittest.TestCase):
         res = subprocess.run(
             [self.node, "-e", script],
             env=env,
+            cwd=str(ROOT),  # the scripts require('./src/...'); the updater runs tests from elsewhere
             capture_output=True,
             text=True,
             check=False,
