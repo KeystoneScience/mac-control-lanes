@@ -180,6 +180,8 @@ def _validate(cfg, strict):
     repo = cfg.get("repo", DEFAULT_REPO)
     if not isinstance(repo, str) or not REPO.fullmatch(repo):
         raise ValueError("repo must be in owner/name format")
+    if not isinstance(cfg.get("headless", True), bool):
+        raise ValueError("headless must be true or false")
     local_prefix = cfg.get("local_prefix", "")
     if not isinstance(local_prefix, str) or (local_prefix and not ID.fullmatch(local_prefix)):
         raise ValueError("local_prefix must be a lowercase identifier")
@@ -255,6 +257,11 @@ def _validate(cfg, strict):
     return cfg
 
 
+def headless_lane(cfg):
+    prefix = cfg.get("local_prefix", "")
+    return f"chrome-{prefix}-headless" if prefix else "chrome-headless"
+
+
 def lanes(cfg):
     result = {}
 
@@ -269,6 +276,8 @@ def lanes(cfg):
         add(chrome_lane(cfg, key, profile), "agent-chrome-mcp", key)
     for key in cfg.get("workers", {}):
         add(worker_lane(cfg, key), "agent-chrome-mcp", "--worker", key)
+    if cfg.get("headless", True) and headless_lane(cfg) not in result:
+        add(headless_lane(cfg), "agent-chrome-mcp", "--headless")
     for key, remote in cfg.get("remotes", {}).items():
         if remote.get("desktop", True):
             add(f"peekaboo-{key}", "agent-remote-mcp", key, "desktop")

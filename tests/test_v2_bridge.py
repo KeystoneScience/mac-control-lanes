@@ -87,6 +87,7 @@ class BridgeTests(unittest.TestCase):
             "custom-browser": (["chrome", "main"], "chrome-Profile-2.lock"),
             "chrome-studio-personal": (["chrome", "personal"], "chrome-Default.lock"),
             "studio-chrome-headless-batch": (["chrome", "--worker", "batch"], None),
+            "chrome-studio-headless": (["chrome", "--headless"], "chrome-headless.lock"),
             "peekaboo-travel": (["remote", "travel", "desktop"], None),
             "chrome-travel-main": (["remote", "travel", "chrome", "main"], None),
         }

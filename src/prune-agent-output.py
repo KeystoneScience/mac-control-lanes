@@ -99,6 +99,7 @@ def prune_browser_output(lane_name=None, root=None):
                 remaining.append((st.st_mtime, st.st_size, fp))
             except OSError:
                 pass
+        # Keep the per-lane directories: a lane may be starting while a background sweep runs.
         if dp != BROWSER_OUTPUT_ROOT_R and dp.parent != BROWSER_OUTPUT_ROOT_R:
             try:
                 if not any(dp.iterdir()):
@@ -200,15 +201,26 @@ def prune_peekaboo_observations():
             pass
 
 
+PRUNE_INTERVAL_SECONDS = 3600
+
+
 def sweep(mode):
-    if mode == "chrome":
-        prune_browser_output()
-        prune_empty_playwright_artifacts()
-    elif mode == "peekaboo":
-        prune_peekaboo_observations()
+    try:
+        if mode == "chrome":
+            prune_browser_output()
+            prune_empty_playwright_artifacts()
+        elif mode == "peekaboo":
+            prune_peekaboo_observations()
+    except Exception:
+        pass
 
 
 def throttled_prune(mode, *, background=True):
+    """Sweep at most once an hour per kind; lane starts never wait for it.
+
+    The stamp file's lock is handed to the background sweep, so concurrent lane starts skip
+    instead of piling up sweeps.
+    """
     if mode not in {"chrome", "peekaboo"}:
         return
     try:
@@ -220,7 +232,7 @@ def throttled_prune(mode, *, background=True):
                 return
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(fd)
-            if info.st_size and time.time() - info.st_mtime < 3600:
+            if info.st_size and time.time() - info.st_mtime < PRUNE_INTERVAL_SECONDS:
                 return
             if background:
                 subprocess.Popen([sys.executable, "-I", "-B", __file__, mode, "--scheduled"],
@@ -234,11 +246,14 @@ def throttled_prune(mode, *, background=True):
 
 
 if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    kind = sys.argv[1] if len(sys.argv) > 1 else ""
     if sys.argv[2:] == ["--scheduled"]:
-        sweep(mode)
-    elif mode == "chrome" and len(sys.argv) == 3:
-        prune_browser_output(sys.argv[2])
-        prune_empty_playwright_artifacts()
+        sweep(kind)
+    elif kind == "chrome" and len(sys.argv) == 3:  # one lane, now (manual use and tests)
+        try:
+            prune_browser_output(sys.argv[2])
+            prune_empty_playwright_artifacts()
+        except Exception:
+            pass
     else:
-        throttled_prune(mode, background=False)
+        throttled_prune(kind, background=False)

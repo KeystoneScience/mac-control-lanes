@@ -165,5 +165,80 @@ class FakeSocket extends EventEmitter {{
         self.assertEqual(data["attachedAfter"], [42])
 
 
+    def test_forced_detach_reconnects_on_next_call_without_duplicates(self):
+        script = f"""
+const {{ EventEmitter }} = require('events');
+const {{ ExtensionSession }} = require({json.dumps(str(JANITOR))});
+
+class FakeSocket extends EventEmitter {{
+  constructor() {{
+    super();
+    this.readyState = 1;
+    this.sent = [];
+  }}
+  send(data) {{
+    this.sent.push(JSON.parse(String(data)));
+  }}
+  close() {{ this.readyState = 3; this.emit('close'); }}
+}}
+
+(async () => {{
+  const sock = new FakeSocket();
+  const sess = new ExtensionSession(sock);
+  sess.idleDetachMs = 0;
+  let attachId = 100;
+  const announced = [];
+  let ownedByUs = new Set([42, 43, 44]);
+  // BrowserModel stand-in: an announced tab is attached through the extension.
+  sock.on('message', raw => {{
+    const m = JSON.parse(String(raw));
+    if (m.method !== 'chrome.tabs.onCreated') return;
+    const tabId = m.params[0].id;
+    announced.push(tabId);
+    const id = ++attachId;
+    sock.send(JSON.stringify({{ id, method: 'chrome.debugger.attach', params: [{{ tabId }}, '1.3'] }}));
+    const error = ownedByUs.has(tabId) ? undefined : `Tab ${{tabId}} is not owned by this client`;
+    setImmediate(() => sock.emit('message', JSON.stringify(error ? {{ id, error }} : {{ id, result: {{}} }})));
+  }});
+  for (const tabId of [42, 43, 44])
+    sock.emit('message', JSON.stringify({{ method: 'chrome.tabs.onCreated', params: [{{ id: tabId }}] }}));
+  await new Promise(r => setTimeout(r, 20));
+  announced.length = 0;
+
+  // 42: password-manager popup force-detaches it; 43: the user's explicit cancel; 44: released by the extension.
+  sock.emit('message', JSON.stringify({{ method: 'chrome.debugger.onDetach', params: [{{ tabId: 42 }}, 'target_closed'] }}));
+  sock.emit('message', JSON.stringify({{ method: 'chrome.debugger.onDetach', params: [{{ tabId: 43 }}, 'canceled_by_user'] }}));
+  ownedByUs.delete(44);
+  sock.emit('message', JSON.stringify({{ method: 'chrome.debugger.onDetach', params: [{{ tabId: 44 }}, 'target_closed'] }}));
+  const pendingAfterDetach = [...sess.idleDetached.keys()].sort();
+
+  const first = await sess.reattachAllIdle();
+  const announcedFirst = [...announced].sort();
+  const pendingAfterFirst = [...sess.idleDetached.keys()];
+
+  // A tab the extension already re-attached by itself is not announced again.
+  sock.emit('message', JSON.stringify({{ method: 'chrome.debugger.onDetach', params: [{{ tabId: 42 }}, 'target_closed'] }}));
+  sock.send(JSON.stringify({{ id: 7, method: 'chrome.debugger.attach', params: [{{ tabId: 42 }}, '1.3'] }}));
+  sock.emit('message', JSON.stringify({{ id: 7, result: {{}} }}));
+  announced.length = 0;
+  const second = await sess.reattachAllIdle();
+
+  console.log(JSON.stringify({{
+    pendingAfterDetach, first, announcedFirst, pendingAfterFirst,
+    second, announcedSecond: announced, attached: [...sess.attachedTabs].sort(),
+    closeCalls: sock.sent.filter(m => m.method === 'chrome.tabs.remove').length,
+  }}));
+}})();
+"""
+        data = self._run_node(script)
+        self.assertEqual(data["pendingAfterDetach"], [42, 44])  # never the user's explicit cancel
+        self.assertEqual(data["announcedFirst"], [42, 44])
+        self.assertEqual(data["first"], 1)
+        self.assertEqual(data["pendingAfterFirst"], [])  # released tab is dropped, not retried forever
+        self.assertEqual(data["second"], 0)
+        self.assertEqual(data["announcedSecond"], [])
+        self.assertEqual(data["attached"], [42])
+        self.assertEqual(data["closeCalls"], 0)
+
 if __name__ == "__main__":
     unittest.main()

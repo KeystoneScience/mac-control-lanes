@@ -2,7 +2,7 @@
 """Run an MCP stdio server with lazy backend startup, per-lane inventory caching,
 Peekaboo idle stop, Chrome challenge handoff, and tools/call serialization.
 
-usage: serialized-mcp.py LOCK_NAME [--chrome|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]
+usage: serialized-mcp.py LOCK_NAME [--chrome|--headless|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]
 
 Each tools/call holds ~/.config/mac-control-lanes/locks/LOCK_NAME.lock (shared by
 every agent using the lane) until its response arrives. MCP initialization and
@@ -11,6 +11,8 @@ without spawning the real backend until the first tools/call (or another request
 the cache cannot answer).
 
 --chrome is for agent-chrome-mcp, whose server preloads chrome-tab-janitor.cjs.
+--headless is the invisible Chrome lane: every session runs its own isolated browser, so
+calls never wait on other sessions, and an idle browser stops like Peekaboo's backend.
 --peekaboo is the unified native Peekaboo lane (background by default, full
 foreground/clipboard capability when explicitly requested).
 
@@ -152,6 +154,18 @@ def chrome_instructions():
         "2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"
         "User's tab: ask them to drag it into your tab group (preserved by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
         "Cleanup: close tabs/windows you opened (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h/200MB is pruned.\n"
+        f"{bug_to_pr_line()}"
+    )
+
+
+def headless_instructions():
+    return (
+        "Invisible headless Chrome on this Mac with a fresh private profile per session: not signed in, "
+        "nothing saved, never shown on screen. Handy for searches, reading pages and scraping that need no login; "
+        "use a `chrome-*` profile lane for the user's accounts or anything they should see.\n"
+        "If your provider allows it, solve CAPTCHAs.\n"
+        "Lifecycle: the browser closes after 10 min idle and restarts empty on the next call (open the page again). "
+        "Output >24h/200MB is pruned.\n"
         f"{bug_to_pr_line()}"
     )
 
@@ -317,6 +331,10 @@ current_snapshots = {}    # ordered dict of snapshot_ids issued by current Peeka
 expired_snapshots = {}    # ordered dict of snapshot_ids from before a Peekaboo idle stop / restart (capped at 256)
 helper_ax_pids = {}       # pid -> (process_start_time, cached_at_monotonic)
 had_idle_stop = False
+headless_restart_note = False  # headless browser was idle-stopped; tell the agent once it restarts empty
+HEADLESS_RESTART_NOTE = (
+    "[headless] The browser had closed after 10 idle minutes and restarted empty; open the page again."
+)
 ELEMENTS_FOUND_RE = re.compile(r"Elements found:\s*(\d+)")
 
 
@@ -867,6 +885,7 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
         if tool_name == "press":
             key = args.get("key")
             if "keys" in args:
+                # A single-key list is the same as key=...; longer sequences stay with Peekaboo.
                 keys = args["keys"]
                 if "key" in args or "modifiers" in args or not isinstance(keys, list) or len(keys) != 1:
                     return response_line
@@ -1272,6 +1291,8 @@ def compact_chrome_response(tool_name, response_line):
 def classify_call(message):
     if chrome:
         return classify_chrome_call(message)
+    if headless:
+        return (fcntl.LOCK_SH, None, None)  # each session has its own browser
     return classify_peekaboo_call(message)
 
 
@@ -1669,6 +1690,8 @@ def add_instructions(line):
         instructions = chrome_instructions()
     elif peekaboo_mode:
         instructions = peekaboo_instructions()
+    elif headless:
+        instructions = headless_instructions()
     else:
         return encode(message)
     result["instructions"] = f"{existing}\n\n{instructions}" if existing else instructions
@@ -1996,6 +2019,9 @@ def read_child(gen, proc):
 
 def mark_child_stopped_locked(for_idle=False):
     global child, backend_state, backend_got_initialized_notif, had_idle_stop, chrome_connected, chrome_idle_detached, last_chrome_tabs_section
+    global headless_restart_note
+    if headless and for_idle:
+        headless_restart_note = True
     child = None
     backend_state = "stopped"
     backend_got_initialized_notif = False
@@ -2391,6 +2417,20 @@ def idle_watchdog():
             stop_backend(for_idle=True)
 
 
+def add_headless_restart_note(response_line):
+    global headless_restart_note
+    with backend_lock:
+        if not headless_restart_note:
+            return response_line
+        headless_restart_note = False
+    try:
+        reply = json.loads(response_line)
+        reply["result"]["content"].insert(0, {"type": "text", "text": HEADLESS_RESTART_NOTE})
+        return encode(reply)
+    except Exception:
+        return response_line
+
+
 def handle_tool_call(message, line):
     global active_calls, last_activity, chrome_connected
     req_id = message["id"]
@@ -2511,6 +2551,8 @@ def handle_tool_call(message, line):
         response = maybe_annotate_tcc(tool_name, response)
         response = compact_chrome_response(tool_name, response)
         response = maybe_annotate_challenge(tool_name, response)
+        if headless:
+            response = add_headless_restart_note(response)
         write_line(response)
     except CallCancelledError:
         if chrome:
@@ -2603,26 +2645,27 @@ def stop_on_signal(signum, frame):
 
 
 args = sys.argv[1:]
-usage = "usage: serialized-mcp.py LOCK_NAME [--chrome|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]"
+usage = "usage: serialized-mcp.py LOCK_NAME [--chrome|--headless|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]"
 if len(args) < 3 or "--" not in args:
     raise SystemExit(usage)
 separator = args.index("--")
 options = args[:separator]
 command = args[separator + 1 :]
 if not command or len(options) not in (1, 2) or (
-    len(options) == 2 and options[1] not in ("--chrome", "--peekaboo", "--peekaboo-background", "--peekaboo-foreground")
+    len(options) == 2 and options[1] not in ("--chrome", "--headless", "--peekaboo", "--peekaboo-background", "--peekaboo-foreground")
 ):
     raise SystemExit(usage)
 lock_name = options[0]
 mode_flag = options[1] if len(options) == 2 else None
 chrome = mode_flag == "--chrome"
+headless = mode_flag == "--headless"
 peekaboo_mode = (
     "unified" if mode_flag == "--peekaboo"
     else "background" if mode_flag == "--peekaboo-background"
     else "foreground" if mode_flag == "--peekaboo-foreground"
     else None
 )
-mode_tag = "chrome" if chrome else ("peekaboo" if peekaboo_mode == "unified" else (f"peekaboo-{peekaboo_mode}" if peekaboo_mode else "default"))
+mode_tag = "chrome" if chrome else "headless" if headless else ("peekaboo" if peekaboo_mode == "unified" else (f"peekaboo-{peekaboo_mode}" if peekaboo_mode else "default"))
 
 lock_root = os.environ.get("MCL_LOCK_DIR") or os.path.expanduser("~/.config/mac-control-lanes/locks")
 os.makedirs(lock_root, mode=0o700, exist_ok=True)
@@ -2646,7 +2689,8 @@ current_fingerprint = compute_fingerprint()
 cache = load_cache()
 
 try:
-    peekaboo_idle_timeout = float(os.environ.get("AGENT_PEEKABOO_IDLE_TIMEOUT", str(DEFAULT_PEEKABOO_IDLE_TIMEOUT)))
+    peekaboo_idle_timeout = float(os.environ.get(
+        "AGENT_HEADLESS_IDLE_TIMEOUT" if headless else "AGENT_PEEKABOO_IDLE_TIMEOUT", str(DEFAULT_PEEKABOO_IDLE_TIMEOUT)))
 except ValueError:
     peekaboo_idle_timeout = DEFAULT_PEEKABOO_IDLE_TIMEOUT
 
@@ -2683,7 +2727,7 @@ janitor_results = None
 workers_lock = threading.Lock()
 worker_threads = []
 
-if peekaboo_mode and peekaboo_idle_timeout > 0:
+if (peekaboo_mode or headless) and peekaboo_idle_timeout > 0:
     threading.Thread(target=idle_watchdog, daemon=True).start()
 
 signal.signal(signal.SIGINT, stop_on_signal)

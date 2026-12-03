@@ -193,13 +193,18 @@ def install_engines(stage):
     version = hashlib.sha256(lock.read_bytes() + patch.read_bytes()).hexdigest()[:16]
     dest = DATA / ("engines-" + version)
     bundle_path = Path("node_modules/patchright-core/lib/coreBundle.js")
-    if not (dest / bundle_path).is_file():
+    if not (dest / bundle_path).is_file():  # missing, or damaged (files deleted): build it again
         work = stage / "engines"
         shutil.copytree(ROOT / "deps", work)
         subprocess.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=work, check=True)
-        bundle = work / bundle_path
-        subprocess.run([sys.executable, "-I", str(patch), str(bundle)], check=True)
-        _replace_tree(work, dest)
+        subprocess.run([sys.executable, "-I", str(patch), str(work / bundle_path)], check=True)
+        if dest.is_symlink():
+            raise ValueError(f"Refusing symlinked engines directory: {dest}")
+        damaged = stage / "engines-damaged"
+        if dest.exists():
+            dest.rename(damaged)
+        work.rename(dest)
+        shutil.rmtree(damaged, ignore_errors=True)
     else:
         bundle = stage / "coreBundle.js"
         shutil.copy2(dest / bundle_path, bundle)
@@ -473,10 +478,11 @@ def install_helper(
             runner=runner,
             sleep_fn=sleep_fn,
         )
+        # A restarted helper can report untrusted for a moment while macOS re-checks its existing grant.
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             st = get_status()
-            if st is not None:
+            if st is not None and (not rebuilt or st.get("trusted") in (True, 1)):
                 break
             sleep_fn(0.2)
 

@@ -27,10 +27,15 @@ def python(script):
 
 
 def run_pruner(mode):
-    importlib.import_module("prune-agent-output").throttled_prune(mode, background=True)
+    """Start an hourly background sweep of this setup's old output; never delays the lane."""
+    try:
+        importlib.import_module("prune-agent-output").throttled_prune(mode, background=True)
+    except Exception:
+        pass
 
 
-def _ensure_short_pw_sockets_dir(env):
+def ensure_short_sockets_dir(env):
+    """Patchright's socket paths overflow macOS's 104-byte limit under a long TMPDIR; use a short private dir."""
     if "PWTEST_SOCKETS_DIR" in env or len(env.get("TMPDIR", "")) <= 60:
         return
     directory = Path(f"/tmp/mcl-pw-{os.getuid()}")
@@ -39,6 +44,9 @@ def _ensure_short_pw_sockets_dir(env):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError(f"Unsafe Playwright sockets directory: {directory}")
     env["PWTEST_SOCKETS_DIR"] = str(directory)
+
+
+_ensure_short_pw_sockets_dir = ensure_short_sockets_dir
 
 
 def run(kind, args):
@@ -103,9 +111,30 @@ def run(kind, args):
                    "--output-dir", str(output), "--output-max-size", "209715200", "--sandbox"]
         env = {name: value for name, value in os.environ.items()
                if name in {"HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "TZ"} or name.startswith("LC_")}
-        _ensure_short_pw_sockets_dir(env)
+        ensure_short_sockets_dir(env)
         run_pruner("chrome")
         return os.execve(node, command, env)
+    elif kind == "chrome" and args == ["--headless"]:
+        # Invisible Chrome with a fresh in-memory profile per session: no logins, nothing saved.
+        env = os.environ
+        ensure_short_sockets_dir(env)
+        lock_name = "chrome-headless"
+        output_root = DATA / "browser-output"
+        output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output = output_root / lock_name
+        output.mkdir(mode=0o700, exist_ok=True)
+        run_pruner("chrome")
+        modules = DEPS / "node_modules"
+        if cfg.get("engine", "patchright") == "patchright":
+            entry, extra = modules / "patchright-core/lib/entry/mcp.js", ["--output-max-size", "209715200"]
+        else:
+            entry, extra = modules / "@playwright/mcp/cli.js", []
+        node = json.loads((DATA / "runtime.json").read_text())["node"]
+        command = python("serialized-mcp.py") + [
+            lock_name, "--headless", "--",
+            node, str(entry), "--browser", "chrome", "--headless", "--isolated",
+            "--caps", "vision,pdf,devtools", "--output-dir", str(output), *extra,
+        ]
     elif kind == "chrome" and len(args) == 1:
         profile = cfg["profiles"][args[0]]
         directory = profile["directory"]
@@ -114,7 +143,7 @@ def run(kind, args):
         env = os.environ
         engine = cfg.get("engine", "patchright")
         transport = cfg.get("chrome_transport", "auto") if engine == "patchright" else "extension"
-        _ensure_short_pw_sockets_dir(env)
+        ensure_short_sockets_dir(env)
         env.update(
             AGENT_CHROME_TRANSPORT=transport,
             AGENT_CHROME_PROFILE_DIR=directory,

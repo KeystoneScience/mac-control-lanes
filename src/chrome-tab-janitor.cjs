@@ -209,9 +209,17 @@ class ExtensionSession {
   async reattachAllIdle() {
     if (!this.isOpen() || this.idleDetached.size === 0)
       return 0;
-    const tabs = [...this.idleDetached.values()];
+    const tabs = [...this.idleDetached.values()].filter(tab => {
+      if (!this.attachedTabs.has(tab.id))
+        return true;
+      this.idleDetached.delete(tab.id);  // already reattached (e.g. by the extension's own re-announce)
+      this.failedAttachTabs.delete(tab.id);
+      return false;
+    });
     const waiters = tabs.map(tab => this._waitForAttach(tab.id).then(ok => ({ tab, ok })));
     for (const tab of tabs) {
+      if (this.pendingAttachTabs.has(tab.id))
+        continue;  // an attach is already in flight; just wait for it
       try {
         this.socket.emit('message', Buffer.from(JSON.stringify({
           method: 'chrome.tabs.onCreated',
@@ -226,8 +234,8 @@ class ExtensionSession {
         this.idleDetached.delete(tab.id);
         this.failedAttachTabs.delete(tab.id);
         reattached += 1;
-      } else {
-        // Keep failed/timed-out IDs in idleDetached and failedAttachTabs for retry.
+      } else if (this.knownTabs.has(tab.id)) {
+        // Keep failed/timed-out IDs in idleDetached and failedAttachTabs for retry (not released tabs).
         this.idleDetached.set(tab.id, tab);
         this.failedAttachTabs.add(tab.id);
       }
@@ -361,6 +369,13 @@ class ExtensionSession {
           this.failedAttachTabs.delete(tabId);
           this._notifyAttachResult(tabId, true);
           this.resetIdleTimer();
+        } else if (/not owned by this client/.test(JSON.stringify(message.error))) {
+          // The extension released the tab (e.g. the user dragged it out of the group): stop retrying.
+          this.attachedTabs.delete(tabId);
+          this.knownTabs.delete(tabId);
+          this.failedAttachTabs.delete(tabId);
+          this.idleDetached.delete(tabId);
+          this._notifyAttachResult(tabId, false);
         } else {
           this.attachedTabs.delete(tabId);
           this.failedAttachTabs.add(tabId);
@@ -470,10 +485,18 @@ class ExtensionSession {
         const source = params[0];
         const reason = params[1];
         if (source && source.tabId !== undefined && reason !== 'idle') {
+          const wasAttached = this.attachedTabs.has(source.tabId);
           this.attachedTabs.delete(source.tabId);
           this.pendingAttachTabs.delete(source.tabId);
           this.idleDetached.delete(source.tabId);
           this.failedAttachTabs.delete(source.tabId);
+          // Chrome force-detaches (target_closed) while another extension's frame, such as a
+          // password-manager popup, is in the tab. The tab stays open. The extension re-announces it
+          // once right away; if the popup is still up then, reconnect on the agent's next tool call.
+          if (reason === 'target_closed' && wasAttached && this.knownTabs.has(source.tabId)) {
+            this.idleDetached.set(source.tabId, { id: source.tabId });
+            notifyStatus({ idleDetached: true, forced: true });
+          }
         }
         break;
       }

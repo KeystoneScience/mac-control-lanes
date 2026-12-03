@@ -447,6 +447,90 @@ for line in sys.stdin:
         self.assertTrue(result["isError"])
         self.assertIn("Do not retry", result["content"][0]["text"])
 
+    def test_helper_client_lost_input_reply_is_unknown(self):
+        """Once click/type/key is sent, a lost or malformed reply must read as 'may have happened'."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as server:
+            sock = Path(temp) / "helper.sock"
+            server.bind(str(sock))
+            server.listen()
+
+            def serve():
+                for raw in (b"", b'{"ok":', b'{"ok":true}', b"[]\n"):
+                    conn, _ = server.accept()
+                    with conn:
+                        with conn.makefile("rb") as stream:
+                            stream.readline()
+                        conn.sendall(raw)
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            for op in ("click", "type", "key"):
+                self.assertEqual(helper_client._request({"op": op}, sock_path=sock),
+                                 {"ok": False, "error": "outcome_unknown", "lostReply": True})
+            self.assertIsNone(helper_client.status(sock))
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        # Nothing listening: the input never left, so this is a plain failure.
+        self.assertIsNone(helper_client.press_key(1, "a", sock_path=sock))
+
+    def test_lane_fallback_reports_unknown_outcome_and_single_key_lists(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_runtime_robustness import FakeHelperServer, RpcClient
+        temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        sock = Path(temp.name) / "helper.sock"
+
+        def handler(req):
+            if req.get("text") == "lost":
+                return {"ok": False, "error": "outcome_unknown", "lostReply": True}
+            return {"ok": True, "trusted": True}
+
+        helper = FakeHelperServer(sock, handler)
+        self.addCleanup(helper.close)
+        backend = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if 'id' not in req:\n"
+            "        continue\n"
+            "    if req.get('method') == 'tools/call':\n"
+            "        args = req['params'].get('arguments', {})\n"
+            "        result = {'isError': True, 'content': [{'type': 'text', 'text': 'refused before dispatch'}],\n"
+            "                  '_meta': args.get('_meta', {'mutation_dispatched': False, 'dispatch_state': 'none'})}\n"
+            "    elif req.get('method') == 'initialize':\n"
+            "        result = {'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'f', 'version': '1'}, 'capabilities': {'tools': {}}}\n"
+            "    else:\n"
+            "        result = {'tools': []}\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)\n"
+        )
+        client = RpcClient(
+            [sys.executable, "-I", str(SRC / "serialized-mcp.py"), "peekaboo-test", "--peekaboo", "--",
+             sys.executable, "-I", "-c", backend],
+            dict(os.environ, HOME=str(self.root), MCL_HELPER_SOCKET=str(sock), MCL_LOCK_DIR=str(self.root / "locks"),
+                 MCL_MCP_CACHE_DIR=str(self.root / "cache"), AGENT_CHALLENGE_NO_NOTIFY="1"),
+        )
+        self.addCleanup(client.close)
+        calls = iter(range(1, 100))
+
+        def call(tool, **args):
+            req_id = next(calls)
+            client.send({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                         "params": {"name": tool, "arguments": args}})
+            reply = client.wait_id(req_id)
+            self.assertIsNotNone(reply)
+            return reply["result"]
+
+        target = {"app_target": "PID:2147483646", "window_id": 10}
+        self.assertFalse(call("press", keys=["return"], **target).get("isError"))
+        for extra in ({"keys": ["a", "b"]}, {"keys": ["a"], "key": "b"},
+                      {"key": "a", "_meta": {"mutation_dispatched": True, "dispatch_state": "none"}}):
+            with self.subTest(extra=extra):
+                self.assertTrue(call("press", **target, **extra)["isError"])
+        self.assertEqual([req["chord"] for req in helper.requests if req["op"] == "key"], ["return"])
+        result = call("type", text="lost", **target)
+        self.assertTrue(result["isError"])
+        self.assertIn("Do not retry", result["content"][0]["text"])
+
     def test_install_helper_retries_bootstrap_and_kickstarts_on_rebuild(self):
         hdir = self._make_fake_helper_src()
         ddir = self.root / "data-retry"

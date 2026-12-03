@@ -3,6 +3,7 @@ chrome_transport = "auto" # auto: approved CDP if available, otherwise Playwrigh
 # "cdp" requires Patchright and never reads pairing tokens; "extension" never tries CDP.
 desktop = true # ./install.sh --browser-only sets this to false
 allow_foreground = true # background-first desktop; blocks unnecessary foreground on launch/observation, allows foreground when needed (false = strict background-only)
+# headless = false # removes the invisible chrome-headless lane (fresh private profile per session)
 # Chrome 144+ supports consent-based CDP; 157+ adds background opening, not a universal no-focus guarantee.
 # Optional colored CDP Tab Groups (no chrome.debugger): Load unpacked ~/.local/share/mac-control-lanes/tab-groups-extension.
 # Repository used for auto-updates and bug-to-PR hints.

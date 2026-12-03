@@ -5,23 +5,22 @@ import re
 import sys
 
 DETACHED_PAGE_MESSAGE = (
-    "- No page attached: Chrome detached chrome.debugger from this tab, usually because another "
-    "extension (such as iCloud Passwords, 1Password, or Bitwarden) injected an extension iframe. "
-    "The tab may still be open in Chrome. To prevent password-manager detaches permanently without "
-    "disabling extensions, enable chrome://inspect/#remote-debugging in Chrome so Mac Control Lanes "
-    "can use its persistent native CDP broker."
+    "- No page attached: Chrome disconnected the agent from this tab, usually because another extension "
+    "(such as a password manager) showed a popup in it. The tab is still open, and your next browser call "
+    "reconnects to it once the popup is gone. If it stays disconnected, close the popup (for example, press "
+    "Escape in that Chrome window with peekaboo) or navigate again. To prevent password-manager detaches "
+    "permanently, enable chrome://inspect/#remote-debugging in Chrome for native CDP."
 )
 
 
 def patch_response_source(source, bundle):
+    """Report a detached tab instead of crashing the response renderer.
+
+    Chrome detaches chrome.debugger from a tab when another extension's frame appears in it.
+    Playwright then drops the page, and the stock renderer crashes on renderTabMarkdown(undefined)
+    with "TypeError: Cannot read properties of undefined (reading 'url')".
+    """
     changed = False
-    # Chrome detaches chrome.debugger from a tab when another extension's frame
-    # appears in it (for example iCloud Passwords' autofill list on a login page
-    # with a saved password). If that happens while a tool runs, Playwright drops
-    # the page, the context has no tabs left and the stock response renderer
-    # crashes on renderTabMarkdown(undefined) with
-    # "TypeError: Cannot read properties of undefined (reading 'url')".
-    # Report the detached tab instead of crashing.
     page_orig = (
         '          if (tabHeaders.length !== 1)\n'
         '            addSection("Open tabs", renderTabsMarkdown(tabHeaders));\n'
@@ -39,18 +38,17 @@ def patch_response_source(source, bundle):
         source = source.replace(page_orig, page_new, 1)
         changed = True
 
-    message_anchor = "// packages/playwright-core/src/tools/backend/response.ts\n"
-    message_decl = message_anchor + "var DETACHED_PAGE_MESSAGE = " + json.dumps(DETACHED_PAGE_MESSAGE) + ";\n"
-    if message_decl not in source:
-        stale = re.compile(re.escape(message_anchor) + r'var DETACHED_PAGE_MESSAGE = "(?:[^"\\]|\\.)*";\n')
+    anchor = "// packages/playwright-core/src/tools/backend/response.ts\n"
+    declaration = anchor + "var DETACHED_PAGE_MESSAGE = " + json.dumps(DETACHED_PAGE_MESSAGE) + ";\n"
+    if declaration not in source:
+        stale = re.compile(re.escape(anchor) + r'var DETACHED_PAGE_MESSAGE = "(?:[^"\\]|\\.)*";\n')
         if stale.search(source):
-            source = stale.sub(lambda _: message_decl, source, count=1)
-        elif source.count(message_anchor) == 1:
-            source = source.replace(message_anchor, message_decl, 1)
+            source = stale.sub(lambda _: declaration, source, count=1)
+        elif source.count(anchor) == 1:
+            source = source.replace(anchor, declaration, 1)
         else:
             raise RuntimeError(f"unexpected Patchright response module layout in {bundle}")
         changed = True
-
     return source, changed
 
 
@@ -326,7 +324,6 @@ end run`;
             raise RuntimeError(f"unexpected Patchright createExtensionBrowser layout in {bundle}")
         source = source.replace(broker_orig, broker_new, 1)
         changed = True
-
     if changed:
         bundle.write_text(source)
     return changed

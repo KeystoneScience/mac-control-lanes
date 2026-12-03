@@ -7,7 +7,18 @@ import time
 import tomllib
 from pathlib import Path
 
-from settings import BIN, CONF, DEFAULT_REPO, HOME, atomic_write, chrome_lane, desktop_lane, worker_lane
+from settings import (
+    BIN,
+    CONF,
+    DEFAULT_REPO,
+    HOME,
+    atomic_write,
+    chrome_lane,
+    desktop_lane,
+    headless_lane,
+    lanes,
+    worker_lane,
+)
 
 BEGIN = "# BEGIN mac-control-lanes"
 END = "# END mac-control-lanes"
@@ -152,6 +163,8 @@ def describe_lanes(cfg):
     for key, worker in cfg.get("workers", {}).items():
         detail = " — ".join(filter(None, (worker.get("label", key), worker.get("use"))))
         lines.append(f"- `{worker_lane(cfg, key)}`: Headless Chrome worker (isolated profile, safe while locked): {detail}")
+    if lanes(cfg).get(headless_lane(cfg), {}).get("args") == ["--headless"]:
+        lines.append(f"- `{headless_lane(cfg)}`: invisible headless Chrome, fresh private profile per session (no logins), on this Mac")
     for key, remote in cfg.get("remotes", {}).items():
         rlabel = remote.get("label") or key
         if remote.get("desktop", True):

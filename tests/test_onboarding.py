@@ -122,7 +122,7 @@ class OnboardingTest(unittest.TestCase):
             step.assert_not_called()
         self.doctor.assert_not_called()
         planned = next(line.split(": ", 1)[1] for line in output.getvalue().splitlines() if "Servers:" in line)
-        expected = {"chrome-lab-work", "lab-chrome-headless-ci", "chrome-office-main"}
+        expected = {"chrome-lab-work", "lab-chrome-headless-ci", "chrome-lab-headless", "chrome-office-main"}
         self.assertEqual(set(planned.split(", ")), expected)
 
         with redirect_stdout(io.StringIO()):
@@ -153,7 +153,7 @@ class OnboardingTest(unittest.TestCase):
             self.assertEqual(install_mod.main(["--browser-only", "--skip-chrome-bootstrap"]), 0)
             self.assertEqual(install_mod.main([]), 0)
         self.assertFalse(settings.load(self.config)["desktop"])
-        expected = {"chrome-alex-home", "chrome-acme-work", "chrome-acme-work-2"}
+        expected = {"chrome-alex-home", "chrome-acme-work", "chrome-acme-work-2", "chrome-headless"}
         plans = [line.split(": ", 1)[1] for line in output.getvalue().splitlines() if "Servers:" in line]
         self.assertEqual([set(plan.split(", ")) for plan in plans], [expected] * 3)
         self.assertEqual(set(json.loads(self.json_client.read_bytes())["mcpServers"]), expected)

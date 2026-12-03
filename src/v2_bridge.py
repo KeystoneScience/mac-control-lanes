@@ -238,6 +238,8 @@ def plan_lane_command(lane_id, config, env):
     lock_name = None
     if kind == "desktop":
         lock_name = "peekaboo.lock"
+    elif kind == "chrome" and args == ["--headless"]:
+        lock_name = "chrome-headless.lock"
     elif kind == "chrome" and len(args) == 1:
         folder = config["profiles"][args[0]]["directory"]
         lock_name = "chrome-" + folder.replace(" ", "-") + ".lock"
