@@ -39,6 +39,16 @@ struct AgentCursorOverlayTests {
         #expect(AgentCursorView.borderWidth == 1.5)
         #expect(AgentCursorView.pointerCornerRadius > 0)
         #expect(AgentCursorPalette.hexValues.count == 8)
+
+        let bounds = AgentCursorView.pointerPath().bounds
+        // Pointer points top-left in flipped view coordinates: tip is at (minX, minY), body extends down-right.
+        #expect(abs(bounds.minX - AgentCursorView.pointerTip.x) < 1.0)
+        #expect(abs(bounds.minY - AgentCursorView.pointerTip.y) < 1.0)
+        #expect(bounds.width > 12 && bounds.height > 20)
+
+        let origin = AgentCursorPanel.frameOrigin(forAppKitPoint: CGPoint(x: 300, y: 500))
+        #expect(origin.x == 300 - AgentCursorView.pointerTip.x)
+        #expect(origin.y == 500 - (AgentCursorPanel.panelSize.height - AgentCursorView.pointerTip.y))
     }
 
     @MainActor

@@ -126,11 +126,11 @@ enum AgentCursorCoordinates {
 }
 
 final class AgentCursorView: NSView {
-    static let pointerTip = CGPoint(x: 9, y: 59)
-    static let pointerCornerRadius: CGFloat = 3
+    static let pointerTip = CGPoint(x: 14, y: 14)
+    static let pointerCornerRadius: CGFloat = 1.6
     static let borderWidth: CGFloat = 1.5
     static let badgeCornerRadius: CGFloat = 10
-    static let badgeHeight: CGFloat = 24
+    static let badgeHeight: CGFloat = 22
 
     private var color: NSColor = .systemBlue
     private var label = "Agent 1"
@@ -147,53 +147,107 @@ final class AgentCursorView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let arrow = pointerPath()
+        let arrow = Self.pointerPath()
+
+        // Outer crisp white halo + drop shadow (classic macOS pointer silhouette)
+        NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
-        shadow.shadowBlurRadius = 5
-        shadow.shadowOffset = NSSize(width: 1, height: 2)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.32)
+        shadow.shadowBlurRadius = 4.5
+        shadow.shadowOffset = NSSize(width: 0, height: -2)
         shadow.set()
-        color.withAlphaComponent(0.96).setFill()
+
+        arrow.lineJoinStyle = .round
+        arrow.lineCapStyle = .round
+        arrow.lineWidth = Self.borderWidth * 2
+        NSColor.white.setStroke()
+        arrow.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+
+        // Solid color fill on top of outer stroke so the white outline stays crisp and exact-width
+        color.setFill()
         arrow.fill()
-        NSShadow().set()
-        NSColor.white.withAlphaComponent(0.9).setStroke()
-        arrow.lineWidth = Self.borderWidth
+
+        // Subtle inner highlight along the leading edge
+        NSColor.white.withAlphaComponent(0.22).setStroke()
+        arrow.lineWidth = 0.6
         arrow.stroke()
 
+        // Compact rounded pill badge tucked neatly below-right of the pointer tail
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
             .foregroundColor: NSColor.white,
         ]
         let textSize = (label as NSString).size(withAttributes: attributes)
         let badgeRect = NSRect(
-            x: Self.pointerTip.x + 16,
-            y: Self.pointerTip.y + 4,
-            width: max(70, textSize.width + 18),
+            x: Self.pointerTip.x + 18,
+            y: Self.pointerTip.y + 20,
+            width: max(64, ceil(textSize.width) + 18),
             height: Self.badgeHeight)
         let badge = NSBezierPath(roundedRect: badgeRect, xRadius: Self.badgeCornerRadius, yRadius: Self.badgeCornerRadius)
-        color.withAlphaComponent(0.88).setFill()
+
+        NSGraphicsContext.saveGraphicsState()
+        let badgeShadow = NSShadow()
+        badgeShadow.shadowColor = NSColor.black.withAlphaComponent(0.24)
+        badgeShadow.shadowBlurRadius = 4
+        badgeShadow.shadowOffset = NSSize(width: 0, height: -1.5)
+        badgeShadow.set()
+        color.setFill()
         badge.fill()
-        NSColor.white.withAlphaComponent(0.48).setStroke()
-        badge.lineWidth = 0.75
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.white.withAlphaComponent(0.75).setStroke()
+        badge.lineWidth = 1.0
         badge.stroke()
+
         (label as NSString).draw(
-            at: NSPoint(x: badgeRect.minX + 9, y: badgeRect.minY + (badgeRect.height - textSize.height) / 2),
+            at: NSPoint(x: badgeRect.minX + 9, y: badgeRect.minY + (badgeRect.height - textSize.height) / 2 - 0.5),
             withAttributes: attributes)
     }
 
-    private func pointerPath() -> NSBezierPath {
+    /// Classic macOS pointer arrow pointing top-left at `pointerTip`, with subtly rounded corners.
+    static func pointerPath() -> NSBezierPath {
+        let s: CGFloat = 1.15
+        let ox = pointerTip.x
+        let oy = pointerTip.y
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * s, y: oy + y * s)
+        }
+        // Standard macOS arrow cursor vertices (clockwise from tip, flipped Y-down)
+        let vertices: [(point: CGPoint, radius: CGFloat)] = [
+            (pt(0.0, 0.0), 0.8),     // Tip (top-left hotspot)
+            (pt(13.2, 13.0), 1.6),   // Right wing tip
+            (pt(7.6, 13.2), 1.0),    // Inner right notch
+            (pt(10.6, 19.4), 1.4),   // Tail bottom-right
+            (pt(7.8, 20.7), 1.4),    // Tail bottom-left
+            (pt(4.8, 14.5), 1.0),    // Inner left notch
+            (pt(0.0, 18.6), 1.6),    // Left bottom wing
+        ]
+        return roundedPolygonPath(vertices)
+    }
+
+    private static func roundedPolygonPath(_ vertices: [(point: CGPoint, radius: CGFloat)]) -> NSBezierPath {
+        let count = vertices.count
+        guard count >= 3 else { return NSBezierPath() }
         let path = NSBezierPath()
-        path.move(to: Self.pointerTip)
-        path.curve(to: NSPoint(x: 15, y: 53), controlPoint1: NSPoint(x: 9.4, y: 58.8), controlPoint2: NSPoint(x: 11.8, y: 56.2))
-        path.line(to: NSPoint(x: 27, y: 42))
-        path.curve(to: NSPoint(x: 31, y: 42), controlPoint1: NSPoint(x: 28.5, y: 42), controlPoint2: NSPoint(x: 29.8, y: 42.1))
-        path.line(to: NSPoint(x: 39, y: 40))
-        path.curve(to: NSPoint(x: 42, y: 38), controlPoint1: NSPoint(x: 40.5, y: 39.7), controlPoint2: NSPoint(x: 41.2, y: 38.7))
-        path.curve(to: NSPoint(x: 40, y: 34), controlPoint1: NSPoint(x: 42.1, y: 37.1), controlPoint2: NSPoint(x: 41.5, y: 35.2))
-        path.line(to: NSPoint(x: 28, y: 25))
-        path.curve(to: NSPoint(x: 25, y: 26), controlPoint1: NSPoint(x: 27.1, y: 24.8), controlPoint2: NSPoint(x: 25.8, y: 25.2))
-        path.line(to: NSPoint(x: 18, y: 42))
-        path.curve(to: NSPoint(x: 15, y: 43), controlPoint1: NSPoint(x: 16.9, y: 42.3), controlPoint2: NSPoint(x: 15.8, y: 42.6))
+        for i in 0..<count {
+            let prev = vertices[(i - 1 + count) % count].point
+            let curr = vertices[i].point
+            let next = vertices[(i + 1) % count].point
+            let v1 = CGPoint(x: prev.x - curr.x, y: prev.y - curr.y)
+            let v2 = CGPoint(x: next.x - curr.x, y: next.y - curr.y)
+            let len1 = hypot(v1.x, v1.y)
+            let len2 = hypot(v2.x, v2.y)
+            let r = min(vertices[i].radius, len1 * 0.35, len2 * 0.35)
+            let start = CGPoint(x: curr.x + (v1.x / len1) * r, y: curr.y + (v1.y / len1) * r)
+            let end = CGPoint(x: curr.x + (v2.x / len2) * r, y: curr.y + (v2.y / len2) * r)
+            if i == 0 {
+                path.move(to: start)
+            } else {
+                path.line(to: start)
+            }
+            path.curve(to: end, controlPoint1: curr, controlPoint2: curr)
+        }
         path.close()
         return path
     }
@@ -202,35 +256,46 @@ final class AgentCursorView: NSView {
         wantsLayer = true
         let layer = rippleLayer ?? CAShapeLayer()
         rippleLayer = layer
-        layer.frame = bounds
-        layer.path = CGPath(ellipseIn: NSRect(x: Self.pointerTip.x - 8, y: Self.pointerTip.y - 8, width: 16, height: 16), transform: nil)
-        layer.fillColor = NSColor.clear.cgColor
-        layer.strokeColor = NSColor.white.withAlphaComponent(0.82).cgColor
-        layer.lineWidth = 2
+        let radius: CGFloat = 10
+        layer.bounds = CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)
+        layer.position = Self.pointerTip
+        layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        layer.path = CGPath(ellipseIn: layer.bounds, transform: nil)
+        layer.fillColor = color.withAlphaComponent(0.18).cgColor
+        layer.strokeColor = NSColor.white.withAlphaComponent(0.9).cgColor
+        layer.lineWidth = 1.75
+        layer.opacity = 0
         if layer.superlayer == nil { self.layer?.addSublayer(layer) }
 
         let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 0.45
-        scale.toValue = 2.15
+        scale.fromValue = 0.35
+        scale.toValue = 1.9
         let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.45
+        opacity.fromValue = 0.75
         opacity.toValue = 0
         let group = CAAnimationGroup()
         group.animations = [scale, opacity]
-        group.duration = 0.32
+        group.duration = 0.30
         group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.removeAnimation(forKey: "agentCursorRipple")
         layer.add(group, forKey: "agentCursorRipple")
     }
 }
 
 final class AgentCursorPanel: NSPanel, AgentCursorOverlayWindow {
-    private static let size = NSSize(width: 230, height: 92)
-    private static let tipOffset = NSPoint(x: AgentCursorView.pointerTip.x, y: AgentCursorView.pointerTip.y)
-    private let cursorView = AgentCursorView(frame: NSRect(origin: .zero, size: AgentCursorPanel.size))
+    static let panelSize = NSSize(width: 240, height: 68)
+    private let cursorView = AgentCursorView(frame: NSRect(origin: .zero, size: AgentCursorPanel.panelSize))
+
+    static func frameOrigin(forAppKitPoint appKitPoint: CGPoint) -> NSPoint {
+        // cursorView is flipped (origin top-left), while NSPanel frame origin is bottom-left in AppKit coords.
+        NSPoint(
+            x: appKitPoint.x - AgentCursorView.pointerTip.x,
+            y: appKitPoint.y - (panelSize.height - AgentCursorView.pointerTip.y))
+    }
 
     init() {
         super.init(
-            contentRect: NSRect(origin: .zero, size: Self.size),
+            contentRect: NSRect(origin: .zero, size: Self.panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: true)
@@ -249,7 +314,7 @@ final class AgentCursorPanel: NSPanel, AgentCursorOverlayWindow {
 
     func show(atQuartz point: CGPoint, primaryDisplayHeight: CGFloat, color: NSColor, label: String, ripple: Bool) {
         let appKitPoint = AgentCursorCoordinates.appKitPoint(fromQuartz: point, primaryDisplayHeight: primaryDisplayHeight)
-        let origin = NSPoint(x: appKitPoint.x - Self.tipOffset.x, y: appKitPoint.y - Self.tipOffset.y)
+        let origin = Self.frameOrigin(forAppKitPoint: appKitPoint)
         cursorView.update(color: color, label: label, ripple: ripple)
         if isVisible {
             NSAnimationContext.runAnimationGroup { context in
