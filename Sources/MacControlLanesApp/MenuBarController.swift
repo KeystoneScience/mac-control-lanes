@@ -131,20 +131,67 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func statusImage(paused: Bool, needsSetup: Bool) -> NSImage? {
-        guard let appIcon = NSApp.applicationIconImage?.copy() as? NSImage else {
-            return menuImage(symbol: paused ? "pause.circle.fill" : "cursorarrow.rays", description: "Mac Control Lanes")
-        }
+        Self.makeStatusImage(paused: paused, needsSetup: needsSetup)
+    }
+
+    static func makeStatusImage(paused: Bool, needsSetup: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        let result = NSImage(size: size)
-        result.lockFocus()
-        appIcon.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .sourceOver, fraction: paused ? 0.45 : 1.0)
-        if needsSetup && !paused {
-            NSColor.systemOrange.setFill()
-            NSBezierPath(ovalIn: NSRect(x: 12.5, y: 12.5, width: 5, height: 5)).fill()
+        let alpha: CGFloat = paused ? 0.42 : 1.0
+        let image = NSImage(size: size, flipped: true) { _ in
+            NSColor.black.withAlphaComponent(alpha).setFill()
+            Self.roundedPolygonPath([
+                (CGPoint(x: 2.0, y: 2.0), 0.55),
+                (CGPoint(x: 11.4, y: 11.2), 1.0),
+                (CGPoint(x: 7.4, y: 11.4), 0.65),
+                (CGPoint(x: 9.5, y: 15.6), 0.9),
+                (CGPoint(x: 7.5, y: 16.5), 0.9),
+                (CGPoint(x: 5.4, y: 12.3), 0.65),
+                (CGPoint(x: 2.0, y: 15.1), 1.0),
+            ]).fill()
+            Self.sparklePath(center: CGPoint(x: 13.4, y: 4.8), radius: 3.1).fill()
+            Self.sparklePath(center: CGPoint(x: 15.2, y: 9.8), radius: 1.75).fill()
+            if needsSetup && !paused {
+                NSBezierPath(ovalIn: NSRect(x: 13.4, y: 13.4, width: 3.2, height: 3.2)).fill()
+            }
+            return true
         }
-        result.unlockFocus()
-        result.isTemplate = false
-        return result
+        image.isTemplate = true
+        image.accessibilityDescription = "Mac Control Lanes"
+        return image
+    }
+
+    private static func roundedPolygonPath(_ vertices: [(point: CGPoint, radius: CGFloat)]) -> NSBezierPath {
+        let count = vertices.count
+        guard count >= 3 else { return NSBezierPath() }
+        let path = NSBezierPath()
+        for i in 0..<count {
+            let prev = vertices[(i - 1 + count) % count].point
+            let curr = vertices[i].point
+            let next = vertices[(i + 1) % count].point
+            let v1 = CGPoint(x: prev.x - curr.x, y: prev.y - curr.y)
+            let v2 = CGPoint(x: next.x - curr.x, y: next.y - curr.y)
+            let len1 = hypot(v1.x, v1.y)
+            let len2 = hypot(v2.x, v2.y)
+            let r = min(vertices[i].radius, len1 * 0.35, len2 * 0.35)
+            let start = CGPoint(x: curr.x + (v1.x / len1) * r, y: curr.y + (v1.y / len1) * r)
+            let end = CGPoint(x: curr.x + (v2.x / len2) * r, y: curr.y + (v2.y / len2) * r)
+            if i == 0 { path.move(to: start) } else { path.line(to: start) }
+            path.curve(to: end, controlPoint1: curr, controlPoint2: curr)
+        }
+        path.close()
+        return path
+    }
+
+    private static func sparklePath(center: CGPoint, radius r: CGFloat) -> NSBezierPath {
+        let path = NSBezierPath()
+        let cx = center.x, cy = center.y, c = r * 0.22
+        path.move(to: CGPoint(x: cx, y: cy - r))
+        path.curve(to: CGPoint(x: cx + r, y: cy), controlPoint1: CGPoint(x: cx + c, y: cy - c), controlPoint2: CGPoint(x: cx + c, y: cy - c))
+        path.curve(to: CGPoint(x: cx, y: cy + r), controlPoint1: CGPoint(x: cx + c, y: cy + c), controlPoint2: CGPoint(x: cx + c, y: cy + c))
+        path.curve(to: CGPoint(x: cx - r, y: cy), controlPoint1: CGPoint(x: cx - c, y: cy + c), controlPoint2: CGPoint(x: cx - c, y: cy + c))
+        path.curve(to: CGPoint(x: cx, y: cy - r), controlPoint1: CGPoint(x: cx - c, y: cy - c), controlPoint2: CGPoint(x: cx - c, y: cy - c))
+        path.close()
+        return path
     }
 
     func menuWillOpen(_ menu: NSMenu) { menuOpen = true; refreshLogin(); refreshLockedUse(); pollWhileVisible() }

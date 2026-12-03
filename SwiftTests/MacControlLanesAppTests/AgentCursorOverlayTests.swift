@@ -49,6 +49,11 @@ struct AgentCursorOverlayTests {
         let origin = AgentCursorPanel.frameOrigin(forAppKitPoint: CGPoint(x: 300, y: 500))
         #expect(origin.x == 300 - AgentCursorView.pointerTip.x)
         #expect(origin.y == 500 - (AgentCursorPanel.panelSize.height - AgentCursorView.pointerTip.y))
+
+        let menuIcon = MenuBarController.makeStatusImage(paused: false, needsSetup: false)
+        #expect(menuIcon.isTemplate)
+        #expect(menuIcon.size == NSSize(width: 18, height: 18))
+        #expect(MenuBarController.makeStatusImage(paused: true, needsSetup: true).isTemplate)
     }
 
     @MainActor
