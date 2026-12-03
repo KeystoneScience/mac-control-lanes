@@ -1,9 +1,11 @@
 """Paths and the per-Mac lane registry. No browser discovery or GUI access."""
 import os
 import re
+import stat
 import sys
 import tempfile
 import tomllib
+import unicodedata
 from pathlib import Path
 
 HOME = Path.home()
@@ -16,6 +18,10 @@ SRC = Path(__file__).resolve().parent
 BIN = DATA / "bin"
 TOKENS = CONF / "chrome-tokens"
 CHROME = HOME / "Library/Application Support/Google/Chrome"
+TAB_GROUP_EXT_ID = "pgphdhhfjbhnejoolakoajndccakmdbe"
+TAB_GROUP_EXT_DIR = DATA / "tab-groups-extension"
+TAB_GROUP_HOST_NAME = "com.mac_control_lanes.tab_groups"
+NATIVE_MESSAGING_DIR = CHROME / "NativeMessagingHosts"
 PEEK_VERSION = "4.9.10"
 PEEK = DATA / f"peekaboo-{PEEK_VERSION}"
 APP = PEEK / "Peekaboo.app"
@@ -36,6 +42,7 @@ PATH_KEYS = {
     "peekaboo_cli",
     "peekaboo_app",
     "tokens_dir",
+    "workers_dir",
     "locks_dir",
     "mcp_cache_dir",
     "remote_cache_dir",
@@ -53,6 +60,7 @@ def resolved_paths(cfg=None):
         "peekaboo_cli": PEEK / "peekaboo",
         "peekaboo_app": APP,
         "tokens_dir": TOKENS,
+        "workers_dir": DATA / "workers",
         "locks_dir": CONF / "locks",
         "mcp_cache_dir": CONF / "mcp-cache",
         "remote_cache_dir": HOME / ".cache/mac-control-lanes/remote-mcp",
@@ -75,6 +83,65 @@ def chrome_lane(cfg, key, profile):
         return custom
     prefix = cfg.get("local_prefix", "")
     return f"chrome-{prefix}-{key}" if prefix else f"chrome-{key}"
+
+
+def chrome_transport(cfg):
+    """Playwright Extension unless the config opts into Chrome's consent-based CDP ("auto" or "cdp")."""
+    if cfg.get("engine", "patchright") != "patchright":
+        return "extension"
+    return cfg.get("chrome_transport", "extension")
+
+
+def worker_lane(cfg, key):
+    prefix = cfg.get("local_prefix", "")
+    return (prefix + "-" if prefix else "") + f"chrome-headless-{key}"
+
+
+def worker_paths(cfg, key, *, create=False):
+    if not ID.fullmatch(key) or key not in cfg.get("workers", {}):
+        raise ValueError("Unknown headless worker")
+    if not DATA.is_absolute() or DATA.is_symlink():
+        raise ValueError(f"Unsafe data root: {DATA}")
+    root = DATA.resolve()
+    workers = resolved_paths(cfg)["workers_dir"]
+    if not workers.is_relative_to(DATA) or workers == DATA or ".." in workers.parts:
+        raise ValueError(f"Workers directory must be beneath {DATA}")
+    workers = root / workers.relative_to(DATA)
+    profile = workers / key / "profile"
+    output_root = root / "browser-output"
+    output = output_root / f"chrome-headless-{key}"
+
+    def folded(path):
+        return Path(unicodedata.normalize("NFD", str(path)).casefold())
+
+    chrome = folded(CHROME.resolve())
+    if folded(root).is_relative_to(chrome) or any(
+        chrome.is_relative_to(folded(path)) or folded(path).is_relative_to(chrome)
+        for path in (workers, output_root)
+    ):
+        raise ValueError("Worker path overlaps Chrome")
+    if folded(workers).is_relative_to(folded(output_root)):
+        raise ValueError("Worker profiles must not overlap pruned output")
+    dirs = [path for path in reversed(profile.parents) if path != root and path.is_relative_to(root)]
+    dirs.extend((profile, output_root, output))
+
+    def validate(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        mode = stat.S_IMODE(info.st_mode)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or (mode & 0o022 if path == root else mode != 0o700)):
+            raise ValueError(f"Unsafe worker directory (ownership, mode or symlink): {path}")
+
+    for path in (root, *dirs):
+        validate(path)
+    if create:
+        for path in (root, *dirs):
+            path.mkdir(mode=0o700, exist_ok=True, parents=path == root)
+            validate(path)
+    return profile, output
 
 
 def load(path=CONFIG, strict=True):
@@ -106,8 +173,17 @@ def _drop_invalid(cfg, table, check, strict):
 
 
 def _validate(cfg, strict):
-    if cfg.get("engine", "patchright") not in {"patchright", "playwright"}:
+    engine = cfg.get("engine", "patchright")
+    if engine not in ("patchright", "playwright"):
         raise ValueError("engine must be patchright or playwright")
+    transport = cfg.get("chrome_transport", "extension")
+    if transport not in ("auto", "cdp", "extension"):
+        raise ValueError("chrome_transport must be auto, cdp, or extension")
+    if transport == "cdp" and engine == "playwright":
+        raise ValueError("chrome_transport = 'cdp' requires engine = 'patchright'")
+    for key, default in (("desktop", True), ("allow_foreground", True)):
+        if not isinstance(cfg.get(key, default), bool):
+            raise ValueError(f"{key} must be true or false")
     repo = cfg.get("repo", DEFAULT_REPO)
     if not isinstance(repo, str) or not REPO.fullmatch(repo):
         raise ValueError("repo must be in owner/name format")
@@ -143,6 +219,22 @@ def _validate(cfg, strict):
             raise ValueError(f"{key}.lane must be a lowercase identifier")
 
     _drop_invalid(cfg, "profiles", check_profile, strict)
+
+    def check_worker(key, worker):
+        if not ID.fullmatch(key) or not isinstance(worker, dict):
+            raise ValueError("Use a lowercase worker ID and a [workers.<id>] table")
+        if worker.keys() - {"label", "use", "viewport"}:
+            raise ValueError("Only label, use and viewport can be set for a worker")
+        for field in ("label", "use"):
+            if not isinstance(worker.get(field, ""), str):
+                raise ValueError(f"{field} must be a string")
+        viewport = worker.get("viewport", "1440x900")
+        if not isinstance(viewport, str) or not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", viewport):
+            raise ValueError("viewport must be a positive WIDTHxHEIGHT")
+
+    if not isinstance(cfg.get("workers", {}), dict):
+        raise ValueError("workers must be a table")
+    _drop_invalid(cfg, "workers", check_worker, strict)
 
     def check_remote(key, remote):
         if not ID.fullmatch(key) or not HOST.fullmatch(remote["ssh_host"]):
@@ -185,9 +277,12 @@ def lanes(cfg):
             raise ValueError(f"Duplicate server name: {name}")
         result[name] = {"command": str(BIN / program), "args": list(args)}
 
-    add(desktop_lane(cfg), "agent-desktop-mcp")
+    if cfg.get("desktop", True):
+        add(desktop_lane(cfg), "agent-desktop-mcp")
     for key, profile in cfg.get("profiles", {}).items():
         add(chrome_lane(cfg, key, profile), "agent-chrome-mcp", key)
+    for key in cfg.get("workers", {}):
+        add(worker_lane(cfg, key), "agent-chrome-mcp", "--worker", key)
     if cfg.get("headless", True) and headless_lane(cfg) not in result:
         add(headless_lane(cfg), "agent-chrome-mcp", "--headless")
     for key, remote in cfg.get("remotes", {}).items():

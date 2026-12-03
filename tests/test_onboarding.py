@@ -8,7 +8,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,6 +68,164 @@ class OnboardingTest(unittest.TestCase):
         }
         local_state.write_text(json.dumps(fixture), encoding="utf-8")
         return local_state
+
+    def _sandbox_installer(self):
+        self.config = self.home / "config.toml"
+        self.json_client = self.home / "client.json"
+        self.codex_client = self.home / "codex.toml"
+        self.guidance = self.home / "GEMINI.md"
+        sync = install_mod.client_sync
+        targets = {self.json_client: "json", self.codex_client: "codex", self.guidance: "gemini_md"}
+        for module, key, value in (
+            (install_mod, "CONFIG", self.config), (install_mod, "DATA", self.home / "data"),
+            (sync, "CONF", self.home), (detect_profiles, "CHROME", self.home),
+            (sys, "stdin", io.StringIO()), (sys, "platform", "darwin"),
+        ):
+            self.enterContext(patch.object(module, key, value))
+        self.enterContext(patch.object(sync, "targets", return_value=targets))
+        self.enterContext(patch.object(install_mod.platform, "mac_ver", return_value=("15.0", (), "")))
+        self.enterContext(patch.object(install_mod.shutil, "which", return_value="/fake/node"))
+        self.enterContext(patch.object(subprocess, "check_output", return_value="20"))
+
+        def detect_only(name, filename):
+            self.assertEqual(filename, "detect-profiles.py", "foreground bootstrap must not be loaded")
+            return detect_profiles
+
+        self.enterContext(patch.object(install_mod, "_load_module", side_effect=detect_only))
+        self.steps = {key: self.enterContext(patch.object(install_mod, key)) for key in (
+            "install_peekaboo", "ensure_peekaboo_permissions", "install_helper", "ensure_helper_accessibility",
+            "install_engines", "stage_release", "write_runtime", "install_tab_group_extension_and_host", "install_launchd_agent",
+        )}
+        self.steps["install_helper"].return_value = {"installed": True, "trusted": True}
+        self.doctor = self.enterContext(patch.object(install_mod.doctor, "main", return_value=0))
+
+    def _assert_no_desktop_setup(self):
+        for key in ("install_peekaboo", "ensure_peekaboo_permissions", "install_helper", "ensure_helper_accessibility"):
+            self.steps[key].assert_not_called()
+
+    def test_browser_only_dry_run_and_install_preserve_existing_config(self):
+        self._sandbox_installer()
+        original = ('# desktop = true\n"desktop" = true # local only\nlocal_prefix = "lab"\n'
+                    '[profiles.work]\ndirectory = "Default"\n[workers.ci]\nuse = "QA"\n'
+                    '[remotes.office]\nssh_host = "office"\ndesktop = false\nprofiles = ["main"]\n')
+        self.config.write_text(original)
+        initial = install_mod.client_sync.render_json(b'{"mcpServers":{"mine":{"command":"mine"}}}',
+                                                      settings.lanes(settings.load(self.config)))
+        self.json_client.write_bytes(initial)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(install_mod.main(["--browser-only", "--dry-run", "--no-auto-update"]), 0)
+        self.assertEqual(self.config.read_text(), original)
+        self.assertEqual(self.json_client.read_bytes(), initial)
+        self.assertEqual(set(self.home.iterdir()), {self.config, self.json_client})
+        for step in self.steps.values():
+            step.assert_not_called()
+        self.doctor.assert_not_called()
+        planned = next(line.split(": ", 1)[1] for line in output.getvalue().splitlines() if "Servers:" in line)
+        expected = {"chrome-lab-work", "lab-chrome-headless-ci", "chrome-lab-headless", "chrome-office-main"}
+        self.assertEqual(set(planned.split(", ")), expected)
+
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(install_mod.main(["--browser-only", "--no-auto-update"]), 0)
+        self._assert_no_desktop_setup()
+        self.steps["install_launchd_agent"].assert_not_called()
+        self.doctor.assert_called_once_with()
+        self.assertEqual(self.config.read_text(), original.replace('"desktop" = true', '"desktop" = false'))
+        servers = json.loads(self.json_client.read_bytes())["mcpServers"]
+        self.assertEqual(servers.pop("mine"), {"command": "mine"})
+        self.assertEqual(set(servers), expected)
+        self.assertEqual(tomllib.loads(self.codex_client.read_text())["mcp_servers"], servers)
+        worker = servers["lab-chrome-headless-ci"]
+        self.assertEqual(set(worker), {"command", "args"})
+        self.assertEqual(worker["args"], ["--worker", "ci"])
+        instructions = self.guidance.read_text()
+        self.assertIn("`lab-chrome-headless-ci`: Headless Chrome worker", instructions)
+        self.assertIn("own background window behind the user's", instructions)
+        self.assertNotIn("`peekaboo-lab`", instructions)
+
+    def test_new_browser_only_config_matches_detected_profile_plan_and_stays_quiet(self):
+        self._sandbox_installer()
+        self._write_fake_local_state()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(install_mod.main(["--browser-only", "--dry-run"]), 0)
+            self.assertFalse(self.config.exists())
+            self.assertEqual(install_mod.main(["--browser-only", "--skip-chrome-bootstrap"]), 0)
+            self.assertEqual(install_mod.main([]), 0)
+        self.assertFalse(settings.load(self.config)["desktop"])
+        expected = {"chrome-alex-home", "chrome-acme-work", "chrome-acme-work-2", "chrome-headless"}
+        plans = [line.split(": ", 1)[1] for line in output.getvalue().splitlines() if "Servers:" in line]
+        self.assertEqual([set(plan.split(", ")) for plan in plans], [expected] * 3)
+        self.assertEqual(set(json.loads(self.json_client.read_bytes())["mcpServers"]), expected)
+        self._assert_no_desktop_setup()
+
+    def test_browser_only_excludes_peekaboo_only_before_writes(self):
+        self._sandbox_installer()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            install_mod.main(["--browser-only", "--peekaboo-only"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_tab_groups_stable_install_and_native_host_launch(self):
+        root = self.home / "checkout"
+        source = root / "extension/tab-groups"
+        source.mkdir(parents=True)
+        (source / "manifest.json").write_text('{"version":"1"}')
+        (source / "background.js").write_text("first")
+        (source / "obsolete.js").write_text("old")
+        data = self.home / "data"
+        installed = data / "tab-groups-extension"
+        hosts = self.home / "Chrome/NativeMessagingHosts"
+        config = self.home / "config"
+        config.mkdir()
+        (config / "config.toml").write_text('desktop = false\nchrome_transport = "auto"\n')
+        node = self.home / "node"
+        node.write_text('#!/bin/sh\nprintf "%s\\n" "$1" "$AGENT_CHROME_CORE_LIB" "$MCL_CONFIG_DIR"\n')
+        node.chmod(0o700)
+        with patch.multiple(install_mod, ROOT=root, CURRENT=ROOT, BIN=data / "bin", DATA=data, CONFIG=config / "config.toml",
+                            TAB_GROUP_EXT_DIR=installed, NATIVE_MESSAGING_DIR=hosts):
+            install_mod.write_runtime(str(node), settings.DEFAULT_REPO)
+            install_mod.install_tab_group_extension_and_host({"desktop": False})  # default transport: nothing written
+            self.assertFalse(installed.exists())
+            self.assertFalse(hosts.exists())
+            install_mod.install_tab_group_extension_and_host()
+            self.assertEqual((installed / "obsolete.js").read_text(), "old")
+            (source / "obsolete.js").unlink()
+            (source / "background.js").write_text("second")
+            install_mod.install_tab_group_extension_and_host()
+            self.assertFalse((installed / "obsolete.js").exists())
+            self.assertEqual((installed / "background.js").read_text(), "second")
+            host_name = settings.TAB_GROUP_HOST_NAME
+            manifest = hosts / (host_name + ".json")
+            origin = f"chrome-extension://{settings.TAB_GROUP_EXT_ID}/"
+            launcher = data / "bin/agent-tab-group-host"
+            self.assertEqual(manifest.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(json.loads(manifest.read_bytes()), {
+                "name": host_name, "description": "Mac Control Lanes native CDP tab-group bridge",
+                "path": str(launcher), "type": "stdio", "allowed_origins": [origin]})
+            env = dict(HOME=str(self.home))
+            for engine, args in (("playwright", []), ("patchright", [origin])):
+                core = data / f"deps/node_modules/{engine}-core/lib"
+                core.mkdir(parents=True)
+                result = subprocess.run([launcher, *args], env=env, check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout.splitlines(), [str(SRC / "tab-group-host.cjs"), str(core), str(config)])
+            self.assertNotEqual(subprocess.run([launcher, "chrome-extension://other/"], env=env, capture_output=True).returncode, 0)
+
+    def test_native_cdp_skips_bootstrap_without_disabling_desktop_and_propagates_doctor_failure(self):
+        self._sandbox_installer()
+        original = 'chrome_transport = "cdp"\n[profiles.work]\ndirectory = "Default"\n'
+        self.config.write_text(original)
+        self.doctor.return_value = 1
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            self.assertEqual(install_mod.main(["--no-auto-update"]), 1)
+        self.assertIn("skipped (native CDP)", output.getvalue())
+        self.assertIn("Doctor checks failed", errors.getvalue())
+        self.assertEqual(self.config.read_text(), original)
+        self.assertIn("peekaboo", json.loads(self.json_client.read_bytes())["mcpServers"])
+        self.steps["install_peekaboo"].assert_called_once()
+        self.steps["ensure_peekaboo_permissions"].assert_called_once()
+        self.steps["install_helper"].assert_called_once()
 
     def test_detect_profiles_parses_local_state_and_dry_run_is_read_only(self):
         local_state = self._write_fake_local_state()

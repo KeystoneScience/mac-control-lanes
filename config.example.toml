@@ -1,4 +1,6 @@
 engine = "patchright" # or "playwright"
+# chrome_transport = "auto" # opt-in Chrome 144+ CDP (asks Allow per connection); "cdp" = CDP only; default "extension"
+# desktop = false # browser-only (./install.sh --browser-only sets this)
 # headless = false # removes the invisible chrome-headless lane (fresh private profile per session)
 # Repository used for auto-updates and bug-to-PR hints.
 repo = "TheMakerOfWorlds/mac-control-lanes"
@@ -13,6 +15,12 @@ directory = "Default"
 label = "Main browser"
 use = "Everyday browsing"
 # account = "owner@example.org"
+
+# Isolated headless Chrome for use while the screen is locked. One worker ID per concurrent session.
+# [workers.batch]
+# label = "Batch browser"
+# use = "Unattended QA, no personal profile"
+# viewport = "1440x900"
 
 # Install on the second Mac first. Set up and verify a host alias in ~/.ssh/config.
 # Profile IDs below refer to [profiles] entries on THAT machine.

@@ -8,7 +8,8 @@ import sys
 import time
 from pathlib import Path
 
-from settings import CHROME, DATA, DEFAULT_REPO, DEPS, SRC, atomic_write, lanes, load, peekaboo_bridge_running, resolved_paths
+from settings import (CHROME, CONF, DATA, DEFAULT_REPO, DEPS, SRC, TAB_GROUP_EXT_ID, atomic_write,
+                      chrome_transport, lanes, load, peekaboo_bridge_running, resolved_paths, worker_paths)
 
 
 def current_extension_token(profile_dir):
@@ -45,15 +46,21 @@ def ensure_short_sockets_dir(env):
     env["PWTEST_SOCKETS_DIR"] = str(directory)
 
 
+_ensure_short_pw_sockets_dir = ensure_short_sockets_dir
+
+
 def run(kind, args):
     os.umask(0o077)
     cfg = load(strict=False)  # an invalid entry for another lane must not stop this one
     paths = resolved_paths(cfg)
     os.environ["MCL_REPO"] = cfg.get("repo", DEFAULT_REPO)
     os.environ["MCL_DATA_DIR"] = str(DATA)
+    os.environ["MCL_CONFIG_DIR"] = str(CONF)
     os.environ["MCL_LOCK_DIR"] = str(paths["locks_dir"])
     os.environ["MCL_MCP_CACHE_DIR"] = str(paths["mcp_cache_dir"])
     os.environ["MCL_REMOTE_CACHE_DIR"] = str(paths["remote_cache_dir"])
+    if kind in ("desktop", "desktop-backend") and not cfg.get("desktop", True):
+        raise ValueError("Desktop lane disabled in browser-only mode")
     if kind == "remote":
         remote = cfg["remotes"][args[0]]
         if list(args) not in [s["args"] for s in lanes(cfg).values()]:
@@ -66,10 +73,11 @@ def run(kind, args):
         command = python("ssh-mcp-client.py") + [remote["ssh_host"], remote_bin, *args[2:]]
     elif kind == "desktop" and not args:
         run_pruner("peekaboo")
+        mode_flag = "--peekaboo" if cfg.get("allow_foreground", True) else "--peekaboo-background"
         # The backend is started lazily (and again after each idle stop) through "desktop-backend",
         # so the bridge check below runs at every start, not once per client session.
         command = python("serialized-mcp.py") + [
-            "peekaboo", "--peekaboo", "--", *python("launch.py"), "desktop-backend",
+            "peekaboo", mode_flag, "--", *python("launch.py"), "desktop-backend",
         ]
     elif kind == "desktop-backend" and not args:
         socket = Path.home() / "Library/Application Support/Peekaboo/bridge.sock"
@@ -84,17 +92,37 @@ def run(kind, args):
             if peekaboo_bridge_running(paths["peekaboo_app"], socket):
                 time.sleep(1.5)  # the freshly started host accepts before it is ready to serve
         pin = ["--bridge-socket", str(socket)] if peekaboo_bridge_running(paths["peekaboo_app"], socket) else []
-        command = [
-            str(paths["peekaboo_cli"]), "mcp", *pin,
-            "--allow-foreground", "--allow-temporary-clipboard",
-        ]
+        command = [str(paths["peekaboo_cli"]), "mcp", *pin]
+        if cfg.get("allow_foreground", True):
+            command.extend(["--allow-foreground", "--allow-temporary-clipboard"])
+    elif kind == "tab-group-host" and list(args) in ([], [f"chrome-extension://{TAB_GROUP_EXT_ID}/"]):
+        modules = DEPS / "node_modules"
+        core = modules / "patchright-core/lib"
+        os.environ["AGENT_CHROME_CORE_LIB"] = str(core if core.is_dir() else modules / "playwright-core/lib")
+        node = json.loads((DATA / "runtime.json").read_text())["node"]
+        command = [node, str(SRC / "tab-group-host.cjs")]
+    elif kind == "chrome" and len(args) == 2 and args[0] == "--worker":
+        key = args[1]
+        profile, output = worker_paths(cfg, key, create=True)
+        node = json.loads((DATA / "runtime.json").read_text())["node"]
+        command = [node, str(DEPS / "node_modules/patchright-core/lib/entry/mcp.js"),
+                   "--browser", "chrome", "--headless", "--user-data-dir", str(profile),
+                   "--viewport-size", cfg["workers"][key].get("viewport", "1440x900"),
+                   "--output-dir", str(output), "--output-max-size", "209715200", "--sandbox"]
+        env = {name: value for name, value in os.environ.items()
+               if name in {"HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "TZ"} or name.startswith("LC_")}
+        ensure_short_sockets_dir(env)
+        run_pruner("chrome")
+        return os.execve(node, command, env)
     elif kind == "chrome" and args == ["--headless"]:
         # Invisible Chrome with a fresh in-memory profile per session: no logins, nothing saved.
         env = os.environ
         ensure_short_sockets_dir(env)
         lock_name = "chrome-headless"
-        output = DATA / "browser-output" / lock_name
-        output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output_root = DATA / "browser-output"
+        output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output = output_root / lock_name
+        output.mkdir(mode=0o700, exist_ok=True)
         run_pruner("chrome")
         modules = DEPS / "node_modules"
         if cfg.get("engine", "patchright") == "patchright":
@@ -113,8 +141,11 @@ def run(kind, args):
         if not (CHROME / directory).is_dir():
             raise ValueError(f"Chrome profile directory does not exist: {directory}")
         env = os.environ
+        engine = cfg.get("engine", "patchright")
+        transport = chrome_transport(cfg)
         ensure_short_sockets_dir(env)
         env.update(
+            AGENT_CHROME_TRANSPORT=transport,
             AGENT_CHROME_PROFILE_DIR=directory,
             AGENT_CHROME_PROFILE_LABEL=profile.get("label", args[0]),
             AGENT_CHROME_PROFILE_ACCOUNT=profile.get("account", ""),
@@ -123,12 +154,12 @@ def run(kind, args):
         env.pop("PLAYWRIGHT_MCP_EXTENSION_TOKEN", None)
         token = paths["tokens_dir"] / directory
         saved = None
-        if token.exists():
+        if transport != "cdp" and token.exists():
             st = token.lstat()
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
                 raise ValueError("Pairing token must be an owned regular file with mode 0600")
             saved = token.read_text().strip()
-        live = current_extension_token(CHROME / directory)
+        live = current_extension_token(CHROME / directory) if transport != "cdp" else None
         if live and live != saved:
             # Extension installed after setup, or its token was rotated: pair automatically.
             try:
@@ -139,11 +170,13 @@ def run(kind, args):
         if saved:
             env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = saved
         lock_name = "chrome-" + directory.replace(" ", "-")
-        output = DATA / "browser-output" / lock_name
-        output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output_root = DATA / "browser-output"
+        output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output = output_root / lock_name
+        output.mkdir(mode=0o700, exist_ok=True)
         run_pruner("chrome")
         modules = DEPS / "node_modules"
-        if cfg.get("engine", "patchright") == "patchright":
+        if engine == "patchright":
             core = modules / "patchright-core/lib"
             entry = core / "entry/mcp.js"
             extra = ["--output-max-size", "209715200"]
@@ -154,6 +187,7 @@ def run(kind, args):
             extra = ["--background"]
         env["AGENT_CHROME_CORE_LIB"] = str(core)
         node = json.loads((DATA / "runtime.json").read_text())["node"]
+        env["AGENT_CHROME_NODE"] = node
         command = python("serialized-mcp.py") + [
             lock_name, "--chrome", "--",
             node, "--require", str(SRC / "chrome-tab-janitor.cjs"), str(entry),

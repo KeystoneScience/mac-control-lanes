@@ -97,7 +97,11 @@ class DetachedPageResponsePatchTest(unittest.TestCase):
         self.patcher.patch_bundle(copy)
         # Second call must be a clean no-op (idempotent).
         self.assertFalse(self.patcher.patch_bundle(copy))
-        self.assertIn("DETACHED_PAGE_MESSAGE", copy.read_text())
+        text = copy.read_text()
+        self.assertIn("globalThis.__mclCreateBrowser", text)
+        self.assertIn("DETACHED_PAGE_MESSAGE", text)
+        self.assertIn('process.env.PWTEST_EXTENSION_NEW_WINDOW !== "false"', text)
+        self.assertNotIn('args.push("--new-window", "--open-in-background")', text)
 
 
 if __name__ == "__main__":

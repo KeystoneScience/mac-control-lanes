@@ -193,6 +193,9 @@ sync_helper() {
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import install
+from settings import CONFIG, load
+if CONFIG.is_file() and not load().get("desktop", True):
+    sys.exit(0)
 res = install.install_helper()
 print(json.dumps(res))
 ' "$CURRENT_LINK/src" 2>>"$LOG_FILE"); then
@@ -224,7 +227,10 @@ if settings.DEPS.exists():
     with tempfile.TemporaryDirectory(dir=settings.DATA) as temp:
         install.install_engines(pathlib.Path(temp))
 install.write_runtime(json.loads(runtime.read_text())["node"], cfg.get("repo", settings.DEFAULT_REPO))
-install.keep_peekaboo_running(settings.resolved_paths(cfg))
+if hasattr(install, "install_tab_group_extension_and_host"):
+    install.install_tab_group_extension_and_host(cfg)
+if cfg.get("desktop", True):
+    install.keep_peekaboo_running(settings.resolved_paths(cfg))
 client_sync.apply(client_sync.plan(cfg, settings.lanes(cfg)))
 ' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE"
 }

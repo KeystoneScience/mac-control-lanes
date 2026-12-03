@@ -7,7 +7,18 @@ import time
 import tomllib
 from pathlib import Path
 
-from settings import BIN, CONF, DEFAULT_REPO, HOME, atomic_write, chrome_lane, desktop_lane, headless_lane, lanes
+from settings import (
+    BIN,
+    CONF,
+    DEFAULT_REPO,
+    HOME,
+    atomic_write,
+    chrome_lane,
+    desktop_lane,
+    headless_lane,
+    lanes,
+    worker_lane,
+)
 
 BEGIN = "# BEGIN mac-control-lanes"
 END = "# END mac-control-lanes"
@@ -139,15 +150,19 @@ def _toml_value(value):
 
 
 def describe_lanes(cfg):
-    lines = [
-        f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac (background by default; `foreground: true` when needed)"
-    ]
+    lines = []
+    if cfg.get("desktop", True):
+        mode = "background by default; `foreground: true` when needed" if cfg.get("allow_foreground", True) else "background only"
+        lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac ({mode})")
     for key, profile in cfg.get("profiles", {}).items():
         lane_name = chrome_lane(cfg, key, profile)
         label = profile.get("label") or key
         hint = profile["summary"] if "summary" in profile else profile.get("use", "")
         detail = f" ({hint})" if hint else ""
         lines.append(f"- `{lane_name}`: Chrome, {label}{detail}, {profile['directory']} on this Mac")
+    for key, worker in cfg.get("workers", {}).items():
+        detail = " — ".join(filter(None, (worker.get("label", key), worker.get("use"))))
+        lines.append(f"- `{worker_lane(cfg, key)}`: Headless Chrome worker (isolated saved profile, works while the screen is locked): {detail}")
     if lanes(cfg).get(headless_lane(cfg), {}).get("args") == ["--headless"]:
         lines.append(f"- `{headless_lane(cfg)}`: invisible headless Chrome, fresh private profile per session (no logins), on this Mac")
     for key, remote in cfg.get("remotes", {}).items():

@@ -1,5 +1,6 @@
 """Provision checked releases and merge user-scope MCP registrations (Peekaboo-first)."""
 import argparse
+import filecmp
 import fcntl
 import hashlib
 import importlib.util
@@ -7,6 +8,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -34,10 +36,15 @@ from settings import (
     HOME,
     LAUNCHD_LABEL,
     LAUNCHD_PLIST,
+    NATIVE_MESSAGING_DIR,
     PEEK,
     PEEK_VERSION,
     RELEASES,
+    TAB_GROUP_EXT_DIR,
+    TAB_GROUP_EXT_ID,
+    TAB_GROUP_HOST_NAME,
     atomic_write,
+    chrome_transport,
     lanes,
     load,
     resolved_paths,
@@ -52,6 +59,7 @@ ASSETS = {
 }
 RELEASE_ITEMS = (
     "src",
+    "extension",
     "deps",
     "helper",
     "tests",
@@ -198,6 +206,12 @@ def install_engines(stage):
             dest.rename(damaged)
         work.rename(dest)
         shutil.rmtree(damaged, ignore_errors=True)
+    else:
+        bundle = stage / "coreBundle.js"
+        shutil.copy2(dest / bundle_path, bundle)
+        subprocess.run([sys.executable, "-I", str(patch), str(bundle)], check=True)
+        if not filecmp.cmp(bundle, dest / bundle_path, shallow=False):
+            os.replace(bundle, dest / bundle_path)
     if DEPS.is_symlink() and DEPS.resolve() == dest:
         return
     previous = DEPS.resolve() if DEPS.is_symlink() else None
@@ -261,13 +275,17 @@ def write_runtime(node, repo):
     commands = {
         "agent-desktop-mcp": ("launch.py", "desktop"),
         "agent-chrome-mcp": ("launch.py", "chrome"),
+        "agent-tab-group-host": ("launch.py", "tab-group-host"),
         "agent-remote-mcp": ("launch.py", "remote"),
         "pair-chrome": ("save-chrome-token.py",),
         "bootstrap-chrome": ("bootstrap-chrome.py",),
     }
     for name, (script, *args) in commands.items():
         argv = [sys.executable, "-E", "-s", "-B", str(CURRENT / "src" / script), *args]
-        wrapper = ("#!/bin/sh\nexec " + shlex.join(argv) + ' "$@"\n').encode()
+        env = ""
+        if name == "agent-tab-group-host":
+            env = f"MCL_DATA_DIR={shlex.quote(str(DATA))} MCL_CONFIG_DIR={shlex.quote(str(CONFIG.parent))} "
+        wrapper = ("#!/bin/sh\n" + env + "exec " + shlex.join(argv) + ' "$@"\n').encode()
         path = BIN / name
         if not path.exists() or path.read_bytes() != wrapper or not os.access(path, os.X_OK):
             atomic_write(path, wrapper, 0o700)
@@ -275,6 +293,50 @@ def write_runtime(node, repo):
     content = json.dumps({"node": node, "python": sys.executable, "repo": repo}, indent=2).encode()
     if not path.exists() or path.read_bytes() != content:
         atomic_write(path, content)
+
+
+def _replace_tree(staged, dest):
+    previous = staged.with_name(staged.name + ".previous")
+    if dest.is_symlink():
+        raise ValueError(f"Refusing symlinked installation directory: {dest}")
+    if dest.exists():
+        dest.rename(previous)
+    try:
+        staged.rename(dest)
+    except OSError:
+        if previous.exists():
+            previous.rename(dest)
+        raise
+
+
+def install_tab_group_extension_and_host(cfg=None):
+    """Optional companion for the opt-in CDP transport; nothing is written for the default extension transport."""
+    if chrome_transport(load(CONFIG) if cfg is None and CONFIG.is_file() else (cfg or {})) == "extension":
+        return
+    source = ROOT / "extension/tab-groups"
+    if not (source / "manifest.json").is_file():
+        return
+    TAB_GROUP_EXT_DIR.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    if TAB_GROUP_EXT_DIR.is_symlink():
+        raise ValueError(f"Refusing symlinked extension directory: {TAB_GROUP_EXT_DIR}")
+    def files(root):
+        return {path.relative_to(root) for path in root.rglob("*") if path.is_file() and path.name != ".DS_Store"}
+
+    expected = files(source)
+    if (not TAB_GROUP_EXT_DIR.is_dir() or expected != files(TAB_GROUP_EXT_DIR) or
+            any((TAB_GROUP_EXT_DIR / name).is_symlink() or not filecmp.cmp(source / name, TAB_GROUP_EXT_DIR / name, shallow=False)
+                for name in expected)):
+        with tempfile.TemporaryDirectory(dir=TAB_GROUP_EXT_DIR.parent) as temp:
+            staged = Path(temp) / "new"
+            shutil.copytree(source, staged, ignore=shutil.ignore_patterns(".DS_Store"))
+            _replace_tree(staged, TAB_GROUP_EXT_DIR)
+    path = NATIVE_MESSAGING_DIR / f"{TAB_GROUP_HOST_NAME}.json"
+    manifest = {"name": TAB_GROUP_HOST_NAME, "description": "Mac Control Lanes native CDP tab-group bridge",
+                "path": str(BIN / "agent-tab-group-host"), "type": "stdio",
+                "allowed_origins": [f"chrome-extension://{TAB_GROUP_EXT_ID}/"]}
+    content = (json.dumps(manifest, indent=2) + "\n").encode()
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o777 != 0o644 or path.read_bytes() != content:
+        atomic_write(path, content, 0o644)
 
 
 HELPER_SOURCE_FILES = (
@@ -517,55 +579,76 @@ def install_launchd_agent():
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def _skipped_profiles():
-    """Lane IDs / Chrome directories listed in config `skip_profiles` (never auto-added)."""
-    if not CONFIG.is_file():
-        return set()
-    try:
-        skip = tomllib.loads(CONFIG.read_text(encoding="utf-8")).get("skip_profiles", [])
-    except (OSError, tomllib.TOMLDecodeError):
-        return set()
-    return {s for s in skip if isinstance(s, str)} if isinstance(skip, list) else set()
+def _disable_desktop(text):
+    """Change only the root boolean, preserving nested keys, comments and formatting."""
+    cfg = tomllib.loads(text)
+    if "desktop" not in cfg:
+        return "desktop = false\n" + text
+    if cfg["desktop"] is False:
+        return text
+    for match in re.finditer(r"=[ \t]*(true)\b", text):
+        candidate = text[:match.start(1)] + "false" + text[match.end(1):]
+        try:
+            if tomllib.loads(candidate).get("desktop") is False:
+                return candidate
+        except tomllib.TOMLDecodeError:
+            continue
+    raise ValueError("Cannot set top-level desktop = false in config.toml")
 
 
-def _prompt_detect_profiles(detect_mod, *, auto_profiles=True):
-    """Detect Chrome profiles and write them to config.toml (prompting on TTY, auto-merging non-interactively)."""
+def _prompt_detect_profiles(detect_mod, *, auto_profiles=True, browser_only=False, dry=False):
+    """Preview or apply the same additive config update; only prompt when applying."""
+    existing_text = CONFIG.read_bytes().decode() if CONFIG.is_file() else None
+    text = existing_text
+    added = []
     if auto_profiles:
         detected = detect_mod.detect_profiles()
-        skip = _skipped_profiles()
+        skip = tomllib.loads(existing_text or "").get("skip_profiles", [])
         detected = [p for p in detected if p["directory"] not in skip and p["id"] not in skip]
-        existing_text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else None
         added, rendered = detect_mod.render_config_update(detected, existing_text)
         if added:
-            print(f"Detected {len(added)} new Chrome profile(s):")
-            for p in added:
-                acct = f" <{p['account']}>" if p.get("account") else ""
-                print(f"  - [profiles.{p['id']}] {p['directory']}: {p['label']}{acct}")
-            if sys.stdin.isatty():
-                answer = input(f"Write {len(added)} profile(s) to {CONFIG}? [Y/n] ").strip().lower()
-                if answer in ("", "y", "yes"):
-                    atomic_write(CONFIG, rendered.encode("utf-8"), 0o600)
-                    print(f"Wrote {len(added)} profile(s) to {CONFIG} (mode 0600).")
-                else:
+            text = rendered
+            if not dry:
+                print(f"Detected {len(added)} new Chrome profile(s):")
+                for p in added:
+                    acct = f" <{p['account']}>" if p.get("account") else ""
+                    print(f"  - [profiles.{p['id']}] {p['directory']}: {p['label']}{acct}")
+                prompt = f"Write {len(added)} profile(s) to {CONFIG}? [Y/n] "
+                if sys.stdin.isatty() and input(prompt).strip().lower() not in ("", "y", "yes"):
                     print("Skipped writing detected profiles to config.toml.")
-            else:
-                atomic_write(CONFIG, rendered.encode("utf-8"), 0o600)
-                print(f"Wrote {len(added)} profile(s) to {CONFIG} (mode 0600).")
-    if not CONFIG.exists():
-        atomic_write(CONFIG, EXAMPLE.read_bytes())
+                    text = existing_text
+    if text is None:
+        text = "" if browser_only else EXAMPLE.read_bytes().decode()
+    if browser_only:
+        text = _disable_desktop(text)
+    if not dry and text != existing_text:
+        atomic_write(CONFIG, text.encode())
+        print(f"Wrote {CONFIG} (mode 0600).")
+    return added, tomllib.loads(text)
 
 
-def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False, no_wait=False, auto_profiles=True):
+def _bootstrap_skip_reason(cfg, skip_chrome_bootstrap):
+    if not cfg.get("desktop", True):
+        return "desktop disabled"
+    if chrome_transport(cfg) == "cdp":
+        return "native CDP"
+    if skip_chrome_bootstrap:
+        return "--skip-chrome-bootstrap"
+    return None
+
+
+def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False, no_wait=False,
+        auto_profiles=True, browser_only=False):
+    if browser_only and peekaboo_only:
+        raise ValueError("--browser-only and --peekaboo-only cannot be combined")
     cfg = load(CONFIG if CONFIG.exists() else EXAMPLE)
     paths = resolved_paths(cfg)
-    repo = cfg.get("repo", DEFAULT_REPO)
-    detect_mod = _load_module("detect_profiles", "detect-profiles.py")
-
-    print(f"1. Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
-    print("2. Peekaboo permissions -> Accessibility & Screen Recording")
-    if not peekaboo_only:
-        servers = lanes(cfg)
-        changes = client_sync.plan(cfg, servers)
+    desktop = not browser_only and cfg.get("desktop", True)
+    if desktop or peekaboo_only:
+        print(f"1. Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
+        print("2. Peekaboo permissions -> Accessibility & Screen Recording")
+    else:
+        print("1–2. Peekaboo, macOS permissions and Lanes Helper -> skipped (desktop disabled)")
     if peekaboo_only:
         if dry:
             print("Dry run complete. No changes made.")
@@ -576,11 +659,12 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
             install_peekaboo(Path(temp), paths)
         granted = ensure_peekaboo_permissions(paths, wait=not no_wait)
         return 0 if granted else 2
-    try:
-        existing_text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else None
-        new_profiles, _ = detect_mod.render_config_update(detect_mod.detect_profiles(), existing_text)
-    except ValueError:
-        new_profiles = []
+    detect_mod = _load_module("detect_profiles", "detect-profiles.py")
+    new_profiles, cfg = _prompt_detect_profiles(
+        detect_mod, auto_profiles=auto_profiles, browser_only=browser_only, dry=True,
+    )
+    servers = lanes(cfg)
+    changes = client_sync.plan(cfg, servers)
     if not auto_profiles:
         print("3. Chrome profiles -> skipped (--no-auto-profiles)")
     elif new_profiles:
@@ -596,17 +680,15 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
         print("   " + ("Current " if old == new else "Merge   ") + str(path))
     if not changes:
         print("   No client detected. Rerun after installing a client or set client_paths.")
-    print(
-        "5. Bootstrap Chrome extension -> "
-        + ("skipped (--skip-chrome-bootstrap)" if skip_chrome_bootstrap else "automated via Peekaboo")
-    )
+    reason = _bootstrap_skip_reason(cfg, skip_chrome_bootstrap)
+    print("5. Bootstrap Chrome extension -> " + (f"skipped ({reason})" if reason else "automated via Peekaboo"))
     print("6. Verify -> doctor.sh")
     if dry:
         print("Dry run complete. No changes made.")
-        return
+        return 0
 
     if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 15:
-        raise ValueError("Peekaboo requires macOS 15 or newer")
+        raise ValueError("Mac Control Lanes requires macOS 15 or newer")
     node = shutil.which("node")
     if not node or not shutil.which("npm") or int(
         subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"], text=True)
@@ -614,19 +696,19 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
         raise ValueError("Install Node.js 20+ and npm on PATH, then rerun")
 
     # Step 1 & 2: Peekaboo first, then permissions, then Lanes Helper.
-    with tempfile.TemporaryDirectory(dir=DATA) as temp:
-        install_peekaboo(Path(temp), paths)
-    ensure_peekaboo_permissions(paths)
-    helper_res = install_helper()
-    if helper_res.get("installed") and not helper_res.get("trusted"):
-        ensure_helper_accessibility()
+    if desktop:
+        with tempfile.TemporaryDirectory(dir=DATA) as temp:
+            install_peekaboo(Path(temp), paths)
+        ensure_peekaboo_permissions(paths)
+        helper_res = install_helper()
+        if helper_res.get("installed") and not helper_res.get("trusted"):
+            ensure_helper_accessibility()
 
     # Step 3: Auto-detect Chrome profiles (prompt on TTY, auto-merge non-interactively).
-    _prompt_detect_profiles(detect_mod, auto_profiles=auto_profiles)
+    _prompt_detect_profiles(detect_mod, auto_profiles=auto_profiles, browser_only=browser_only)
 
     # Reload config in case newly detected profiles were written.
     cfg = load(CONFIG)
-    paths = resolved_paths(cfg)
     repo = cfg.get("repo", DEFAULT_REPO)
     servers = lanes(cfg)
     changes = client_sync.plan(cfg, servers)
@@ -636,13 +718,14 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
         install_engines(Path(temp))
         stage_release(Path(temp))
     write_runtime(node, repo)
+    install_tab_group_extension_and_host(cfg)
     client_sync.apply(changes)
     if auto_update:
         install_launchd_agent()
 
     # Step 5: Bootstrap Chrome extension via Peekaboo.
     bootstrap_rc = 0
-    if not skip_chrome_bootstrap:
+    if not _bootstrap_skip_reason(cfg, skip_chrome_bootstrap):
         bootstrap_mod = _load_module("bootstrap_chrome", "bootstrap-chrome.py")
         bootstrap_rc = bootstrap_mod.bootstrap_all(cfg) or 0
 
@@ -650,13 +733,15 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     print("\nRunning doctor checks...")
     doctor_rc = doctor.main() or 0
     print("Restart MCP clients to load their server lists.")
+    if doctor_rc:
+        print(f"Doctor checks failed (exit {doctor_rc}).", file=sys.stderr)
     if bootstrap_rc or doctor_rc:
         print("Setup finished with problems (see WARN/FAIL lines above).")
         return 1
     return 0
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-auto-update", action="store_true", help="Do not install the launchd auto-update agent")
@@ -665,7 +750,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Skip automated Playwright Extension installation and pairing via Peekaboo",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--browser-only", action="store_true",
+        help="Disable the local desktop lane; skip permissions, Lanes Helper and foreground Chrome setup",
+    )
+    mode.add_argument(
         "--peekaboo-only",
         action="store_true",
         help="Install Peekaboo and check/open macOS Privacy panes, then stop before Chrome setup",
@@ -680,30 +770,26 @@ if __name__ == "__main__":
         action="store_true",
         help="Do not automatically add detected Chrome profiles to config.toml",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    options = dict(
+        auto_update=not args.no_auto_update,
+        skip_chrome_bootstrap=args.skip_chrome_bootstrap,
+        peekaboo_only=args.peekaboo_only,
+        no_wait=args.no_wait,
+        auto_profiles=not args.no_auto_profiles,
+        browser_only=args.browser_only,
+    )
+    if args.dry_run:
+        return run(True, **options)
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (DATA / ".install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return run(False, **options)
+
+
+if __name__ == "__main__":
     os.umask(0o077)
     try:
-        if args.dry_run:
-            rc = run(
-                True,
-                auto_update=not args.no_auto_update,
-                skip_chrome_bootstrap=args.skip_chrome_bootstrap,
-                peekaboo_only=args.peekaboo_only,
-                no_wait=args.no_wait,
-                auto_profiles=not args.no_auto_profiles,
-            )
-        else:
-            DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with (DATA / ".install.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                rc = run(
-                    False,
-                    auto_update=not args.no_auto_update,
-                    skip_chrome_bootstrap=args.skip_chrome_bootstrap,
-                    peekaboo_only=args.peekaboo_only,
-                    no_wait=args.no_wait,
-                    auto_profiles=not args.no_auto_profiles,
-                )
-        raise SystemExit(rc or 0)
+        raise SystemExit(main())
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error))

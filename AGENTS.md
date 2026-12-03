@@ -19,6 +19,8 @@ Check prerequisites in one shell command:
 
 If anything is missing and `brew` is on `PATH`, install it (`brew install python@3.12 node` and/or `brew install --cask google-chrome`) and re-verify. If `brew` is absent or macOS < 15, tell the user what is missing and stop.
 
+For a browser-only installation, skip steps 2 and 4b. Preview with `./install.sh --browser-only --dry-run`, then use `./install.sh --browser-only` at step 4. This persists `desktop = false` without replacing existing profiles, workers or remotes. It does not open System Settings or bootstrap Chrome in the foreground. For unattended jobs, configure `[workers.<id>]` with `label`, `use` and an optional `viewport = "1440x900"`; these are isolated headless profiles that keep their own logins and also work while the screen is locked.
+
 ## 2. Peekaboo and macOS Privacy toggles
 
 Install Peekaboo and check Accessibility + Screen Recording permissions without blocking:
@@ -53,7 +55,9 @@ Use `--skip 'Profile N'` for any profile the user wants excluded; it is saved as
 
 ## 4. Run the rest of the installer and verify
 
-Warn the user briefly if any profile still needs the Playwright Extension or pairing token (automated bootstrapping via Peekaboo takes over the screen for ~1 min per profile), then run:
+Chrome lanes use the Playwright Extension (`chrome_transport = "extension"`, the default). Only if the user asks for it, set `"auto"` or `"cdp"` (Patchright only) to use Chrome 144+'s consent-based remote debugging (`chrome://inspect/#remote-debugging`): Chrome then asks the user to Allow each new connection and shows its automation bar while connected. For colored CDP Tab Groups, have the user **Load unpacked** `~/.local/share/mac-control-lanes/tab-groups-extension` at `chrome://extensions`.
+
+In desktop mode with extension bootstrap enabled, warn the user briefly if any profile still needs the Playwright Extension or pairing token (automated bootstrapping via Peekaboo takes over the screen for ~1 min per profile), then run:
 
 ```sh
 ./install.sh
@@ -69,7 +73,7 @@ Fix failures yourself where possible:
 
 ### 4b. Lanes Helper Accessibility (Electron background control, optional but recommended)
 
-Step 4's `./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. After step 4 (the installer also opens that pane and waits up to 60 s), use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
+Skip this step for browser-only installs. Step 4's `./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. After step 4 (the installer also opens that pane and waits up to 60 s), use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
 
 ## 5. Optional second Mac (SSH lanes)
 
@@ -82,7 +86,7 @@ Ask the user whether they have a second Mac to control over SSH. If yes:
 ## 6. Finish with a 5-line summary
 
 Reply with a concise **5-line summary**:
-1. Configured lanes (`peekaboo`, `chrome-<id>`, `chrome-headless`, and any remote lanes) and what each is for.
+1. Configured lanes (`peekaboo` if enabled, `chrome-<id>`, `chrome-headless`, headless workers, and any remote lanes) and what each is for.
 2. Reminder to restart MCP clients (Claude Code, Codex, Gemini CLI, Antigravity, Claude Desktop) to load the registered servers.
 3. Auto-update behavior: `com.mac-control-lanes.autoupdate` checks `origin/main` every 6 hours and at login, runs tests in staging, swaps `current`, verifies with `doctor.sh`, and rolls back on failure (manual update: `~/.local/share/mac-control-lanes/current/update.sh`).
 4. Health check command: `~/.local/share/mac-control-lanes/current/doctor.sh`.

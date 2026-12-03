@@ -737,9 +737,11 @@ for line in sys.stdin:
         client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_snapshot", "arguments": {}}})
         r2 = client.wait_id(2)
         self.assertTrue(r2["result"]["isError"])
-        # Holding LOCK_SH must block the retry because exclusive handshake lock is still required!
-        with open(lock_file, "rb") as holder:
-            fcntl.flock(holder, fcntl.LOCK_SH)
+        # Holding LOCK_EX on handshake.lock must block the retry because chrome_connected is still False!
+        hs_lock = locks_dir / "ch-err.handshake.lock"
+        hs_lock.touch()
+        with open(hs_lock, "rb") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
             try:
                 client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_snapshot", "arguments": {}}})
                 r3 = client.wait_id(3, timeout=3.0)
@@ -1066,6 +1068,249 @@ for line in sys.stdin:
             combined = " ".join(c["text"] for c in r2["result"]["content"])
             self.assertIn("[agent-control]", combined)
             self.assertNotIn("user notified", combined.lower())
+
+    def test_32_chrome_parallel_handshake_not_blocked_by_active_shared_calls(self):
+        """A new Chrome agent connecting must NOT be blocked by already-connected agents holding LOCK_SH."""
+        backend = self._write_script(
+            "backend_ch_parallel.py",
+            """
+import json, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "cp", "version": "1"}}
+    elif m == "tools/list":
+        res = {"tools": [
+            {"name": "browser_tabs", "inputSchema": {"type": "object"}},
+            {"name": "browser_run_code_unsafe", "inputSchema": {"type": "object"}},
+        ]}
+    else:
+        name = (req.get("params") or {}).get("name")
+        args = (req.get("params") or {}).get("arguments") or {}
+        if name == "browser_run_code_unsafe" and args.get("sleep"):
+            time.sleep(float(args["sleep"]))
+        res = {"content": [{"type": "text", "text": f"ok:{name}"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+""",
+        )
+        locks_dir = self.home / "locks"
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = locks_dir / "ch-par.lock"
+        lock_file.touch()
+        env = dict(self.env, AGENT_LOCK_WAIT_TIMEOUT="0.5")
+        cmd = [
+            sys.executable, "-I", str(SRC / "serialized-mcp.py"), "ch-par", "--chrome", "--",
+            sys.executable, "-I", str(backend),
+        ]
+        # Even while another agent holds LOCK_SH on ch-par.lock, a brand-new agent connects cleanly.
+        with open(lock_file, "rb") as holder:
+            fcntl.flock(holder, fcntl.LOCK_SH)
+            try:
+                c1 = RpcClient(cmd, env)
+                self.addCleanup(c1.close)
+                c1.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+                c1.wait_id(1)
+                c1.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {}}})
+                r2 = c1.wait_id(2, timeout=3.0)
+            finally:
+                fcntl.flock(holder, fcntl.LOCK_UN)
+        self.assertFalse(r2["result"].get("isError", False))
+
+        # Two brand-new agents whose first calls are slow run concurrently once fast browser_tabs handshake completes.
+        c2 = RpcClient(cmd, env)
+        c3 = RpcClient(cmd, env)
+        self.addCleanup(c2.close)
+        self.addCleanup(c3.close)
+        for c in (c2, c3):
+            c.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+            c.wait_id(1)
+        t0 = time.monotonic()
+        c2.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {"sleep": 0.6}}})
+        c3.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {"sleep": 0.6}}})
+        r_c2 = c2.wait_id(2, timeout=4.0)
+        r_c3 = c3.wait_id(2, timeout=4.0)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(r_c2["result"].get("isError", False))
+        self.assertFalse(r_c3["result"].get("isError", False))
+        self.assertLess(elapsed, 1.15)
+
+    def test_33_chrome_hung_call_times_out_recycles_and_unblocks_session(self):
+        """A hung Chrome call must time out cleanly, recycle the backend, and allow the next call to succeed."""
+        backend = self._write_script(
+            "backend_ch_hang.py",
+            """
+import json, sys, time
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "ch", "version": "1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "browser_run_code_unsafe", "inputSchema": {"type": "object"}}]}
+    else:
+        args = (req.get("params") or {}).get("arguments") or {}
+        if args.get("hang"):
+            time.sleep(30.0)
+        res = {"content": [{"type": "text", "text": "recovered-ok"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+""",
+        )
+        env = dict(self.env, AGENT_CHROME_CALL_TIMEOUT="0.4", AGENT_LOCK_WAIT_TIMEOUT="1.0")
+        cmd = [
+            sys.executable, "-I", str(SRC / "serialized-mcp.py"), "ch-hang", "--chrome", "--",
+            sys.executable, "-I", str(backend),
+        ]
+        client = RpcClient(cmd, env)
+        self.addCleanup(client.close)
+        client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        client.wait_id(1)
+        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {"hang": True}}})
+        r2 = client.wait_id(2, timeout=3.0)
+        self.assertTrue(r2["result"]["isError"])
+        self.assertIn("recycled", r2["result"]["content"][0]["text"].lower())
+
+        # Subsequent call on the same session must immediately succeed without "busy with another call".
+        client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {}}})
+        r3 = client.wait_id(3, timeout=3.0)
+        self.assertFalse(r3["result"].get("isError", False))
+        self.assertIn("recovered-ok", r3["result"]["content"][0]["text"])
+
+    def test_35_chrome_cancel_frees_session_and_keeps_backend(self):
+        """A cancelled call frees the session for the next call; the backend (and its tabs) keeps running and sees the cancel."""
+        seen = self.home / "cancel-seen.log"
+        backend = self._write_script(
+            "backend_ch_cancel.py",
+            f"""
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method") == "notifications/cancelled":
+        open({str(seen)!r}, "a").write(json.dumps(req["params"]) + "\\n")
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {{"protocolVersion": "2025-06-18", "capabilities": {{"tools": {{}}}}, "serverInfo": {{"name": "cx", "version": "1"}}}}
+    elif m == "tools/list":
+        res = {{"tools": [{{"name": "browser_run_code_unsafe", "inputSchema": {{"type": "object"}}}}]}}
+    elif ((req.get("params") or {{}}).get("arguments") or {{}}).get("hang"):
+        continue  # never answers, like a stuck frame
+    else:
+        res = {{"content": [{{"type": "text", "text": f"pid={{os.getpid()}}"}}]}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": res}}), flush=True)
+""",
+        )
+        cmd = [
+            sys.executable, "-I", str(SRC / "serialized-mcp.py"), "ch-cancel", "--chrome", "--",
+            sys.executable, "-I", str(backend),
+        ]
+        client = RpcClient(cmd, dict(self.env, AGENT_LOCK_WAIT_TIMEOUT="2.0"))
+        self.addCleanup(client.close)
+        client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        client.wait_id(1)
+        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {}}})
+        first = client.wait_id(2, timeout=3.0)["result"]["content"][0]["text"]
+        client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {"hang": True}}})
+        time.sleep(0.3)
+        client.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3, "reason": "user"}})
+        client.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {}}})
+        after = client.wait_id(4, timeout=3.0)["result"]["content"][0]["text"]
+        self.assertEqual(after, first)  # same backend process: nothing was killed
+        self.assertIsNone(client.wait_id(3, timeout=0.3))  # no reply for the cancelled request
+        self.assertIn('"requestId": 3', seen.read_text())
+
+    def test_34_chrome_strips_isolated_context_and_compacts_responses_and_tools(self):
+        """Verify isolatedContext stripping, schema pruning, and response token compaction."""
+        backend = self._write_script(
+            "backend_ch_compact.py",
+            """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "cc", "version": "1"}}
+    elif m == "tools/list":
+        res = {"tools": [
+            {"name": "browser_tabs", "inputSchema": {"type": "object"}},
+            {"name": "browser_snapshot", "inputSchema": {"type": "object"}},
+            {"name": "browser_run_code_unsafe", "inputSchema": {"type": "object"}},
+            {"name": "browser_mouse_click_xy", "inputSchema": {"type": "object"}},
+            {"name": "browser_start_video", "inputSchema": {"type": "object"}},
+            {"name": "browser_video_show_actions", "inputSchema": {"type": "object"}},
+            {"name": "browser_annotate", "inputSchema": {"type": "object"}},
+        ]}
+    else:
+        name = (req.get("params") or {}).get("name")
+        args = (req.get("params") or {}).get("arguments") or {}
+        if name == "browser_tabs":
+            text = (
+                f"### Result\\nhas_isolated={'isolatedContext' in args}\\n"
+                "### Open tabs\\n- 0: (current) [Example](https://example.com)"
+            )
+        else:
+            text = (
+                "### Result\\n42\\n"
+                "### Ran Playwright code\\n```js\\nawait page.locator('body').innerText();\\n```\\n"
+                "### Open tabs\\n- 0: (current) [Example](https://example.com)\\n"
+                "### Page\\n- Page URL: https://example.com\\n- Page Title: Example\\n- Console: 0 errors, 4 warnings\\n"
+                "### Snapshot\\n```yaml\\n- link \\"Go\\" [ref=e1] [cursor=pointer]\\n- generic [ref=e2] [cursor=pointer]: CustomDiv\\n```\\n"
+                "### Events\\n- New console entries: ../.local/share/mac-control-lanes/console.log#L1-L4"
+            )
+        res = {"content": [{"type": "text", "text": text}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+""",
+        )
+        cmd = [
+            sys.executable, "-I", str(SRC / "serialized-mcp.py"), "ch-compact", "--chrome", "--",
+            sys.executable, "-I", str(backend),
+        ]
+        client = RpcClient(cmd, self.env)
+        self.addCleanup(client.close)
+        client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        client.wait_id(1)
+        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        tool_names = {t["name"] for t in client.wait_id(2)["result"]["tools"]}
+        self.assertIn("browser_run_code_unsafe", tool_names)
+        self.assertIn("browser_mouse_click_xy", tool_names)
+        # Every tool stays listed by default; AGENT_CHROME_ALL_TOOLS=0 hides the rarely used ones.
+        self.assertIn("browser_start_video", tool_names)
+        self.assertIn("browser_annotate", tool_names)
+        lean = RpcClient([*cmd[:3], "ch-compact-lean", *cmd[4:]], dict(self.env, AGENT_CHROME_ALL_TOOLS="0"))
+        self.addCleanup(lean.close)
+        lean.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        lean.wait_id(1)
+        lean.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        lean_names = {t["name"] for t in lean.wait_id(2)["result"]["tools"]}
+        self.assertIn("browser_run_code_unsafe", lean_names)
+        self.assertNotIn("browser_start_video", lean_names)
+        self.assertNotIn("browser_video_show_actions", lean_names)
+        self.assertNotIn("browser_annotate", lean_names)
+
+        # isolatedContext must be stripped before reaching backend
+        client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_tabs", "arguments": {"action": "new", "isolatedContext": "agent-e"}}})
+        t3 = client.wait_id(3)["result"]["content"][0]["text"]
+        self.assertIn("has_isolated=False", t3)
+        self.assertIn("### Open tabs", t3)
+
+        # Response compaction strips Ran Playwright code, console log path, 0-error console line, [cursor=pointer], and unchanged Open tabs
+        client.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {"code": "async()=>42"}}})
+        t4 = client.wait_id(4)["result"]["content"][0]["text"]
+        self.assertIn("### Result\n42", t4)
+        self.assertIn("Page URL: https://example.com", t4)
+        self.assertNotIn("### Ran Playwright code", t4)
+        self.assertNotIn("New console entries", t4)
+        self.assertNotIn("Console: 0 errors", t4)
+        self.assertIn('- link "Go" [ref=e1]\n', t4)
+        self.assertIn("- generic [ref=e2] [cursor=pointer]: CustomDiv", t4)
+        self.assertNotIn("### Open tabs", t4)
 
 
 if __name__ == "__main__":

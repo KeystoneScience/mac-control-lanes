@@ -1,8 +1,12 @@
+import contextlib
 import fcntl
+import importlib
+import io
 import json
 import os
 from pathlib import Path
 import queue
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -12,12 +16,15 @@ import threading
 import time
 import tomllib
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 sys.path.insert(0, str(SRC))
 import client_sync
+import doctor
+import launch
 import settings
 
 
@@ -185,17 +192,224 @@ class LanesTest(unittest.TestCase):
         self.assertEqual(paths["peekaboo_app"], Path("/Applications/Peekaboo.app"))
         self.assertEqual(paths["tokens_dir"], Path("~/.config/legacy/chrome-tokens").expanduser())
 
+    def test_headless_worker_registration_and_launch(self):
+        self.config.write_text('desktop = false\nlocal_prefix = "lab"\n[workers.work]\nlabel="Batch"\nuse="QA"\n')
+        cfg = settings.load(self.config)
+        servers = settings.lanes(cfg)
+        self.assertEqual(list(servers), ["lab-chrome-headless-work", "chrome-lab-headless"])
+        self.assertEqual(servers["lab-chrome-headless-work"], {
+            "command": str(settings.BIN / "agent-chrome-mcp"), "args": ["--worker", "work"],
+        })
+        data = self.home / "data"
+        data.mkdir(mode=0o700)
+        (data / "runtime.json").write_text('{"node":"/fixture/node"}')
+        with (patch.object(settings, "DATA", data), patch.object(settings, "CHROME", self.home / "Chrome"),
+              patch.multiple(launch, DATA=data, DEPS=data / "deps", load=lambda **_: cfg),
+              patch.object(launch, "run_pruner"), patch.object(os, "umask"), patch.object(os, "execve") as execute,
+              patch.dict(os.environ, {"PLAYWRIGHT_MCP_EXTENSION_TOKEN": "fixture", "NODE_OPTIONS": "--require=bad",
+                                      "PLAYWRIGHT_MCP_CDP_ENDPOINT": "not-for-workers"})):
+            for size in ("1440x900", "800x600"):
+                if size != "1440x900":
+                    cfg["workers"]["work"]["viewport"] = size
+                launch.run("chrome", ["--worker", "work"])
+                node, args, env = execute.call_args.args
+                profile, output = settings.worker_paths(cfg, "work")
+                self.assertEqual(profile, data / "workers/work/profile")
+                self.assertEqual(args, [node, str(data / "deps/node_modules/patchright-core/lib/entry/mcp.js"),
+                                       "--browser", "chrome", "--headless", "--user-data-dir", str(profile),
+                                       "--viewport-size", size, "--output-dir", str(output),
+                                       "--output-max-size", "209715200", "--sandbox"])
+                self.assertEqual(node, "/fixture/node")
+                self.assertFalse(any(k.startswith(("PLAYWRIGHT_", "AGENT_", "NODE_")) for k in env))
+                for path in (profile, profile.parent, profile.parent.parent, output, output.parent):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_worker_rejects_invalid_config_collisions_and_unsafe_paths(self):
+        for text in ('desktop="false"', 'allow_foreground=1', 'chrome_transport="bad"',
+                     'engine="playwright"\nchrome_transport="cdp"', 'workers=[]', '[workers.ci]\nlabel=1',
+                     '[workers.ci]\nuse=[]', '[workers."../bad"]', '[workers.work]\nviewport="0x900"',
+                     '[workers.work]\nviewport="800,600"', '[workers.work]\nviewport=123'):
+            self.config.write_text(text)
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                settings.load(self.config)
+        cfg = {"workers": {"work": {}}}
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            settings.lanes({**cfg, "profiles": {"headless-work": {}}})
+        chrome = self.home / "Chrome"
+        chrome.mkdir(mode=0o700)
+        data = self.home / "data"
+        data.mkdir(mode=0o700)
+        with patch.object(settings, "CHROME", chrome), patch.object(settings, "DATA", data):
+            for target in ("workers", "workers/work", "workers/work/profile", "browser-output/chrome-headless-work"):
+                path = data / target
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.symlink_to(chrome, target_is_directory=True)
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    settings.worker_paths(cfg, "work", create=True)
+                path.unlink()
+            for name in ("Chrome", "CHROME"):
+                with patch.object(settings, "DATA", self.home / name / "lanes"), self.assertRaisesRegex(ValueError, "overlaps"):
+                    settings.worker_paths(cfg, "work", create=True)
+        self.assertEqual(list(chrome.iterdir()), [])
+        alias = self.home / "alias"
+        alias.symlink_to(data, target_is_directory=True)
+        for root in (alias, data):
+            data.chmod(0o777)
+            with patch.object(settings, "DATA", root), self.assertRaises(ValueError):
+                settings.worker_paths(cfg, "work", create=True)
+        with (patch.object(settings, "CHROME", self.home / "Caf\u00e9"),
+              patch.object(settings, "DATA", self.home / "CAFE\u0301" / "lanes"), self.assertRaisesRegex(ValueError, "overlaps")):
+            settings.worker_paths(cfg, "work", create=True)
+
+    def test_desktop_authority_and_lazy_bridge_check(self):
+        for opt, flag, expect_fg in (({}, "--peekaboo", True), ({"allow_foreground": False}, "--peekaboo-background", False)):
+            with (self.subTest(opt=opt), patch.dict(os.environ, self.env, clear=True),
+                  patch.object(launch, "load", return_value=opt), patch.object(launch, "run_pruner"),
+                  patch.object(launch, "peekaboo_bridge_running", return_value=True) as bridge,
+                  patch.object(os, "umask"), patch.object(os, "execv") as execute):
+                launch.run("desktop", [])
+                bridge.assert_not_called()
+                args = execute.call_args.args[1]
+                self.assertEqual(args[args.index("peekaboo"):], ["peekaboo", flag, "--", *launch.python("launch.py"), "desktop-backend"])
+                launch.run("desktop-backend", [])
+                self.assertTrue(bridge.called)
+                child = execute.call_args.args[1]
+                self.assertIn("--bridge-socket", child)
+                for setting in ("--allow-foreground", "--allow-temporary-clipboard"):
+                    self.assertEqual(setting in child, expect_fg)
+        with (patch.object(launch, "load", return_value={"desktop": False}), patch.dict(os.environ, self.env, clear=True),
+              patch.object(os, "umask"), patch.object(launch, "peekaboo_bridge_running") as bridge):
+            for kind in ("desktop", "desktop-backend"):
+                with self.assertRaisesRegex(ValueError, "Desktop lane disabled"):
+                    launch.run(kind, [])
+            bridge.assert_not_called()
+
+    def test_short_playwright_socket_path(self):
+        sock = self.home / "sockets"
+        with patch.object(launch, "Path", return_value=sock) as factory:
+            for env in ({"TMPDIR": "x" * 60}, {"TMPDIR": "x" * 61, "PWTEST_SOCKETS_DIR": ""}):
+                launch._ensure_short_pw_sockets_dir(env)
+            factory.assert_not_called()
+            env = {"TMPDIR": "x" * 61}
+            launch._ensure_short_pw_sockets_dir(env)
+            factory.assert_called_once_with(f"/tmp/mcl-pw-{os.getuid()}")
+            self.assertEqual(env["PWTEST_SOCKETS_DIR"], str(sock))
+            self.assertEqual(sock.stat().st_mode & 0o777, 0o700)
+            sock.chmod(0o755)
+            with self.assertRaises(ValueError):
+                launch._ensure_short_pw_sockets_dir({"TMPDIR": "x" * 61})
+            sock.rmdir()
+            sock.symlink_to(self.home, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                launch._ensure_short_pw_sockets_dir({"TMPDIR": "x" * 61})
+
+    def test_browser_only_cdp_launch_and_doctor_ignore_extension(self):
+        self.config.write_text('desktop=false\nchrome_transport="cdp"\n[profiles.main]\ndirectory="Default"\n[workers.work]\n')
+        cfg = settings.load(self.config)
+        self.assertNotIn("peekaboo", settings.lanes(cfg))
+        data = self.home / "data"
+        data.mkdir(mode=0o700)
+        chrome = self.home / "Chrome"
+        (chrome / "Default").mkdir(parents=True)
+        (self.config.parent / "chrome-tokens/Default").mkdir(parents=True)
+        (data / "runtime.json").write_text('{"node":"/bin/sh"}')
+        (data / "current").symlink_to(ROOT)
+        for pkg, version in (("patchright-core", "1.64.3"), ("@playwright/mcp", "0.0.85")):
+            manifest = data / "deps/node_modules" / pkg / "package.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({"version": version}))
+        for exe in ("agent-chrome-mcp", "agent-remote-mcp", "pair-chrome"):
+            (data / exe).symlink_to("/bin/sh")
+        with (patch.multiple(settings, DATA=data, CHROME=chrome, CONF=self.config.parent, TOKENS=self.config.parent / "chrome-tokens"),
+              patch.multiple(doctor, CONFIG=self.config, CURRENT=data / "current", load=lambda **_: cfg, DATA=data,
+                             HOME=self.home, NATIVE_MESSAGING_DIR=chrome / "NativeMessagingHosts", BIN=data, DEPS=data / "deps", CHROME=chrome, LAUNCHD_PLIST=data / "no-agent"),
+              patch.object(sys, "platform", "darwin"), patch.object(client_sync, "plan", return_value=[]),
+              patch.object(doctor, "check_helper") as helper, patch.dict(os.environ, self.env, clear=True),
+              contextlib.redirect_stdout(io.StringIO()) as log):
+            self.assertEqual(doctor.main(), 0, log.getvalue())
+            helper.assert_not_called()
+            for text in ("INFO Peekaboo skipped", "INFO Lanes Helper skipped", "Playwright Extension not required",
+                         "DevToolsActivePort absent", "isolated headless worker"):
+                self.assertIn(text, log.getvalue())
+            with (patch.multiple(launch, DATA=data, CHROME=chrome, load=lambda **_: cfg), patch.object(launch, "run_pruner"),
+                  patch.object(launch, "current_extension_token", side_effect=AssertionError("CDP read pairing token")),
+                  patch.object(os, "execv"), patch.object(os, "umask")):
+                os.environ["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = "obsolete"
+                launch.run("chrome", ["main"])
+                self.assertNotIn("PLAYWRIGHT_MCP_EXTENSION_TOKEN", os.environ)
+                self.assertEqual(os.environ["AGENT_CHROME_TRANSPORT"], "cdp")
+                self.assertEqual(os.environ["AGENT_CHROME_NODE"], "/bin/sh")
+            cfg["chrome_transport"] = "auto"
+            for status in ("connected", "listening", "pending", "absent"):
+                with (self.subTest(status=status), patch.object(doctor, "check_remote_debugging", return_value=status),
+                      contextlib.redirect_stdout(io.StringIO()) as out):
+                    doctor.main()
+                    self.assertEqual("FAIL main Playwright Extension" in out.getvalue(), status == "absent")
+            with (patch.object(doctor, "check_remote_debugging", return_value="absent"),
+                  patch.object(doctor.os, "listdir", side_effect=PermissionError), contextlib.redirect_stdout(io.StringIO()) as out):
+                doctor.main()
+                self.assertIn("Playwright Extension not checked", out.getvalue())
+                self.assertNotIn("FAIL main Playwright Extension", out.getvalue())
+            real_stat = Path.stat
+            protected = {chrome / "Default", doctor.NATIVE_MESSAGING_DIR / f"{settings.TAB_GROUP_HOST_NAME}.json"}
+
+            def privacy_block(path, *args, **kwargs):
+                if path in protected:
+                    raise PermissionError
+                return real_stat(path, *args, **kwargs)
+
+            cfg["chrome_transport"] = "cdp"
+            with patch.object(Path, "stat", privacy_block), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(doctor.main(), 0, out.getvalue())
+                self.assertIn("profile not checked", out.getvalue())
+                self.assertIn("native host not checked", out.getvalue())
+
+    def test_doctor_passive_port_and_authenticated_broker_states(self):
+        port_file = self.home / "DevToolsActivePort"
+        state = self.home / "cdp-broker.json"
+        with (contextlib.redirect_stdout(io.StringIO()) as log,
+              patch.object(doctor.socket, "create_connection") as tcp):
+            os.mkfifo(port_file)
+            doctor.check_remote_debugging(self.home, state)
+            port_file.unlink()
+            port_file.write_text("123\nnot-a-ws-path")
+            doctor.check_remote_debugging(self.home, state)
+            tcp.assert_not_called()
+            port_file.write_text("123\n/devtools/browser/private-id")
+            tcp.side_effect = ConnectionRefusedError
+            doctor.check_remote_debugging(self.home, state)
+            tcp.side_effect = None
+            doctor.check_remote_debugging(self.home, state)
+            token = "not-a-real-broker-token"
+            state.write_text(json.dumps({"port": 456, "pid": os.getpid(), "token": token, "userDataDir": str(self.home)}))
+            state.chmod(0o600)
+            with patch.object(doctor.http.client, "HTTPConnection") as http:
+                response = http.return_value.getresponse.return_value
+                response.status = 200
+                for approval in ("pending", "rejected", "connected"):
+                    response.read.return_value = json.dumps({"ok": True, "pid": os.getpid(), "userDataDir": str(self.home),
+                        "approvalState": approval, "connected": approval == "connected"}).encode()
+                    doctor.check_remote_debugging(self.home, state)
+                    http.return_value.request.assert_called_with("GET", "/health", headers={"Authorization": "Bearer " + token})
+                state.chmod(0o644)
+                self.assertIsNone(doctor.broker_approval(state, self.home))
+                self.assertEqual(http.call_count, 3)
+            for text in ("malformed", "not listening", "approval unverified", "approval pending", "approval rejected", "broker connected"):
+                self.assertIn(text, log.getvalue())
+            self.assertNotIn(token, log.getvalue())
+            self.assertNotIn("private-id", log.getvalue())
+
     def test_profile_status_outside_lock_and_instructions(self):
         data = self.home / "user data #fixture"
         profile = data / "Default"
         profile.mkdir(parents=True)
-        with sqlite3.connect(profile / "Cookies") as db:
+        with contextlib.closing(sqlite3.connect(profile / "Cookies")) as db, db:
             db.execute("CREATE TABLE cookies(host_key,name,expires_utc,last_access_utc,creation_utc)")
             db.executemany(
                 "INSERT INTO cookies VALUES (?, ?, 0, 0, 0)",
                 [("example.org", "session"), ("other-example.org", "session")],
             )
-        with sqlite3.connect(profile / "History") as db:
+        with contextlib.closing(sqlite3.connect(profile / "History")) as db, db:
             db.execute("CREATE TABLE urls(url,last_visit_time)")
             db.executemany(
                 "INSERT INTO urls VALUES (?, 0)",
@@ -388,6 +602,22 @@ class LanesTest(unittest.TestCase):
         self.assertIn("FAIL Pinned Peekaboo", result.stdout)
         self.assertIn("WARN Lanes Helper not installed", result.stdout)
         self.assertIn("manual approval", result.stdout)
+
+    def test_update_lock_excludes_second_process(self):
+        git = self.home / "git"
+        git.write_text('#!/bin/sh\ncase " $* " in *" clone "*) echo entered; read -r gate;; esac\nexit 1\n')
+        git.chmod(0o700)
+        env = dict(self.env, PATH=f"{self.home}:{self.env['PATH']}", MCL_GIT_PLAIN="1", MCL_REPO_URL="fixture")
+        cmd = [str(ROOT / "update.sh")]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as first:
+            try:
+                self.assertTrue(select.select([first.stdout], [], [], 5)[0])
+                self.assertEqual(first.stdout.readline(), b"entered\n")
+                second = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                self.assertEqual((second.returncode, second.stdout), (0, b""))
+            finally:
+                first.communicate(b"done\n", timeout=5)
+            self.assertEqual(first.returncode, 1)
 
     def test_update_and_rollback(self):
         if os.environ.get("MCL_UPDATE_LOCKED"):
