@@ -100,6 +100,8 @@ class DetachedPageResponsePatchTest(unittest.TestCase):
         text = copy.read_text()
         self.assertIn("globalThis.__mclCreateBrowser", text)
         self.assertIn("DETACHED_PAGE_MESSAGE", text)
+        self.assertIn('process.env.PWTEST_EXTENSION_NEW_WINDOW === "true"', text)
+        self.assertNotIn('args.push("--new-window", "--open-in-background")', text)
 
 
 if __name__ == "__main__":

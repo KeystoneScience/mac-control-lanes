@@ -388,12 +388,11 @@ class ExtensionSession {
         const url = String(tab.url || tab.pendingUrl || '');
         this.tabUrls.set(tab.id, url);
         const isConnectPage = url.startsWith(CONNECT_PAGE);
-        const looksLikeNewWindowFirstTab = tab.index === undefined || tab.index === 0;
         const hasForeignOpener = tab.openerTabId !== undefined && !this.owned.has(tab.openerTabId);
         if (
           !this.initialized &&
           !hasForeignOpener &&
-          (isConnectPage || (this.ownNewWindowLaunch && looksLikeNewWindowFirstTab && (url === 'about:blank' || url === '')))
+          (isConnectPage || (this.ownNewWindowLaunch && this.initialBlankTabId === null && (url === 'about:blank' || url === '')))
         ) {
           this.owned.add(tab.id);
           if (this.initialBlankTabId === null)

@@ -106,19 +106,30 @@ def patch_bundle(path):
     open_arg = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
           args.push("--no-sandbox");
         args.push(href);"""
-    legacy_open_replacement = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
+    legacy_open_replacement_bg = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
           args.push("--no-sandbox");
         if (this._background && this._token)
           args.push("--open-in-background");
         args.push(href);"""
-    open_replacement = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
+    legacy_open_replacement_newwin = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
           args.push("--no-sandbox");
         if (this._background && this._token)
           args.push("--new-window", "--open-in-background");
         args.push(href);"""
+    open_replacement = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
+          args.push("--no-sandbox");
+        if (this._background && this._token) {
+          if (process.env.PWTEST_EXTENSION_NEW_WINDOW === "true")
+            args.push("--new-window");
+          args.push("--open-in-background");
+        }
+        args.push(href);"""
     if open_replacement not in source:
-        if source.count(legacy_open_replacement) == 1:
-            source = source.replace(legacy_open_replacement, open_replacement, 1)
+        if source.count(legacy_open_replacement_newwin) == 1:
+            source = source.replace(legacy_open_replacement_newwin, open_replacement, 1)
+            changed = True
+        elif source.count(legacy_open_replacement_bg) == 1:
+            source = source.replace(legacy_open_replacement_bg, open_replacement, 1)
             changed = True
         elif source.count(open_arg) == 1:
             source = source.replace(open_arg, open_replacement, 1)
