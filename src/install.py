@@ -44,6 +44,7 @@ from settings import (
     TAB_GROUP_EXT_ID,
     TAB_GROUP_HOST_NAME,
     atomic_write,
+    chrome_transport,
     lanes,
     load,
     resolved_paths,
@@ -308,7 +309,10 @@ def _replace_tree(staged, dest):
         raise
 
 
-def install_tab_group_extension_and_host():
+def install_tab_group_extension_and_host(cfg=None):
+    """Optional companion for the opt-in CDP transport; nothing is written for the default extension transport."""
+    if chrome_transport(load(CONFIG) if cfg is None and CONFIG.is_file() else (cfg or {})) == "extension":
+        return
     source = ROOT / "extension/tab-groups"
     if not (source / "manifest.json").is_file():
         return
@@ -598,10 +602,16 @@ def _prompt_detect_profiles(detect_mod, *, auto_profiles=True, browser_only=Fals
     text = existing_text
     added = []
     if auto_profiles:
-        detected = detect_mod.detect_profiles()
-        skip = tomllib.loads(existing_text or "").get("skip_profiles", [])
-        detected = [p for p in detected if p["directory"] not in skip and p["id"] not in skip]
-        added, rendered = detect_mod.render_config_update(detected, existing_text)
+        try:
+            detected = detect_mod.detect_profiles()
+            skip = tomllib.loads(existing_text or "").get("skip_profiles", [])
+            detected = [p for p in detected if p["directory"] not in skip and p["id"] not in skip]
+            added, rendered = detect_mod.render_config_update(detected, existing_text)
+        except ValueError:
+            if not dry:
+                raise
+            # A preview (e.g. the launchd updater, which macOS may deny Chrome's data) lists no new profiles.
+            added, rendered = [], existing_text
         if added:
             text = rendered
             if not dry:
@@ -626,7 +636,7 @@ def _prompt_detect_profiles(detect_mod, *, auto_profiles=True, browser_only=Fals
 def _bootstrap_skip_reason(cfg, skip_chrome_bootstrap):
     if not cfg.get("desktop", True):
         return "desktop disabled"
-    if cfg.get("chrome_transport", "auto") == "cdp":
+    if chrome_transport(cfg) == "cdp":
         return "native CDP"
     if skip_chrome_bootstrap:
         return "--skip-chrome-bootstrap"
@@ -714,7 +724,7 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
         install_engines(Path(temp))
         stage_release(Path(temp))
     write_runtime(node, repo)
-    install_tab_group_extension_and_host()
+    install_tab_group_extension_and_host(cfg)
     client_sync.apply(changes)
     if auto_update:
         install_launchd_agent()

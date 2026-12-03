@@ -29,6 +29,7 @@ from settings import (
     TAB_GROUP_EXT_DIR,
     TAB_GROUP_EXT_ID,
     TAB_GROUP_HOST_NAME,
+    chrome_transport,
     lanes,
     load,
     peekaboo_bridge_running,
@@ -219,21 +220,23 @@ def main():
     else:
         print("INFO bootstrap-chrome not installed (run ./install.sh to add)")
     check(CONFIG.is_file(), "User configuration")
-    host = NATIVE_MESSAGING_DIR / f"{TAB_GROUP_HOST_NAME}.json"
-    try:
-        host_installed = stat.S_ISREG(host.stat().st_mode) and os.access(BIN / "agent-tab-group-host", os.X_OK)
-    except FileNotFoundError:
-        host_installed = False
-    except PermissionError:
-        host_installed = None
-    if host_installed is True:
-        print("OK   Optional Tab Groups native host installed")
-    elif host_installed is None:
-        print("INFO Optional Tab Groups native host not checked (Chrome data unavailable)")
-    else:
-        print("INFO Optional Tab Groups native host not verified; run ./install.sh to install")
+    transport = chrome_transport(cfg)
+    if transport != "extension":
+        host = NATIVE_MESSAGING_DIR / f"{TAB_GROUP_HOST_NAME}.json"
+        try:
+            host_installed = stat.S_ISREG(host.stat().st_mode) and os.access(BIN / "agent-tab-group-host", os.X_OK)
+        except FileNotFoundError:
+            host_installed = False
+        except PermissionError:
+            host_installed = None
+        if host_installed is True:
+            print("OK   Optional Tab Groups native host installed")
+        elif host_installed is None:
+            print("INFO Optional Tab Groups native host not checked (Chrome data unavailable)")
+        else:
+            print("INFO Optional Tab Groups native host not verified; run ./install.sh to install")
     cdp_state = None
-    if cfg.get("profiles") and cfg.get("engine") != "playwright" and cfg.get("chrome_transport") != "extension":
+    if cfg.get("profiles") and transport != "extension":
         state_path = os.environ.get("AGENT_CDP_BROKER_STATE") or CONFIG.parent / "cdp-broker.json"
         cdp_state = check_remote_debugging(CHROME, state_path)
     if CONFIG.is_file():
@@ -245,14 +248,15 @@ def main():
                 check(False, f"{key} profile exists")
             except PermissionError:
                 print(f"INFO {key} profile not checked (macOS blocks this process from Chrome data)")
-            installed = _tab_group_extension_present(profile)
-            if installed is True:
-                print(f"INFO {key} Tab Groups companion {TAB_GROUP_EXT_ID} installed")
-            elif installed is None:
-                print(f"INFO {key} Tab Groups companion not checked (Chrome data unavailable)")
-            else:
-                print(f"INFO {key} optional colored Tab Groups: Load unpacked {TAB_GROUP_EXT_DIR} in chrome://extensions")
-            if cfg.get("chrome_transport") == "cdp":
+            if transport != "extension":
+                installed = _tab_group_extension_present(profile)
+                if installed is True:
+                    print(f"INFO {key} Tab Groups companion {TAB_GROUP_EXT_ID} installed")
+                elif installed is None:
+                    print(f"INFO {key} Tab Groups companion not checked (Chrome data unavailable)")
+                else:
+                    print(f"INFO {key} optional colored Tab Groups: Load unpacked {TAB_GROUP_EXT_DIR} in chrome://extensions")
+            if transport == "cdp":
                 print(f"INFO {key} Playwright Extension not required (chrome_transport=cdp)")
                 continue
             extensions = profile / "Extensions" / "mmlmfjhmonkocbjadbfplnigmagldckm"

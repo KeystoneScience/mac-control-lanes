@@ -103,6 +103,17 @@ class OnboardingTest(unittest.TestCase):
         for key in ("install_peekaboo", "ensure_peekaboo_permissions", "install_helper", "ensure_helper_accessibility"):
             self.steps[key].assert_not_called()
 
+    def test_dry_run_survives_unreadable_chrome_data(self):
+        """The launchd updater may be denied Chrome's data; its staged dry run must still pass."""
+        self._sandbox_installer()
+        self.config.write_text('[profiles.work]\ndirectory = "Default"\n')
+        denied = ValueError("Could not read Chrome Local State: [Errno 1] Operation not permitted")
+        with patch.object(detect_profiles, "detect_profiles", side_effect=denied):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(install_mod.main(["--dry-run", "--no-auto-update"]), 0)
+            with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                install_mod.main(["--no-auto-update", "--skip-chrome-bootstrap"])
+
     def test_browser_only_dry_run_and_install_preserve_existing_config(self):
         self._sandbox_installer()
         original = ('# desktop = true\n"desktop" = true # local only\nlocal_prefix = "lab"\n'
@@ -140,7 +151,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(worker["args"], ["--worker", "ci"])
         instructions = self.guidance.read_text()
         self.assertIn("`lab-chrome-headless-ci`: Headless Chrome worker", instructions)
-        self.assertIn("optional Tab Groups companion extension", instructions)
+        self.assertIn("own background window behind the user's", instructions)
         self.assertNotIn("`peekaboo-lab`", instructions)
 
     def test_new_browser_only_config_matches_detected_profile_plan_and_stays_quiet(self):
@@ -178,13 +189,16 @@ class OnboardingTest(unittest.TestCase):
         hosts = self.home / "Chrome/NativeMessagingHosts"
         config = self.home / "config"
         config.mkdir()
-        (config / "config.toml").write_text("desktop = false\n")
+        (config / "config.toml").write_text('desktop = false\nchrome_transport = "auto"\n')
         node = self.home / "node"
         node.write_text('#!/bin/sh\nprintf "%s\\n" "$1" "$AGENT_CHROME_CORE_LIB" "$MCL_CONFIG_DIR"\n')
         node.chmod(0o700)
         with patch.multiple(install_mod, ROOT=root, CURRENT=ROOT, BIN=data / "bin", DATA=data, CONFIG=config / "config.toml",
                             TAB_GROUP_EXT_DIR=installed, NATIVE_MESSAGING_DIR=hosts):
             install_mod.write_runtime(str(node), settings.DEFAULT_REPO)
+            install_mod.install_tab_group_extension_and_host({"desktop": False})  # default transport: nothing written
+            self.assertFalse(installed.exists())
+            self.assertFalse(hosts.exists())
             install_mod.install_tab_group_extension_and_host()
             self.assertEqual((installed / "obsolete.js").read_text(), "old")
             (source / "obsolete.js").unlink()

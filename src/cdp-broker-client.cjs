@@ -21,10 +21,11 @@ const BROKER_START_TIMEOUT_MS = 5000;
 const HTTP_TIMEOUT_MS = 30000;
 
 function getTransportMode() {
-  const raw = String(process.env.AGENT_CHROME_TRANSPORT || 'auto').trim().toLowerCase();
+  // The Playwright Extension unless the lane explicitly opts into CDP ("auto" or "cdp").
+  const raw = String(process.env.AGENT_CHROME_TRANSPORT || 'extension').trim().toLowerCase();
   if (raw === 'cdp' || raw === 'extension' || raw === 'auto')
     return raw;
-  return 'auto';
+  return 'extension';
 }
 
 function isTcpPortListening(port, host = '127.0.0.1', timeoutMs = 400) {

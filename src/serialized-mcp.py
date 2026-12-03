@@ -63,7 +63,7 @@ DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
 CACHE_VERSION = 2
 DEFAULT_PEEKABOO_IDLE_TIMEOUT = 600.0
 DEFAULT_LOCK_WAIT_TIMEOUT = 30.0
-DEFAULT_CHROME_CALL_TIMEOUT = 180.0
+DEFAULT_CHROME_CALL_TIMEOUT = 0.0  # no cap unless AGENT_CHROME_CALL_TIMEOUT is set
 CHROME_HIDDEN_TOOLS = frozenset((
     "browser_start_video",
     "browser_stop_video",
@@ -147,8 +147,7 @@ def chrome_instructions():
     hint = f" Use: {use_hint}" if use_hint else ""
     return (
         f"Chrome profile {identity} on this Mac.{hint} Call `{PROFILE_AUTH_TOOL_NAME}` if unsure which profile (read-only).\n"
-        "Defaults: shared Chrome window with your own colored per-session tab group and inactive new tabs (set `PWTEST_EXTENSION_NEW_WINDOW=true` for a separate window); other agents may share this profile in their own tab groups—use only your own tabs.\n"
-        "Speed & tokens: batch multi-step form/inspection steps in `browser_run_code_unsafe` with short per-step timeouts (e.g. `{timeout: 8000}`), slice/filter returned text instead of dumping full `innerText`, and prefer `browser_snapshot(depth: 4)` without `boxes: true` unless coordinates are needed.\n"
+        "Defaults: own background window behind the user's, per-session tab group, inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
         "Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "If your provider allows it, solve CAPTCHAs.\n"
         "2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"
@@ -188,7 +187,6 @@ def peekaboo_instructions():
         "Lifecycle: idle backend stops after 10 min (restarts lazily; re-snapshot if expired); temp captures >24h are pruned; also handles a user's unattached Chrome tab via AX.\n"
         f"{bug_to_pr_line()}"
     )
-
 
 PID_TARGET_RE = re.compile(r"^PID:([1-9][0-9]*)$")
 TCC_OBSERVE_TOOLS = frozenset(("inspect_ui", "see", "dialog", "verify_state"))
@@ -945,7 +943,8 @@ def chrome_serialize_handshake_enabled():
 
 
 def chrome_all_tools_enabled():
-    return os.environ.get("AGENT_CHROME_ALL_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
+    """Every browser tool is listed; AGENT_CHROME_ALL_TOOLS=0 hides the rarely used recording/tracing ones."""
+    return os.environ.get("AGENT_CHROME_ALL_TOOLS", "").strip().lower() not in ("0", "false", "no", "off")
 
 
 def chrome_compact_responses_enabled():
@@ -960,7 +959,7 @@ def chrome_call_timeout():
             return None if val <= 0 else max(0.1, val)
         except ValueError:
             pass
-    return DEFAULT_CHROME_CALL_TIMEOUT
+    return DEFAULT_CHROME_CALL_TIMEOUT or None
 
 
 class LockTimeoutError(RuntimeError):
@@ -1150,6 +1149,15 @@ def compact_chrome_response(tool_name, response_line):
             name = header[4:].strip()
             if name == "Ran Playwright code":
                 changed = True
+                continue
+            if name == "Events":
+                kept_lines = [ln for ln in body.splitlines() if not ln.strip().startswith("- New console entries:")]
+                if kept_lines != body.splitlines():
+                    changed = True
+                if any(ln.strip() for ln in kept_lines):
+                    out_sections.append(header + "\n" + "\n".join(kept_lines) + "\n")
+                else:
+                    changed = True
                 continue
             if name == "Page":
                 kept_lines = [ln for ln in body.splitlines() if not re.match(r"^- Console:\s*0 errors\b", ln.strip())]
@@ -2439,8 +2447,7 @@ def handle_tool_call(message, line):
             response = add_headless_restart_note(response)
         write_line(response)
     except CallCancelledError:
-        if chrome:
-            recycle_stuck_backend(proc, active_gen)
+        pass  # MCP sends no reply for a cancelled request; the backend and its tabs stay as they are.
     except CallTimeoutError as exc:
         if chrome:
             recycle_stuck_backend(proc, active_gen)
@@ -2742,11 +2749,11 @@ try:
             cancel_id = cancel_params.get("requestId") if isinstance(cancel_params, dict) else None
             if isinstance(cancel_id, (str, int)) and not isinstance(cancel_id, bool):
                 with pending_lock:
-                    cancelled_requests.add(cancel_id)
                     for (_, p_id), waiter in list(pending.items()):
                         if p_id == cancel_id:
+                            # Free this session for its next call; the backend still gets the cancel below.
+                            cancelled_requests.add(cancel_id)
                             waiter[0].set()
-            continue
 
         # Notifications or replies to server-initiated requests: forward only if backend is running.
         with backend_lock:

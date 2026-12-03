@@ -1026,10 +1026,8 @@ private final class SocketServer {
     }
 
     private func handleClient(_ fd: Int32) {
-        var timeout = timeval(tv_sec: 2, tv_usec: 0)
-        let size = socklen_t(MemoryLayout<timeval>.size)
-        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size) == 0 else { return }
+        var sndTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         let deadlineNs: UInt64 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &+ 2_000_000_000
         var buffer = Data()

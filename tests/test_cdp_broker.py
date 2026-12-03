@@ -87,6 +87,7 @@ class CDPBrokerTest(unittest.TestCase):
         res = subprocess.run(
             [self.node, "-e", script],
             env=env,
+            cwd=str(ROOT),  # the scripts require('./src/...'); the updater runs tests from elsewhere
             capture_output=True,
             text=True,
             check=False,
@@ -246,10 +247,10 @@ const { CDPBroker } = require(__BROKER__);
   const rootTargetsBlocked = await expectRejected(() => c1.rpc('Target.getTargets', {}));
   const vBrowserTargetsBlocked = await expectRejected(() => c1.rpc('Target.getTargets', {}, vBrowser.sessionId));
   const sessionEscapeBlocked = await expectRejected(() => c1.rpc('Target.attachToTarget', { targetId: 'user-tab-p41' }, c1TabSession));
-  const sessionBrowserCloseBlocked = await expectRejected(() => c1.rpc('Browser.close', {}, c1TabSession));
+  const sessionExtBlocked = await expectRejected(() => c1.rpc('Extensions.loadUnpacked', { path: '/tmp' }, c1TabSession));
   const crossTabBlocked = await expectRejected(() => c1.rpc('Page.navigate', { url: 'https://evil.example' }, c2TabSession));
 
-  // Verify bringToFront and Browser.setDownloadBehavior are forwarded to Chrome
+  // Verify bringToFront and Browser.setDownloadBehavior never mutate Chrome
   await c1.rpc('Page.bringToFront', {}, c1TabSession);
   await c1.rpc('Target.activateTarget', { targetId: s1.targetId });
   await c1.rpc('Browser.setDownloadBehavior', { behavior: 'deny' });
@@ -321,7 +322,7 @@ const { CDPBroker } = require(__BROKER__);
     rootTargetsBlocked,
     vBrowserTargetsBlocked,
     sessionEscapeBlocked,
-    sessionBrowserCloseBlocked,
+    sessionExtBlocked,
     crossTabBlocked,
     c1Cookie: cookies1.cookies[0].name,
     c2Cookie: cookies2.cookies[0].name,
@@ -353,7 +354,7 @@ const { CDPBroker } = require(__BROKER__);
         self.assertTrue(data["rootTargetsBlocked"])
         self.assertTrue(data["vBrowserTargetsBlocked"])
         self.assertTrue(data["sessionEscapeBlocked"])
-        self.assertTrue(data["sessionBrowserCloseBlocked"])
+        self.assertTrue(data["sessionExtBlocked"])
         self.assertTrue(data["crossTabBlocked"])
         self.assertEqual(data["c1Cookie"], "net_cookie_" + data["c1TabSession"])
         self.assertEqual(data["c2Cookie"], "net_cookie_" + data["c2TabSession"])
@@ -368,8 +369,8 @@ const { CDPBroker } = require(__BROKER__);
         self.assertEqual(data["close2"], {"closed": 1, "connected": True})
         self.assertEqual(data["remainingTargets"], ["user-tab-default", "user-tab-p41"])
         self.assertFalse(data["sawRootAutoAttach"])
-        self.assertTrue(data["sawBringToFront"])
-        self.assertTrue(data["sawSetDownload"])
+        self.assertFalse(data["sawBringToFront"])
+        self.assertFalse(data["sawSetDownload"])
         self.assertTrue(data["stateFileGone"])
 
     def test_approval_timeout_no_crash_deny_remembered_and_unclaimed_lease(self):
@@ -776,6 +777,8 @@ const assert = require('assert/strict');
   process.env.AGENT_CHROME_USER_DATA_DIR = {json.dumps(str(dir_b))};
   const pathB = getBrokerStatePath();
   assert.equal(getBrokerStatePath({json.dumps(str(dir_a))}), pathA);
+  delete process.env.AGENT_CHROME_TRANSPORT;
+  assert.equal(client.getTransportMode(), 'extension');  // CDP only when a lane opts in
   process.env.AGENT_CHROME_TRANSPORT = 'auto';
   const rAuto = await createBrokerBrowser({{
     playwright: {{}},

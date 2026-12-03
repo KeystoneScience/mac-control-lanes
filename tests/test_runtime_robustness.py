@@ -1180,6 +1180,50 @@ for line in sys.stdin:
         self.assertFalse(r3["result"].get("isError", False))
         self.assertIn("recovered-ok", r3["result"]["content"][0]["text"])
 
+    def test_35_chrome_cancel_frees_session_and_keeps_backend(self):
+        """A cancelled call frees the session for the next call; the backend (and its tabs) keeps running and sees the cancel."""
+        seen = self.home / "cancel-seen.log"
+        backend = self._write_script(
+            "backend_ch_cancel.py",
+            f"""
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method") == "notifications/cancelled":
+        open({str(seen)!r}, "a").write(json.dumps(req["params"]) + "\\n")
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {{"protocolVersion": "2025-06-18", "capabilities": {{"tools": {{}}}}, "serverInfo": {{"name": "cx", "version": "1"}}}}
+    elif m == "tools/list":
+        res = {{"tools": [{{"name": "browser_run_code_unsafe", "inputSchema": {{"type": "object"}}}}]}}
+    elif ((req.get("params") or {{}}).get("arguments") or {{}}).get("hang"):
+        continue  # never answers, like a stuck frame
+    else:
+        res = {{"content": [{{"type": "text", "text": f"pid={{os.getpid()}}"}}]}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": req["id"], "result": res}}), flush=True)
+""",
+        )
+        cmd = [
+            sys.executable, "-I", str(SRC / "serialized-mcp.py"), "ch-cancel", "--chrome", "--",
+            sys.executable, "-I", str(backend),
+        ]
+        client = RpcClient(cmd, dict(self.env, AGENT_LOCK_WAIT_TIMEOUT="2.0"))
+        self.addCleanup(client.close)
+        client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        client.wait_id(1)
+        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {}}})
+        first = client.wait_id(2, timeout=3.0)["result"]["content"][0]["text"]
+        client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {"hang": True}}})
+        time.sleep(0.3)
+        client.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3, "reason": "user"}})
+        client.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_run_code_unsafe", "arguments": {}}})
+        after = client.wait_id(4, timeout=3.0)["result"]["content"][0]["text"]
+        self.assertEqual(after, first)  # same backend process: nothing was killed
+        self.assertIsNone(client.wait_id(3, timeout=0.3))  # no reply for the cancelled request
+        self.assertIn('"requestId": 3', seen.read_text())
+
     def test_34_chrome_strips_isolated_context_and_compacts_responses_and_tools(self):
         """Verify isolatedContext stripping, schema pruning, and response token compaction."""
         backend = self._write_script(
@@ -1236,9 +1280,19 @@ for line in sys.stdin:
         tool_names = {t["name"] for t in client.wait_id(2)["result"]["tools"]}
         self.assertIn("browser_run_code_unsafe", tool_names)
         self.assertIn("browser_mouse_click_xy", tool_names)
-        self.assertNotIn("browser_start_video", tool_names)
-        self.assertNotIn("browser_video_show_actions", tool_names)
-        self.assertNotIn("browser_annotate", tool_names)
+        # Every tool stays listed by default; AGENT_CHROME_ALL_TOOLS=0 hides the rarely used ones.
+        self.assertIn("browser_start_video", tool_names)
+        self.assertIn("browser_annotate", tool_names)
+        lean = RpcClient([*cmd[:3], "ch-compact-lean", *cmd[4:]], dict(self.env, AGENT_CHROME_ALL_TOOLS="0"))
+        self.addCleanup(lean.close)
+        lean.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+        lean.wait_id(1)
+        lean.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        lean_names = {t["name"] for t in lean.wait_id(2)["result"]["tools"]}
+        self.assertIn("browser_run_code_unsafe", lean_names)
+        self.assertNotIn("browser_start_video", lean_names)
+        self.assertNotIn("browser_video_show_actions", lean_names)
+        self.assertNotIn("browser_annotate", lean_names)
 
         # isolatedContext must be stripped before reaching backend
         client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_tabs", "arguments": {"action": "new", "isolatedContext": "agent-e"}}})
@@ -1252,7 +1306,7 @@ for line in sys.stdin:
         self.assertIn("### Result\n42", t4)
         self.assertIn("Page URL: https://example.com", t4)
         self.assertNotIn("### Ran Playwright code", t4)
-        self.assertIn("New console entries", t4)
+        self.assertNotIn("New console entries", t4)
         self.assertNotIn("Console: 0 errors", t4)
         self.assertIn('- link "Go" [ref=e1]\n', t4)
         self.assertIn("- generic [ref=e2] [cursor=pointer]: CustomDiv", t4)

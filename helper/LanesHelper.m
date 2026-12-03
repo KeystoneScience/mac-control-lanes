@@ -907,11 +907,10 @@ static NSDictionary<NSString *, NSNumber *> *keyCodeMap(void) {
 @end
 
 static void handleClientConnection(int cfd, LanesHelperEngine *engine, dispatch_queue_t engineQueue) {
-    struct timeval timeout;
-    timeout.tv_sec = 2;
-    timeout.tv_usec = 0;
-    if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) return;
+    struct timeval sndTimeout;
+    sndTimeout.tv_sec = 2;
+    sndTimeout.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, sizeof(sndTimeout));
 
     @autoreleasepool {
         uint64_t deadlineNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 2000000000ULL;

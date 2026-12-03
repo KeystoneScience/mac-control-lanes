@@ -8,8 +8,7 @@ DETACHED_PAGE_MESSAGE = (
     "- No page attached: Chrome disconnected the agent from this tab, usually because another extension "
     "(such as a password manager) showed a popup in it. The tab is still open, and your next browser call "
     "reconnects to it once the popup is gone. If it stays disconnected, close the popup (for example, press "
-    "Escape in that Chrome window with peekaboo) or navigate again. To prevent password-manager detaches "
-    "permanently, enable chrome://inspect/#remote-debugging in Chrome for native CDP."
+    "Escape in that Chrome window with peekaboo) or navigate again."
 )
 
 
@@ -117,7 +116,7 @@ def patch_bundle(path):
     open_replacement = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
           args.push("--no-sandbox");
         if (this._background && this._token) {
-          if (process.env.PWTEST_EXTENSION_NEW_WINDOW === "true")
+          if (process.env.PWTEST_EXTENSION_NEW_WINDOW !== "false")
             args.push("--new-window");
           args.push("--open-in-background");
         }
