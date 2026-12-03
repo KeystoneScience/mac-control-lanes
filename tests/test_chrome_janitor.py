@@ -51,8 +51,8 @@ class FakeSocket extends EventEmitter {{
   const sock = new FakeSocket();
   const sess = new ExtensionSession(sock);
 
-  // Initial connect/blank tab opened inside an existing Chrome window (index > 0) before extension.initialized
-  sock.emit('message', JSON.stringify({{ method: 'chrome.tabs.onCreated', params: [{{ id: 10, index: 5, url: 'about:blank' }}] }}));
+  // Initial connect/blank tab before extension.initialized
+  sock.emit('message', JSON.stringify({{ method: 'chrome.tabs.onCreated', params: [{{ id: 10, url: 'about:blank' }}] }}));
   sock.emit('message', JSON.stringify({{ method: 'extension.initialized', params: [] }}));
   // User drags tab 99 into the group (no openerTabId -> must never be owned or closed)
   sock.emit('message', JSON.stringify({{ method: 'chrome.tabs.onCreated', params: [{{ id: 99, url: 'https://user.example' }}] }}));

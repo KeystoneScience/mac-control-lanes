@@ -140,7 +140,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(worker["args"], ["--worker", "ci"])
         instructions = self.guidance.read_text()
         self.assertIn("`lab-chrome-headless-ci`: Headless Chrome worker", instructions)
-        self.assertIn("optional Tab Groups companion extension", instructions)
+        self.assertIn("own background window behind the user's", instructions)
         self.assertNotIn("`peekaboo-lab`", instructions)
 
     def test_new_browser_only_config_matches_detected_profile_plan_and_stays_quiet(self):
@@ -178,13 +178,16 @@ class OnboardingTest(unittest.TestCase):
         hosts = self.home / "Chrome/NativeMessagingHosts"
         config = self.home / "config"
         config.mkdir()
-        (config / "config.toml").write_text("desktop = false\n")
+        (config / "config.toml").write_text('desktop = false\nchrome_transport = "auto"\n')
         node = self.home / "node"
         node.write_text('#!/bin/sh\nprintf "%s\\n" "$1" "$AGENT_CHROME_CORE_LIB" "$MCL_CONFIG_DIR"\n')
         node.chmod(0o700)
         with patch.multiple(install_mod, ROOT=root, CURRENT=ROOT, BIN=data / "bin", DATA=data, CONFIG=config / "config.toml",
                             TAB_GROUP_EXT_DIR=installed, NATIVE_MESSAGING_DIR=hosts):
             install_mod.write_runtime(str(node), settings.DEFAULT_REPO)
+            install_mod.install_tab_group_extension_and_host({"desktop": False})  # default transport: nothing written
+            self.assertFalse(installed.exists())
+            self.assertFalse(hosts.exists())
             install_mod.install_tab_group_extension_and_host()
             self.assertEqual((installed / "obsolete.js").read_text(), "old")
             (source / "obsolete.js").unlink()

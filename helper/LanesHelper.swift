@@ -148,30 +148,6 @@ private final class HelperEngine {
         dryRun || AXIsProcessTrusted() || CGPreflightPostEventAccess()
     }
 
-    private func sessionState() -> (state: String, reason: String?) {
-        if dryRun && ProcessInfo.processInfo.environment["MCL_HELPER_TEST_FORCE_LOCKED"] == "1" { return ("locked", "macOS session is locked (forced test)") }
-        if dryRun && ProcessInfo.processInfo.environment["MCL_HELPER_TEST_FORCE_SESSION_UNKNOWN"] == "1" { return ("unknown", "macOS session state unknown (forced test)") }
-        if dryRun { return ("active", nil) }
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return ("unknown", "CGSessionCopyCurrentDictionary returned nil; refusing input outside verified GUI session")
-        }
-        if let value = dict["CGSSessionScreenIsLocked"] {
-            guard let locked = value as? NSNumber else { return ("unknown", "Invalid screen lock state") }
-            if locked.boolValue { return ("locked", "macOS screen is locked") }
-        }
-        guard let onConsole = dict[kCGSessionOnConsoleKey as String] as? NSNumber else {
-            return ("unknown", "Invalid console session state")
-        }
-        guard onConsole.boolValue else {
-            return ("locked", "GUI session is not on active console")
-        }
-        guard let loginDone = dict[kCGSessionLoginDoneKey as String] as? NSNumber else {
-            return ("unknown", "Invalid GUI session login state")
-        }
-        if !loginDone.boolValue { return ("locked", "GUI session login not complete") }
-        return ("active", nil)
-    }
-
     func isProcessAlive(_ pid: pid_t) -> Bool {
         pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
     }
@@ -348,38 +324,18 @@ private final class HelperEngine {
         guard let op = req["op"] as? String else {
             return ["ok": false, "error": "missing op"]
         }
-        var noActivate = false
-        if ["click", "type", "key"].contains(op) {
-            let (state, reason) = sessionState()
-            guard state == "active" else {
-                return ["ok": false, "error": state == "locked" ? "screen_locked" : "session_state_unknown",
-                        "sessionState": state, "reason": reason ?? state]
-            }
-            if let value = req["noActivate"] {
-                guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
-                    return ["ok": false, "error": "invalid_argument"]
-                }
-                noActivate = flag.boolValue
-            }
-        }
         switch op {
         case "status":
             lock.lock()
             let cached = Array(axEnabledPids.keys).sorted()
             lock.unlock()
-            let (state, reason) = sessionState()
-            var response: [String: Any] = [
-                "sessionState": state,
-                "supportsNoActivate": true,
+            return [
                 "ok": true,
                 "trusted": AXIsProcessTrusted(),
                 "postEvent": CGPreflightPostEventAccess(),
                 "pid": Int(getpid()),
                 "cachedPids": cached.map { Int($0) },
             ]
-
-            response["sessionReason"] = reason
-            return response
 
         case "enable-ax":
             guard let rawPid = req["pid"], let pid = parsePid(rawPid) else {
@@ -419,7 +375,7 @@ private final class HelperEngine {
                 windowID: wid,
                 point: CGPoint(x: x, y: y),
                 button: button,
-                count: count, noActivate: noActivate)
+                count: count)
 
         case "type":
             guard let rawPid = req["pid"],
@@ -438,9 +394,7 @@ private final class HelperEngine {
                 wid = parsedWid
             }
             let method = (req["method"] as? String)?.lowercased()
-            return observeFrontmost(pid: pid) {
-                backgroundType(pid: pid, windowID: wid, text: text, preferredMethod: method, noActivate: noActivate)
-            }
+            return backgroundType(pid: pid, windowID: wid, text: text, preferredMethod: method)
 
         case "key":
             guard let rawPid = req["pid"],
@@ -458,23 +412,11 @@ private final class HelperEngine {
                 }
                 wid = parsedWid
             }
-            return observeFrontmost(pid: pid) {
-                backgroundKey(pid: pid, windowID: wid, chord: chord, noActivate: noActivate)
-            }
+            return backgroundKey(pid: pid, windowID: wid, chord: chord)
 
         default:
             return ["ok": false, "error": "unknown op: \(op)"]
         }
-    }
-
-    private func observeFrontmost(pid: pid_t, action: () -> [String: Any]) -> [String: Any] {
-        let before = dryRun ? 0 : frontmostPid()
-        var result = action()
-        guard result["ok"] as? Bool == true || result["error"] as? String == "outcome_unknown" else { return result }
-        let after = dryRun ? 0 : frontmostPid()
-        result["frontmostUnchanged"] = before == after
-        result["activated"] = after == pid && before != pid
-        return result
     }
 
     private func enableAX(pid: pid_t) -> [String: Any] {
@@ -568,7 +510,7 @@ private final class HelperEngine {
         windowID: CGWindowID,
         point: CGPoint,
         button: String,
-        count: Int, noActivate: Bool) -> [String: Any]
+        count: Int) -> [String: Any]
     {
         guard hasEventPermission() else {
             return ["ok": false, "error": "accessibility_not_granted"]
@@ -609,8 +551,8 @@ private final class HelperEngine {
 
         let beforeFront = frontmostPid()
         let windowPoint = CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY)
-        let targetFocused = !noActivate && SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
-        if !noActivate { usleep(12_000) }
+        let targetFocused = SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID)
+        usleep(12_000)
 
         func stampAndPost(_ type: CGEventType, clickState: Int64) {
             guard let ev = CGEvent(
@@ -651,9 +593,14 @@ private final class HelperEngine {
         ]
     }
 
-    private func withVerifiedFocus(pid: pid_t, windowID: CGWindowID?,
-                                   action: (AXUIElement, String) -> [String: Any]?) -> [String: Any]? {
-        guard AXIsProcessTrusted() else { return ["ok": false, "error": "ax_field_unverified"] }
+    /// Fastest typing path: insert text directly into the focused AX text element
+    /// via AXSelectedText or AXValue + AXSelectedTextRange splice.
+    /// Returns the method used, nil to fall back to key events, or `axOutcomeUnknown` when a write
+    /// timed out (the app may still apply it, so typing again could duplicate the text).
+    private static let axOutcomeUnknown = "outcome_unknown"
+
+    private func tryAXType(pid: pid_t, windowID: CGWindowID?, text: String) -> String? {
+        guard !dryRun, AXIsProcessTrusted() else { return nil }
         _ = enableAX(pid: pid)
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
@@ -662,17 +609,14 @@ private final class HelperEngine {
         guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
               let rawFocused = focusedRef,
               CFGetTypeID(rawFocused) == AXUIElementGetTypeID()
-        else { return ["ok": false, "error": windowID == nil ? "ax_field_unverified" : "window_target_unverified"] }
+        else { return nil }
         let focused = rawFocused as! AXUIElement
         AXUIElementSetMessagingTimeout(focused, 0.25)
 
-        if let targetWid = windowID {
-            guard let focusedWid = SkyLightBridge.windowID(for: focused) else {
-                return ["ok": false, "error": "window_target_unverified"]
-            }
-            guard focusedWid == targetWid else {
-                return ["ok": false, "error": "wrong_window_focused", "pid": Int(pid),
-                                 "windowId": Int(targetWid), "focusedWindowId": Int(focusedWid)]
+        // For window-scoped typing, only write if the focused AX element belongs to the requested window.
+        if let requestedWid = windowID {
+            guard let focusedWid = SkyLightBridge.windowID(for: focused), focusedWid == requestedWid else {
+                return nil
             }
         }
 
@@ -680,36 +624,17 @@ private final class HelperEngine {
         let role: String = (AXUIElementCopyAttributeValue(focused, kAXRoleAttribute as CFString, &roleRef) == .success)
             ? ((roleRef as? String) ?? "")
             : ""
-        var subroleRef: CFTypeRef?
-        let subroleStatus = AXUIElementCopyAttributeValue(focused, kAXSubroleAttribute as CFString, &subroleRef)
-        let subrole = subroleRef as? String
-        let secureRole = kAXSecureTextFieldSubrole as String
-        if role == secureRole || subrole == secureRole {
-            return ["ok": false, "error": "secure_text_field"]
-        }
-        guard !role.isEmpty, subroleStatus == .attributeUnsupported || subroleStatus == .noValue ||
-                (subroleStatus == .success && subrole != nil) else {
-            return ["ok": false, "error": "ax_field_unverified"]
-        }
-        return action(focused, role)
-    }
-
-    private func tryAXType(pid: pid_t, focused: AXUIElement, role: String, text: String) -> [String: Any]? {
         let textRoles: Set<String> = ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField", "AXWebArea"]
 
         // Path A: AXSelectedText replaces selection / inserts at caret instantaneously.
         var selSettable: DarwinBoolean = false
         if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &selSettable) == .success,
            selSettable.boolValue,
-           textRoles.contains(role)
+           (role.isEmpty || textRoles.contains(role))
         {
             let setErr = AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString)
-            if setErr == .success {
-                return ["ok": true, "pid": Int(pid), "typed": text.count, "method": "ax_selected_text"]
-            }
-            if setErr == .cannotComplete {
-                return ["ok": false, "error": "outcome_unknown", "reason": "AXSelectedText write timed out or could not complete"]
-            }
+            if setErr == .success { return "ax_selected_text" }
+            if setErr == .cannotComplete { return Self.axOutcomeUnknown }
         }
 
         // Path B: AXValue splice at AXSelectedTextRange (for native text controls where AXSelectedText is read-only).
@@ -719,10 +644,14 @@ private final class HelperEngine {
            AXUIElementIsAttributeSettable(focused, kAXValueAttribute as CFString, &valSettable) == .success,
            valSettable.boolValue
         {
+            // Require a confirmed string-valued AXValue read before splicing or using the empty-field shortcut.
             var curRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &curRef) == .success,
-                  let rawCur = curRef, CFGetTypeID(rawCur) == CFStringGetTypeID(), let curStr = rawCur as? NSString else {
-                return ["ok": false, "error": "ax_field_unverified"]
+                  let rawCur = curRef,
+                  CFGetTypeID(rawCur) == CFStringGetTypeID(),
+                  let curStr = rawCur as? NSString
+            else {
+                return nil
             }
             var rangeRef: CFTypeRef?
             var selRange = CFRange(location: 0, length: 0)
@@ -743,24 +672,18 @@ private final class HelperEngine {
                     in: NSRange(location: selRange.location, length: selRange.length),
                     with: text)
                 let setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, updated as CFString)
+                if setErr == .cannotComplete { return Self.axOutcomeUnknown }
                 if setErr == .success {
                     var newSel = CFRange(location: selRange.location + (text as NSString).length, length: 0)
                     if let axRange = AXValueCreate(.cfRange, &newSel) {
                         _ = AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, axRange)
                     }
-                    return ["ok": true, "pid": Int(pid), "typed": text.count, "method": "ax_value"]
-                }
-                if setErr == .cannotComplete {
-                    return ["ok": false, "error": "outcome_unknown", "reason": "AXValue splice timed out or could not complete"]
+                    return "ax_value"
                 }
             } else if curStr.length == 0 {
                 let setErr = AXUIElementSetAttributeValue(focused, kAXValueAttribute as CFString, text as CFString)
-                if setErr == .success {
-                    return ["ok": true, "pid": Int(pid), "typed": text.count, "method": "ax_value"]
-                }
-                if setErr == .cannotComplete {
-                    return ["ok": false, "error": "outcome_unknown", "reason": "AXValue write timed out or could not complete"]
-                }
+                if setErr == .success { return "ax_value" }
+                if setErr == .cannotComplete { return Self.axOutcomeUnknown }
             }
         }
         return nil
@@ -779,7 +702,7 @@ private final class HelperEngine {
         }
     }
 
-    private func backgroundType(pid: pid_t, windowID: CGWindowID?, text: String, preferredMethod: String?, noActivate: Bool) -> [String: Any] {
+    private func backgroundType(pid: pid_t, windowID: CGWindowID?, text: String, preferredMethod: String? = nil) -> [String: Any] {
         guard hasEventPermission() else {
             return ["ok": false, "error": "accessibility_not_granted"]
         }
@@ -791,13 +714,15 @@ private final class HelperEngine {
         }
 
         let totalChars = text.count
-        if !dryRun, let result = withVerifiedFocus(pid: pid, windowID: windowID, action: { focused, role in
-            preferredMethod == "cgevent" ? nil : tryAXType(pid: pid, focused: focused, role: role, text: text)
-        }) {
-            return result
+        if !dryRun && preferredMethod != "cgevent", let axMethod = tryAXType(pid: pid, windowID: windowID, text: text) {
+            if axMethod == Self.axOutcomeUnknown {
+                return ["ok": false, "error": "outcome_unknown", "pid": Int(pid),
+                        "reason": "AX text write timed out; the text may already be in the field"]
+            }
+            return ["ok": true, "pid": Int(pid), "typed": totalChars, "method": axMethod]
         }
 
-        if let windowID, !dryRun && !noActivate {
+        if let windowID, !dryRun {
             if !SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID) {
                 return ["ok": false, "error": "window_not_targeted", "pid": Int(pid), "windowId": Int(windowID)]
             }
@@ -853,7 +778,7 @@ private final class HelperEngine {
         return resp
     }
 
-    private func backgroundKey(pid: pid_t, windowID: CGWindowID?, chord: String, noActivate: Bool) -> [String: Any] {
+    private func backgroundKey(pid: pid_t, windowID: CGWindowID?, chord: String) -> [String: Any] {
         guard hasEventPermission() else {
             return ["ok": false, "error": "accessibility_not_granted"]
         }
@@ -890,10 +815,7 @@ private final class HelperEngine {
         if dryRun {
             return ["ok": true, "dryRun": true, "pid": Int(pid), "chord": chord]
         }
-        if noActivate, let refusal = withVerifiedFocus(pid: pid, windowID: windowID, action: { _, _ in nil }) {
-            return refusal
-        }
-        if let windowID, !noActivate {
+        if let windowID {
             if !SkyLightBridge.activateWindowTargetOnly(pid: pid, windowID: windowID) {
                 return ["ok": false, "error": "window_not_targeted", "pid": Int(pid), "windowId": Int(windowID)]
             }
@@ -1104,10 +1026,8 @@ private final class SocketServer {
     }
 
     private func handleClient(_ fd: Int32) {
-        var timeout = timeval(tv_sec: 2, tv_usec: 0)
-        let size = socklen_t(MemoryLayout<timeval>.size)
-        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size) == 0 else { return }
+        var sndTimeout = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         let deadlineNs: UInt64 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &+ 2_000_000_000
         var buffer = Data()

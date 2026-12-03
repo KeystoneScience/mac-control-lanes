@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from settings import (CHROME, CONF, DATA, DEFAULT_REPO, DEPS, SRC, TAB_GROUP_EXT_ID, atomic_write,
-                      lanes, load, peekaboo_bridge_running, resolved_paths, worker_paths)
+                      chrome_transport, lanes, load, peekaboo_bridge_running, resolved_paths, worker_paths)
 
 
 def current_extension_token(profile_dir):
@@ -142,7 +142,7 @@ def run(kind, args):
             raise ValueError(f"Chrome profile directory does not exist: {directory}")
         env = os.environ
         engine = cfg.get("engine", "patchright")
-        transport = cfg.get("chrome_transport", "auto") if engine == "patchright" else "extension"
+        transport = chrome_transport(cfg)
         ensure_short_sockets_dir(env)
         env.update(
             AGENT_CHROME_TRANSPORT=transport,

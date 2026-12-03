@@ -8,10 +8,11 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 
 ## Key capabilities
 
-- **Native macOS desktop (`peekaboo`):** Background-first by default — blocks unnecessary foreground focus steals on app launch (`open -g`) and read-only observation (`inspect_ui`/`see`/`image`), while still allowing `foreground: true` and temporary clipboard on interactive actions when genuinely needed. Set `allow_foreground = false` on the owning Mac to enforce strict background-only mode. The per-app locks and lazy bridge startup are unchanged.
+- **Unified native control (`peekaboo`):** One full-capability desktop lane per Mac. Targeted actions run in the background without focusing apps or moving the cursor; pass `foreground: true` only when foreground input is needed. Per-app locking lets parallel agents work on different apps simultaneously; idle Peekaboo stops after 10 minutes and restarts lazily.
 - **Electron background helper (`Lanes Helper.app`):** An invisible (`LSBackgroundOnly`, no Dock or menu-bar icon) LaunchAgent compiled locally from `helper/` with Command Line Tools (`swiftc` / `clang`, no Xcode required). It enables `AXManualAccessibility` + `AXEnhancedUserInterface` per PID and provides `CGEventPostToPid` / SkyLight background click and typing fallbacks for Electron apps (VS Code, Discord, Slack, Claude). It signs with an existing `Developer ID Application` or `Apple Development` identity when available (keeping Accessibility grants across rebuilds); otherwise run `scripts/create-local-signing-identity.sh` once to create a local self-signed identity that the helper build uses automatically (same effect). With ad-hoc signing, `install.sh` and `update.sh` skip rebuilding unless `helper/` source changes, and if a helper update changes the binary, `update.sh` notifies you to re-enable it once in Accessibility.
-- **Signed-in Chrome (`chrome-<id>`):** Patchright's `chrome_transport = "auto"` tries native CDP with Chrome's approval and can fall back to the Playwright Extension. Use `"cdp"` to rule out extension fallback and pairing-token reads, or `"extension"` to use only the extension. The `playwright` engine supports only the extension path (`auto` or `extension`). Native CDP controls only tabs opened by the session; to reuse a user's tab, ask for its URL (sharing a tab into the session is specific to the Playwright Extension). Under the extension path, each session opens in the background with a per-session tab group and inactive new tabs, cleans up unused initial `about:blank` tabs, and detaches `chrome.debugger` after 45 s of inactivity (`AGENT_CHROME_IDLE_DETACH_TIMEOUT`; `0` disables) to clear Chrome's yellow infobar without closing tabs, transparently re-attaching on the next tool call. Multiple agents can share the same profile concurrently.
-  - *Optional tip:* if you also want to suppress the extension's yellow infobar during active tool calls, launch Chrome with `--silent-debugger-extension-api` (only applies when Chrome is started with that flag; `mac-control-lanes` never restarts your running Chrome).
+- **Concurrent real Chrome profiles (`chrome-<id>`):** Each session opens in its own normal Chrome window behind the user's with a per-session tab group and inactive new tabs (no focus steal). Unused initial `about:blank` tabs are cleaned up automatically once the first real tab exists (never touching user tabs), and `chrome.debugger` automatically detaches after 45 s of inactivity (configurable via `AGENT_CHROME_IDLE_DETACH_TIMEOUT`; `0` disables) to clear Chrome's yellow debugging infobar without closing tabs, transparently re-attaching on the next tool call. Multiple agents can share the same profile concurrently in separate windows.
+  - *Optional tip:* if you also want to suppress the yellow infobar during active tool calls, launch Chrome with `--silent-debugger-extension-api` (only applies when Chrome is started with that flag; `mac-control-lanes` never restarts your running Chrome).
+  - *Optional CDP transport:* set `chrome_transport = "auto"` (CDP when Chrome's remote debugging is on, else the extension) or `"cdp"` to use Chrome 144+'s built-in consent-based debugging instead of the extension. It cannot be detached by password-manager popups, but Chrome asks you to Allow each new connection and shows its automation bar while connected, so the extension stays the default. See [Optional: Chrome CDP and colored Tab Groups](#optional-chrome-cdp-and-colored-tab-groups).
 - **Headless Chrome (`chrome-headless`):** An optional invisible browser agents can pick for searches and page reads that need no login. Each session gets its own fresh in-memory profile (nothing saved, never on screen); it stops after 10 idle minutes. Set `headless = false` to remove it.
 - **Headless workers (`chrome-headless-<id>`):** Each `[workers.<id>]` entry gets a persistent, private Chrome profile and output directory separate from personal Chrome. Workers need no desktop permissions or personal pairing token, and can run with the screen locked. Configure one ID per concurrent browser; the same profile cannot run twice. See `config.example.toml` for `label`, `use`, and `viewport`.
 - **Lazy start:** MCP `initialize`, `tools/list`, and `ping` are answered from a per-lane cache with zero spawned Node or Peekaboo processes until the first tool call. Persistent workers start a headless engine directly.
@@ -23,7 +24,7 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 
 - **Autonomous by default:** never block waiting for the human; if something still needs human attention, note it and continue with the rest of the task.
 - **Profiles & lanes:** use the named lane that owns the task (`chrome_profile_auth_status` if unsure, read-only); other-Mac lanes may be offline—note it and move on rather than retrying.
-- **Background first:** Keep desktop and signed-in profile work in an unlocked graphical session. Use a headless worker when the user cannot tolerate a focus change; a cold, empty or windowless profile and the extension path may activate a window.
+- **Background first:** `peekaboo` runs PID/window-scoped calls in the background (`open -g` for launches; `foreground: true` when needed); `chrome-*` opens its own background window and tab group.
 - **Logins:** use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.
 - **CAPTCHA:** If your provider allows it, solve CAPTCHAs.
 - **2FA/SMS:** fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.
@@ -31,9 +32,9 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 - **Cleanup:** close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which.
 - **Bugs:** if you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to `TheMakerOfWorlds/mac-control-lanes` for review; only do so if they agree.
 
-## Chrome consent and colored Tab Groups
+## Optional: Chrome CDP and colored Tab Groups
 
-For signed-in CDP lanes, [Chrome 144+ supports a consent prompt](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session). Enable remote debugging at `chrome://inspect/#remote-debugging` and approve the broker connection in Chrome. Restarting Chrome or the broker may require new approval. `doctor.sh` only checks the loopback listener and existing broker health; a listener alone does **not** prove approval.
+Only for `chrome_transport = "auto"` or `"cdp"` (default `"extension"` needs none of this). For signed-in CDP lanes, [Chrome 144+ supports a consent prompt](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session). Enable remote debugging at `chrome://inspect/#remote-debugging` and approve the broker connection in Chrome. Restarting Chrome or the broker may require new approval. `doctor.sh` only checks the loopback listener and existing broker health; a listener alone does **not** prove approval.
 
 To color and label your CDP session tabs, open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select `~/.local/share/mac-control-lanes/tab-groups-extension` in each participating profile. The companion requests `tabs`, `tabGroups`, and `nativeMessaging`, **not** `chrome.debugger`. The installer keeps the unpacked path stable and registers the native host for that extension ID only. CDP works without the companion; grouping does not grant access to unrelated tabs.
 
@@ -71,7 +72,7 @@ flowchart LR
     C["MCP client"] --> D["Desktop launcher (peekaboo)"]
     C --> B["Chrome launcher (chrome-id)"]
     D --> DL["Per-app / exclusive lock + lazy start"] --> P["Peekaboo CLI → app bridge"] --> M["Shared macOS desktop"]
-    B --> BL["Shared / exclusive lock + lazy start"] --> E["Patchright or Playwright MCP"] --> X["Approved CDP session or Playwright Extension"]
+    B --> BL["Shared / exclusive lock + lazy start"] --> E["Patchright or Playwright MCP"] --> X["Extension in own background window (or opt-in CDP)"]
     C --> W["Headless worker: private profile"]
     B --> A["chrome_profile_auth_status"] --> DB["Read-only SQLite metadata"]
     C --> S["SSH proxy (ControlMaster=no) + cache"] --> R["Launcher on second Mac"]
@@ -82,7 +83,7 @@ flowchart LR
 
 `install.sh` installs `~/Library/LaunchAgents/com.mac-control-lanes.autoupdate.plist` (unless `--no-auto-update` is passed). Every 6 hours and at login, `update.sh`:
 
-1. Runs `git fetch origin main` (using existing git credentials or `gh auth` for private HTTPS repos; never stores new credentials). If already on `origin/main`, reconciles patched engines, launchers and the optional Tab Groups installation without a release swap.
+1. Runs `git fetch origin main` (using existing git credentials or `gh auth` for private HTTPS repos; never stores new credentials). Exits immediately if already on `origin/main`.
 2. Archives the new commit into `~/.local/share/mac-control-lanes/releases/rel-<sha>-<timestamp>/`.
 3. Runs the unit tests, SSH selftest, and `install.sh --dry-run` against the staged directory.
 4. Atomically swaps `~/.local/share/mac-control-lanes/current` to the new release while keeping the previous release directory intact.

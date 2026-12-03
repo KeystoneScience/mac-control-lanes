@@ -75,7 +75,7 @@ def enable_ax(pid, sock_path=None):
     return _request({"op": "enable-ax", "pid": int(pid)}, timeout=2.0, sock_path=sock_path)
 
 
-def click(pid, window_id, x, y, button="left", count=1, sock_path=None, *, no_activate=False):
+def click(pid, window_id, x, y, button="left", count=1, sock_path=None):
     return _request(
         {
             "op": "click",
@@ -85,17 +85,14 @@ def click(pid, window_id, x, y, button="left", count=1, sock_path=None, *, no_ac
             "y": float(y),
             "button": str(button),
             "count": int(count),
-            **({"noActivate": True} if no_activate else {}),
         },
         timeout=5.0,
         sock_path=sock_path,
     )
 
 
-def type_text(pid, text, window_id=None, method=None, sock_path=None, *, no_activate=False):
+def type_text(pid, text, window_id=None, method=None, sock_path=None):
     req = {"op": "type", "pid": int(pid), "text": str(text)}
-    if no_activate:
-        req["noActivate"] = True
     if window_id is not None:
         req["windowId"] = int(window_id)
     if method is not None:
@@ -103,10 +100,8 @@ def type_text(pid, text, window_id=None, method=None, sock_path=None, *, no_acti
     return _request(req, timeout=max(10.0, len(text) * 0.02 + 5.0), sock_path=sock_path)
 
 
-def press_key(pid, chord, window_id=None, sock_path=None, *, no_activate=False):
+def press_key(pid, chord, window_id=None, sock_path=None):
     req = {"op": "key", "pid": int(pid), "chord": str(chord)}
-    if no_activate:
-        req["noActivate"] = True
     if window_id is not None:
         req["windowId"] = int(window_id)
     return _request(req, timeout=5.0, sock_path=sock_path)

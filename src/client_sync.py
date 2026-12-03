@@ -152,7 +152,7 @@ def _toml_value(value):
 def describe_lanes(cfg):
     lines = []
     if cfg.get("desktop", True):
-        mode = "background-first; foreground when necessary" if cfg.get("allow_foreground", True) else "strictly background-only"
+        mode = "background by default; `foreground: true` when needed" if cfg.get("allow_foreground", True) else "background only"
         lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac ({mode})")
     for key, profile in cfg.get("profiles", {}).items():
         lane_name = chrome_lane(cfg, key, profile)
@@ -162,7 +162,7 @@ def describe_lanes(cfg):
         lines.append(f"- `{lane_name}`: Chrome, {label}{detail}, {profile['directory']} on this Mac")
     for key, worker in cfg.get("workers", {}).items():
         detail = " — ".join(filter(None, (worker.get("label", key), worker.get("use"))))
-        lines.append(f"- `{worker_lane(cfg, key)}`: Headless Chrome worker (isolated profile, safe while locked): {detail}")
+        lines.append(f"- `{worker_lane(cfg, key)}`: Headless Chrome worker (isolated saved profile, works while the screen is locked): {detail}")
     if lanes(cfg).get(headless_lane(cfg), {}).get("args") == ["--headless"]:
         lines.append(f"- `{headless_lane(cfg)}`: invisible headless Chrome, fresh private profile per session (no logins), on this Mac")
     for key, remote in cfg.get("remotes", {}).items():
@@ -192,8 +192,8 @@ def render_gemini_md(raw, cfg):
         "## Lanes\n"
         f"{describe_lanes(cfg)}\n\n"
         "## How they work\n"
-        "- Desktop lanes are background-first: never pass `foreground: true` on app launch or read-only observation; use foreground only for interactive actions when background delivery fails (or strictly background-only if `allow_foreground = false`). Pause desktop and signed-in Chrome work when the screen locks; use a configured headless worker for unattended work.\n"
-        "- Native CDP owns tabs opened by this session (plus user tabs dragged into the agent's colored Tab Group when the optional Tab Groups companion extension is loaded); otherwise ask for the URL of a user's tab. Verify the profile and account before acting.\n"
+        "- `peekaboo*` (native apps): background by default with per-app locking; `app launch` uses `open -g`; idle stops after 10 min. Pass `foreground: true` when needed, restore minimized/off-screen windows by `window_id` (`focus` in Stage Manager), and re-read `inspect_ui` before retrying an unconfirmed click.\n"
+        "- `chrome-*` (real profiles): own background window behind the user's with a per-session tab group and inactive new tabs; other agents may share the profile in separate windows—use your own tabs. Call `chrome_profile_auth_status` if unsure which profile. For a user's tab, ask them to drag it into your tab group or use `peekaboo` via AX.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"
         "- 2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"

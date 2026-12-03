@@ -85,6 +85,13 @@ def chrome_lane(cfg, key, profile):
     return f"chrome-{prefix}-{key}" if prefix else f"chrome-{key}"
 
 
+def chrome_transport(cfg):
+    """Playwright Extension unless the config opts into Chrome's consent-based CDP ("auto" or "cdp")."""
+    if cfg.get("engine", "patchright") != "patchright":
+        return "extension"
+    return cfg.get("chrome_transport", "extension")
+
+
 def worker_lane(cfg, key):
     prefix = cfg.get("local_prefix", "")
     return (prefix + "-" if prefix else "") + f"chrome-headless-{key}"
@@ -169,7 +176,7 @@ def _validate(cfg, strict):
     engine = cfg.get("engine", "patchright")
     if engine not in ("patchright", "playwright"):
         raise ValueError("engine must be patchright or playwright")
-    transport = cfg.get("chrome_transport", "auto")
+    transport = cfg.get("chrome_transport", "extension")
     if transport not in ("auto", "cdp", "extension"):
         raise ValueError("chrome_transport must be auto, cdp, or extension")
     if transport == "cdp" and engine == "playwright":

@@ -640,19 +640,7 @@ class LanesTest(unittest.TestCase):
         doctor_fail.chmod(0o700)
 
         subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
-        shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "node_modules", "test_*.py"))
-        shutil.copy2(ROOT / "tests/test_chrome_leveldb.py", work / "tests")
-        patcher = work / "src/ensure-patchright-background.py"
-        patcher.write_text('import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text("patched-v1")\n')
-        npm = self.home / "npm"
-        npm.write_text('#!/bin/sh\nmkdir -p node_modules/patchright-core/lib\n')
-        npm.chmod(0o700)
-        data_dir.mkdir(mode=0o700, parents=True)
-        (data_dir / "runtime.json").write_text(json.dumps({"node": "/bin/sh"}))
-        self.config.write_text('desktop = false\n[workers.ci]\n')
-        companion = work / "extension/tab-groups/manifest.json"
-        companion.parent.mkdir(parents=True, exist_ok=True)
-        companion.write_text('{"version":"1"}')
+        shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
         git_env = dict(
             self.env,
             GIT_AUTHOR_NAME="Test",
@@ -669,7 +657,6 @@ class LanesTest(unittest.TestCase):
 
         base_env = dict(
             self.env,
-            PATH=f"{self.home}:{self.env['PATH']}",
             MCL_DATA_DIR=str(data_dir),
             MCL_CONFIG_DIR=str(self.config.parent),
             MCL_REPO_URL=str(origin),
@@ -686,39 +673,20 @@ class LanesTest(unittest.TestCase):
         self.assertTrue(current.is_symlink())
         self.assertEqual((current / ".release-sha").read_text().strip(), sha1)
         rel1 = current.resolve()
-        engines = data_dir / "deps"
-        first_engines = engines.resolve(strict=True)
-        bundle = engines / "node_modules/patchright-core/lib/coreBundle.js"
-        self.assertEqual(bundle.read_text(), "patched-v1")
-        manifest = self.home / "Library/Application Support/Google/Chrome/NativeMessagingHosts" / (settings.TAB_GROUP_HOST_NAME + ".json")
-        stable = data_dir / "tab-groups-extension/manifest.json"
-        self.assertEqual(stable.read_text(), companion.read_text())
-        self.assertTrue(manifest.is_file())
         self.assertEqual(len(notify_log.read_text().splitlines()), 1)
         self.assertEqual(self.config.read_bytes(), config_before)
 
         # 2. No-op run when already on origin/main sends no notification
-        bundle.write_text("stock")
-        manifest.unlink()
-        stable.unlink()
         subprocess.run([str(ROOT / "update.sh")], env=base_env, check=True)
         self.assertEqual(len(notify_log.read_text().splitlines()), 1)
-        self.assertEqual(bundle.read_text(), "patched-v1")
-        self.assertTrue(manifest.is_file())
-        self.assertEqual(stable.read_text(), companion.read_text())
 
         # 3. New commit where doctor.sh fails -> rolls back automatically to rel1
-        patcher.write_text(patcher.read_text().replace("patched-v1", "patched-v2"))
-        companion.write_text('{"version":"2"}')
         (work / "README.md").write_text((work / "README.md").read_text() + "\n")
         subprocess.run(["git", "-C", str(work), "commit", "-am", "v2"], check=True, env=git_env, capture_output=True)
         subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, env=git_env, capture_output=True)
         res = subprocess.run([str(ROOT / "update.sh")], env=dict(base_env, MCL_DOCTOR_CMD=str(doctor_fail)))
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(current.resolve(), rel1)
-        self.assertEqual(engines.resolve(), first_engines)
-        self.assertEqual(bundle.read_text(), "patched-v1")
-        self.assertEqual(stable.read_text(), '{"version":"1"}')
         self.assertEqual((current / ".release-sha").read_text().strip(), sha1)
         self.assertIn("rolled back", notify_log.read_text())
         self.assertEqual(self.config.read_bytes(), config_before)
