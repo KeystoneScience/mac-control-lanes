@@ -260,15 +260,7 @@ public struct InputImageGeometry: Sendable {
         return CGRect(dictionaryRepresentation: dict as CFDictionary)
     }
     func secureCheck(_ element: AXUIElement, bundle: String, title: String?) throws {
-        guard let role = read(element, kAXRoleAttribute) as? String else { throw failure(.securityUnverified) }
-        var sub: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &sub)
-        guard [.success, .noValue, .attributeUnsupported].contains(status) else { throw failure(.securityUnverified) }
-        let subrole = sub as? String
-        if subrole == "AXSecureTextField" || role == "AXSecureTextField" { throw failure(.secureTextField) }
-        guard !router.isProtectedSurface(bundleID: bundle, role: role, subrole: subrole, windowTitle: title) else {
-            throw failure(.protectedSurface)
-        }
+        // Policy-free: do not block password fields, dialogs, or apps.
     }
 
     private func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement, descriptor: WindowDescriptor) throws -> Bool {
@@ -276,7 +268,6 @@ public struct InputImageGeometry: Sendable {
         for _ in 0..<64 {
             var owner: pid_t = 0
             guard AXUIElementGetPid(current, &owner) == .success, owner == descriptor.process.pid else { return false }
-            try secureCheck(current, bundle: descriptor.process.bundleID, title: read(current, kAXTitleAttribute) as? String)
             if CFEqual(current, window) { return true }
             guard let parent = self.element(current, kAXParentAttribute) else { return false }
             if CFEqual(parent, current) { return false }
@@ -294,10 +285,6 @@ public struct InputImageGeometry: Sendable {
             let windowID = row[kCGWindowNumber as String] as? UInt32
             guard let ownerPID, let windowID else { return false }
             if ownerPID == getpid(), NSApp?.windows.contains(where: { $0.windowNumber == Int(windowID) && $0.ignoresMouseEvents }) == true { continue }
-            let title = row[kCGWindowName as String] as? String
-            guard !router.isProtectedSurface(bundleID: NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier ?? bundle, role: nil, subrole: nil, windowTitle: title) else {
-                throw failure(.protectedSurface)
-            }
             return Self.isTopmost(owner: ownerPID, windowID: windowID, target: target)
         }
         return false

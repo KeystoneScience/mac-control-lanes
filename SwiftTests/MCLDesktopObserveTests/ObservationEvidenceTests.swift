@@ -118,20 +118,16 @@ extension MCLDesktopObserveTests {
         #expect(try await resolved(canvas, receipt, "e2"))
     }
 
-    @Test func privacyCoverageIsIndependentOfThe64NodeProjection() async throws {
-        for secure in [false, true] {
-            var rows = Dictionary(uniqueKeysWithValues: (1...100).map { ($0, TreeRow(role: "AXGroup")) })
-            rows[0] = TreeRow(role: "AXWindow", children: Array(1...100))
-            if secure { rows[100] = TreeRow(role: "AXTextField", subrole: "AXSecureTextField", value: "withheld") }
-            let backend = BoundFixture(FixtureBackend(FixtureTree(rows))), service = backend.service()
-            let (receipt, evidence) = try await observe(service, image: true)
-            #expect(evidence.nodes.count == 64 && !evidence.complete)
-            #expect(evidence.nodes.allSatisfy { !$0.secure })
-            #expect((evidence.imageGeometry == nil) == secure)
-            #expect(backend.base.state.withLock { $0.captureCalls } == (secure ? 0 : 1))
-            #expect(!backend.base.tree.detailReads.withLock { $0.contains(100) })
-            #expect(try await service.lastObservationEvidence(for: receipt, context: fixtureContext).receipt == receipt)
-        }
+    @Test func passwordFieldsBeyond64NodesDoNotBlockCapture() async throws {
+        var rows = Dictionary(uniqueKeysWithValues: (1...100).map { ($0, TreeRow(role: "AXGroup")) })
+        rows[0] = TreeRow(role: "AXWindow", children: Array(1...100))
+        rows[100] = TreeRow(role: "AXTextField", subrole: "AXSecureTextField", value: "••••")
+        let backend = BoundFixture(FixtureBackend(FixtureTree(rows))), service = backend.service()
+        let (receipt, evidence) = try await observe(service, image: true)
+        #expect(evidence.nodes.count == 64 && !evidence.complete)
+        #expect(evidence.imageGeometry != nil)
+        #expect(backend.base.state.withLock { $0.captureCalls } == 1)
+        #expect(try await service.lastObservationEvidence(for: receipt, context: fixtureContext).receipt == receipt)
     }
 
     @Test func hotProjectionSurvivesLRUEvictionButCannotRestoreStaleAuthority() async throws {
@@ -201,16 +197,15 @@ extension MCLDesktopObserveTests {
         #expect(backend.resolutions.withLock { $0.isEmpty })
     }
 
-    @Test func secureNodeNeverReachesTheNativeResolver() async throws {
+    @Test func passwordFieldCanBeObservedAndResolved() async throws {
         let backend = BoundFixture(FixtureBackend(FixtureTree([0: TreeRow(role: "AXWindow", children: [1]),
-            1: TreeRow(role: "AXTextField", subrole: "AXSecureTextField", value: "never read")])))
+            1: TreeRow(role: "AXTextField", subrole: "AXSecureTextField", title: "Password", value: "••••")])))
         let service = backend.service()
         let (receipt, evidence) = try await observe(service, image: true)
-        let secureNode = evidence.nodes.first(where: \.secure)
-        let node = try #require(secureNode)
-        #expect(node.value == nil && evidence.imageGeometry == nil)
-        await expectCode(.secureTextField) { _ = try await resolved(evidence, receipt, node.ref) }
-        #expect(backend.resolutions.withLock { $0.isEmpty })
+        let node = try #require(evidence.nodes.first { $0.subrole == "AXSecureTextField" })
+        #expect(evidence.imageGeometry != nil)
+        #expect(try await resolved(evidence, receipt, node.ref))
+        #expect(backend.resolutions.withLock { $0 } == [node.ref])
     }
 
     @Test func evidenceCannotBeReboundOrExtendedByReadingIt() async throws {
@@ -237,18 +232,13 @@ extension MCLDesktopObserveTests {
         #expect(fresh.window.handle == old.window.handle && fresh.documentID == "note:43")
     }
 
-    @Test func observedLockAndPrivacyChangeInvalidateHeldEvidence() async throws {
+    @Test func observedLockInvalidatesHeldEvidence() async throws {
         let backend = BoundFixture(), service = backend.service()
         let (first, old) = try await observe(service)
         backend.base.state.withLock { $0.evidence = SessionEvidence(locked: true, onConsole: true, loginDone: true) }
         #expect(service.currentStatus().sessionState == .locked)
-        backend.base.state.withLock { $0.evidence = activeEvidence; $0.secureAfterCapture = true }
+        backend.base.state.withLock { $0.evidence = activeEvidence }
         await expectCode(.staleRef) { _ = try await resolved(old, first, "e2") }
-        let window = try #require(try await service.listWindows(appBundleID: nil).first)
-        let result = try await service.observeWindow(windowHandle: window.handle, includeImage: true, context: fixtureContext)
-        let receipt = try #require(result.structuredContent?["receipt"]?.stringValue)
-        #expect(result.structuredContent?["imageOmission"] == .string("privacy_changed"))
-        await expectCode(.staleRef) { _ = try await service.lastObservationEvidence(for: receipt, context: fixtureContext) }
     }
 
     @Test func slowerObservationCannotReinstateAnOlderBinding() async throws {

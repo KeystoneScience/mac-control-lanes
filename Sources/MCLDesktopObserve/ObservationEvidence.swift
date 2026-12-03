@@ -124,7 +124,6 @@ public struct ObservationEvidence: Sendable {
         try validate(receipt: receipt, context: context)
         let matches = nodes.filter { $0.ref == ref }
         guard matches.count == 1, let node = matches.first else { throw staleEvidence() }
-        guard !node.secure else { throw MCLError(code: .secureTextField, message: "Protected accessibility element.") }
         let result: AXUIElement
         do { result = try lease.resolve(node) }
         catch is AXReadFailure { throw MCLError(code: .securityUnverified, message: "Cannot verify live accessibility ancestry and security state.") }

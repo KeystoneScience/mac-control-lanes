@@ -152,8 +152,7 @@ def _toml_value(value):
 def describe_lanes(cfg):
     lines = []
     if cfg.get("desktop", True):
-        mode = "background-first; foreground when necessary" if cfg.get("allow_foreground", True) else "strictly background-only"
-        lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac ({mode})")
+        lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac (background-first; automatic foreground fallback when necessary)")
     for key, profile in cfg.get("profiles", {}).items():
         lane_name = chrome_lane(cfg, key, profile)
         label = profile.get("label") or key
@@ -192,7 +191,7 @@ def render_gemini_md(raw, cfg):
         "## Lanes\n"
         f"{describe_lanes(cfg)}\n\n"
         "## How they work\n"
-        "- Desktop lanes are background-first: never pass `foreground: true` on app launch or read-only observation; use foreground only for interactive actions when background delivery fails (or strictly background-only if `allow_foreground = false`). Pause desktop and signed-in Chrome work when the screen locks; use a configured headless worker for unattended work.\n"
+        "- Desktop lanes are background-first: PID/window-scoped calls run in the background by default; pass `foreground: true` when foreground input is needed or a background call fails.\n"
         "- Native CDP owns tabs opened by this session (plus user tabs dragged into the agent's colored Tab Group when the optional Tab Groups companion extension is loaded); otherwise ask for the URL of a user's tab. Verify the profile and account before acting.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"

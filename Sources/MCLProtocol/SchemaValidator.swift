@@ -12,10 +12,6 @@ public enum SchemaValidator {
 
     public static func validate(name: String, arguments: [String: JSONValue], lane: LaneKind = .unified) throws {
         let arguments = try DesktopArgumentNormalizer.normalize(tool: name, arguments: arguments)
-        let launch = name == "launch" || (name == "manage" && ["app.launch", "launch"].contains(arguments["op"]?.stringValue))
-        if (name == "observe" || launch) && (arguments["foreground"] != nil || arguments["background"] == .bool(false) || arguments["foregroundGrant"] != nil) {
-            throw MCLError(code: .foregroundDisallowed, message: "Observation and launch never request foreground.")
-        }
         guard let tool = CompactCatalog.tools(for: lane).first(where: { $0.name == name }) else {
             throw invalid("Unknown tool for this lane.")
         }

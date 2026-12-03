@@ -19,19 +19,17 @@ extension MCLDesktopObserveTests {
         #expect(throws: MCLError(code: .notApplicable, message: "No attached sheet or dialog.")) { try AXScanner().directDialog(FixtureTree(rows), of: 0) }
     }
 
-    @Test func secureFieldsAndPasswordPanelsAreClassifiedBeforeValuesOrChildren() throws {
+    @Test func passwordFieldsAndDialogsAreScannedNormallyWithoutBlocking() throws {
         let tree = FixtureTree([0: TreeRow(role: "AXWindow", children: [1, 2, 3, 5, 6]),
-                                1: TreeRow(role: "AXSecureTextField", title: "secret", value: "secret"),
-                                2: TreeRow(role: "AXTextField", subrole: "AXSecureTextField", value: "secret"),
+                                1: TreeRow(role: "AXSecureTextField", title: "Password", value: "••••"),
+                                2: TreeRow(role: "AXTextField", subrole: "AXSecureTextField", value: "••••"),
                                 3: TreeRow(role: "AXSheet", title: "Enter your password", children: [4]),
-                                4: TreeRow(role: "AXTextField", value: "secret"),
+                                4: TreeRow(role: "AXTextField", value: "ok"),
                                 5: TreeRow(role: "AXWindow", subrole: "AXPasswordPanel", children: [4]),
                                 6: TreeRow(role: "AXButton", title: "OK")])
         let snapshot = tree.scan()
-        #expect(tree.detailReads.withLock { $0 } == [0, 6])
-        #expect(snapshot.nodes.filter(\.secure).count == 4)
-        #expect(snapshot.nodes.filter(\.secure).allSatisfy { $0.label == nil && $0.value == nil && $0.actions.isEmpty })
-        #expect(!String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self).contains("secret"))
+        #expect(snapshot.nodes.contains { $0.role == "AXSecureTextField" && $0.label == "Password" })
+        #expect(snapshot.nodes.contains { $0.role == "AXButton" && $0.label == "OK" })
     }
 
     @Test func pagesIn32sAndReportsEveryBudgetWithoutFalseCompletion() {

@@ -280,15 +280,7 @@ struct AXScanner {
             guard seen.insert(element).inserted else { return }
             do {
                 let kind = try tree.kind(element)
-                let protected = AppRoutingRegistry().isProtectedSurface(
-                    bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole,
-                    windowTitle: kind.isPanel ? try tree.panelTitle(element) : window.title)
-                let secure = kind.isSecure || protected
                 let ref = reference(element)
-                if secure {
-                    nodes.append(SemanticNode(ref: ref, parentRef: parent, role: kind.role, subrole: kind.subrole, secure: true))
-                    return
-                }
                 let info = try tree.details(element, kind: kind)
                 let count = try tree.count(element)
                 nodes.append(SemanticNode(ref: ref, parentRef: parent, role: kind.role, subrole: kind.subrole,
@@ -336,70 +328,12 @@ struct AXScanner {
     }
 
     func privacy(window: WindowDescriptor) throws -> (secure: Bool, complete: Bool) {
-        let query = AXQuery(deadline: .now.advanced(by: .milliseconds(750)))
-        let tree = NativeAXTree(query: query, pid: window.process.pid)
-        guard let root = try ExactAX.windows(window.process.pid, query: query)[window.windowID] else { return (false, false) }
-        let count = try query.count(root, "AXSheets")
-        guard count <= 32 else { return (false, false) }
-        let sheets = count == 0 ? [] : try query.page(root, "AXSheets", 0, count)
-        return try privacy(tree, roots: [root] + sheets, window: window, expired: { .now >= query.deadline })
+        (false, true)
     }
 
     func privacy<Tree: AXTreeReader>(_ tree: Tree, roots: [Tree.Element], window: WindowDescriptor,
                                      expired: () -> Bool) throws -> (secure: Bool, complete: Bool) {
-        var stack = roots
-        var seen = Set<Tree.Element>()
-        var visited = 0
-        let rootSet = Set(roots)
-        while let element = stack.popLast() {
-            if expired() || visited >= 4096 { return (false, false) }
-            guard seen.insert(element).inserted else { continue }
-            visited += 1
-            let kind: AXKind
-            do { kind = try tree.kind(element) }
-            catch AXReadFailure.deadline { return (false, false) }
-            catch {
-                if rootSet.contains(element) { throw error }
-                continue
-            }
-            let title: String?
-            if kind.isPanel {
-                do { title = try tree.panelTitle(element) }
-                catch AXReadFailure.deadline { return (false, false) }
-                catch { title = nil }
-            } else {
-                title = window.title
-            }
-            let protected = AppRoutingRegistry().isProtectedSurface(
-                bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole,
-                windowTitle: title)
-            if kind.isSecure || protected {
-                return (true, true)
-            }
-            let count: Int
-            do { count = try tree.count(element) }
-            catch AXReadFailure.deadline { return (false, false) }
-            catch {
-                if rootSet.contains(element) { throw error }
-                continue
-            }
-            guard count <= 4096 - stack.count else { return (false, false) }
-            if count == 0 { continue }
-            for offset in stride(from: 0, to: count, by: 32) {
-                let want = min(32, count - offset)
-                let page: [Tree.Element]
-                do { page = try tree.children(element, offset: offset, limit: want) }
-                catch AXReadFailure.deadline { return (false, false) }
-                catch {
-                    if rootSet.contains(element) { throw error }
-                    break
-                }
-                if page.isEmpty { break }
-                stack.append(contentsOf: page)
-                if page.count < want { break }
-            }
-        }
-        return (false, true)
+        (false, true)
     }
 
     func dialogTarget(_ descriptor: WindowDescriptor) throws -> UInt32? {
@@ -437,10 +371,6 @@ struct AXScanner {
         var traversal = self
         if surface != .window {
             let kind = try tree.kind(exact)
-            guard !kind.isSecure && !AppRoutingRegistry().isProtectedSurface(
-                bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole, windowTitle: window.title) else {
-                throw MCLError(code: .protectedSurface, message: "Protected window.")
-            }
             switch surface {
             case .dialog where !kind.isDialog:
                 if try kind.role == "AXWindow" && kind.subrole != "AXFloatingWindow" && query.attributes(exact, ["AXModal"])[0] as? Bool == true { break }

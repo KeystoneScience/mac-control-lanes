@@ -177,19 +177,10 @@ CLOSE_DESCRIPTION = (
 
 
 def peekaboo_instructions():
-    if peekaboo_mode == "background":
-        return (
-            "Strict background-only mode: keep the user's focus, cursor, and clipboard unchanged. "
-            'Do NOT pass `foreground: true`, `background: false`, `capture_focus: "foreground"`, '
-            '`app(action="switch")`, or `window(action="focus")`. '
-            'Use background PID/window-scoped calls with a fresh `inspect_ui`/`see` snapshot. '
-            'Use `wait_for_user` for foreground-only work; re-observe after uncertain input.\n'
-            f"{bug_to_pr_line()}"
-        )
     return (
-        "Native macOS app control on this Mac (background-first; foreground, shortcuts, and temporary clipboard available when necessary).\n"
+        "Native macOS app control on this Mac (background by default; foreground, shortcuts, temporary clipboard available).\n"
         "Defaults: PID/window-scoped calls (`app_target=\"PID:<pid>\"` + `window_id`, fresh `inspect_ui`/`see`) run in the background with per-app locking; `app(action=\"launch\")` uses `open -g`.\n"
-        "Foreground: do NOT pass `foreground: true` or `capture_focus: \"foreground\"` on `app(action=\"launch\")` or read-only observation (`inspect_ui`/`see`/`image`/`capture`/`verify_state`) — they run in the background without stealing focus. Try background `menu`/`set_value`/`click`/`type`/`press` first, and pass `foreground: true` only when a background action fails or an app genuinely requires focus.\n"
+        "Foreground: pass `foreground: true` (or `capture_focus: \"foreground\"`) when foreground input is needed or a background call fails.\n"
         "Windows: restore minimized/off-screen windows by `window_id` (or `focus` in Stage Manager) before clicking; re-read `inspect_ui` before retrying an unconfirmed click.\n"
         "TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
         "Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
@@ -197,68 +188,6 @@ def peekaboo_instructions():
         "Lifecycle: idle backend stops after 10 min (restarts lazily; re-snapshot if expired); temp captures >24h are pruned; also handles a user's unattached Chrome tab via AX.\n"
         f"{bug_to_pr_line()}"
     )
-
-
-_NO_FOREGROUND_NEEDED_TOOLS = frozenset(("inspect_ui", "see", "image", "capture", "verify_state"))
-
-
-def peekaboo_foreground_veto(message):
-    if peekaboo_mode not in ("background", "unified"):
-        return None
-    params = message.get("params") or {}
-    name = params.get("name")
-    args = params.get("arguments")
-    if not isinstance(args, dict):
-        return None
-    requests_fg = (
-        args.get("foreground") is True
-        or args.get("background") is False
-        or args.get("capture_focus") == "foreground"
-    )
-    if peekaboo_mode == "background":
-        if requests_fg or (name, args.get("action")) in (("app", "switch"), ("window", "focus")):
-            return "Strict background-only mode: foreground actions are disabled. Use background PID/window-scoped calls instead."
-        return None
-    # Unified (default) mode: allow foreground for interactive input when needed,
-    # but block unnecessary focus steals on app launch and read-only observation.
-    if requests_fg and (
-        name in _NO_FOREGROUND_NEEDED_TOOLS
-        or (name == "app" and args.get("action") in ("launch", "list"))
-        or (name == "window" and args.get("action") == "list")
-    ):
-        return (
-            "Foreground is not needed for app launch or read-only observation; omit `foreground`/`capture_focus` "
-            "so you don't interrupt the user. Reserve `foreground: true` for interactive actions when background delivery fails."
-        )
-    return None
-
-
-legacy_helper_socket = None
-
-
-def peekaboo_session_veto(tool_name):
-    global legacy_helper_socket
-    if not peekaboo_mode or helper_client is None or tool_name in ("permissions", WAIT_FOR_USER_TOOL_NAME, "sleep"):
-        return None
-    try:
-        info = helper_client.socket_path().stat()
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return "session_state_unknown: cannot inspect the helper socket. Peekaboo was not called."
-    identity = (info.st_dev, info.st_ino, info.st_ctime_ns)
-    if peekaboo_mode != "background" and legacy_helper_socket == identity:
-        return None
-    status = helper_client.status() or {}
-    if status.get("ok") is True and "sessionState" not in status and peekaboo_mode != "background":
-        legacy_helper_socket = identity
-        return None
-    state = status.get("sessionState") if status.get("ok") is True else None
-    if state == "active":
-        return None
-    code = "screen_locked" if state in ("locked", "inactive") else "session_state_unknown"
-    reason = status.get("sessionReason") or "helper could not verify an active, unlocked GUI session"
-    return f"{code}: {reason}. Peekaboo was not called."
 
 
 def lane_error(req_id, reason):
@@ -593,8 +522,6 @@ def maybe_annotate_window_closed(proc, gen, message, response_line):
                 "arguments": {"action": "list", "app": f"PID:{pid}"},
             },
         })
-        if peekaboo_session_veto("window"):
-            return response_line
         reobs_raw = send_and_wait(proc, gen, reobs_id, reobs_req, timeout=5.0)
         reobs_msg = json.loads(reobs_raw)
         state = _classify_window_reobs(reobs_msg, wid)
@@ -781,6 +708,20 @@ def _proves_input_not_delivered(result, combined_text):
     return bool(HELPER_FALLBACK_NOT_DELIVERED_RE.search(combined_text))
 
 
+HELPER_OUTCOME_UNKNOWN_TEXT = (
+    "outcome_unknown: the input may have been delivered. Do not retry; re-observe with see/inspect_ui first."
+)
+
+
+def _helper_failure(message, response_line, reply):
+    """Peekaboo's original error, unless the helper may have delivered the input after all."""
+    if isinstance(reply, dict) and reply.get("error") == "outcome_unknown":
+        return encode({"jsonrpc": "2.0", "id": message.get("id"), "result": {
+            "isError": True, "content": [{"type": "text", "text": HELPER_OUTCOME_UNKNOWN_TEXT}],
+        }})
+    return response_line
+
+
 def maybe_helper_background_fallback(message, response_line, app_pid):
     """Fall back to Lanes Helper only when backend proves input was NOT delivered and args match exactly."""
     if not peekaboo_mode:
@@ -802,9 +743,6 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
             item.get("text", "") for item in (content or [])
             if isinstance(item, dict) and item.get("type") == "text"
         )
-        if re.search(r"permission|denied|not granted|screen_locked|session_state_unknown|secure.text.field|"
-                     r"stale|expired|wrong.window|target.unverified|ax.field.unverified", combined, re.I):
-            return response_line
         if not _proves_input_not_delivered(result, combined):
             # #1: Never retry unknown outcomes; return original result + short re-observe note.
             if isinstance(content, list):
@@ -822,29 +760,6 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
         if pid is None:
             return response_line
 
-        strict = peekaboo_mode == "background"
-        if strict:
-            if re.search(r"policy|consent|requires? foreground|receipt|not.*background.safe", combined, re.I):
-                return response_line
-            status = helper_client.status() or {}
-            if not (wid and status.get("ok") and status.get("sessionState") == "active" and status.get("supportsNoActivate") is True):
-                return response_line
-        options = {"no_activate": True} if strict else {}
-
-        def focus_note(reply):
-            if reply.get("activated") is True:
-                return " Warning: the target app activated."
-            if reply.get("frontmostUnchanged") is False:
-                return " Warning: the frontmost app changed."
-            return ""
-
-        def helper_error(reply):
-            if reply and reply.get("error") == "outcome_unknown":
-                return lane_error(message.get("id"), "outcome_unknown: input may have been delivered. Do not retry; re-observe with see/inspect_ui.")
-            if reply and reply.get("error") in ("wrong_window_focused", "window_target_unverified", "secure_text_field", "ax_field_unverified", "screen_locked", "session_state_unknown"):
-                return lane_error(message.get("id"), f"Lanes Helper refused input: {reply['error']}. Re-observe before acting again.")
-            return response_line
-
         if tool_name == "type":
             text = args.get("text")
             if not isinstance(text, str) or not text:
@@ -857,13 +772,11 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                 # Replace the field: select all in the targeted window, then type over the selection.
                 if wid is None:
                     return response_line
-                k_res = helper_client.press_key(pid, "cmd+a", window_id=wid, **options)
+                k_res = helper_client.press_key(pid, "cmd+a", window_id=wid)
                 if not (k_res and k_res.get("ok")):
-                    return helper_error(k_res)
-                if strict and focus_note(k_res):
-                    return lane_error(message.get("id"), "Select-all was sent; typing stopped because focus changed. Re-observe before acting again.")
+                    return _helper_failure(message, response_line, k_res)
                 time.sleep(0.03)
-            t_res = helper_client.type_text(pid, text, window_id=wid, **options)
+            t_res = helper_client.type_text(pid, text, window_id=wid)
             if t_res and t_res.get("ok"):
                 typed = t_res.get("typed", len(text))
                 return encode({
@@ -875,12 +788,12 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                             "text": (
                                 f"[ok] Typed {typed} character(s) in background via Lanes Helper "
                                 f"(PID:{pid}" + (f", window {wid}" if wid else "") + "). "
-                                "Re-observe to verify." + focus_note(t_res)
+                                "Re-observe to verify."
                             ),
                         }],
                     },
                 })
-            return helper_error(t_res)
+            return _helper_failure(message, response_line, t_res)
 
         if tool_name == "press":
             key = args.get("key")
@@ -905,7 +818,7 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                 chord_parts.extend(p.strip() for p in mods.replace(",", "+").split("+") if p.strip())
             chord_parts.append(key.strip())
             chord = "+".join(chord_parts)
-            k_res = helper_client.press_key(pid, chord, window_id=wid, **options)
+            k_res = helper_client.press_key(pid, chord, window_id=wid)
             if k_res and k_res.get("ok"):
                 return encode({
                     "jsonrpc": "2.0",
@@ -916,12 +829,12 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                             "text": (
                                 f"[ok] Pressed '{chord}' in background via Lanes Helper "
                                 f"(PID:{pid}" + (f", window {wid}" if wid else "") + "). "
-                                "Re-observe to verify." + focus_note(k_res)
+                                "Re-observe to verify."
                             ),
                         }],
                     },
                 })
-            return helper_error(k_res)
+            return _helper_failure(message, response_line, k_res)
 
         if tool_name == "click":
             if not _is_global_screen_point_coords(args):
@@ -934,7 +847,7 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                 return response_line
             button = "right" if args.get("right") else ("middle" if args.get("middle") else "left")
             count = 3 if args.get("triple") else (2 if args.get("double") else 1)
-            c_res = helper_client.click(pid, wid, coords[0], coords[1], button=button, count=count, **options)
+            c_res = helper_client.click(pid, wid, coords[0], coords[1], button=button, count=count)
             if c_res and c_res.get("ok"):
                 return encode({
                     "jsonrpc": "2.0",
@@ -945,19 +858,19 @@ def maybe_helper_background_fallback(message, response_line, app_pid):
                             "text": (
                                 f"[ok] Clicked ({coords[0]:.0f}, {coords[1]:.0f}) in background via Lanes Helper "
                                 f"(PID:{pid}, window {wid}, button={button}, count={count}). "
-                                "Re-observe to verify." + focus_note(c_res)
+                                "Re-observe to verify."
                             ),
                         }],
                     },
                 })
-            return helper_error(c_res)
+            return _helper_failure(message, response_line, c_res)
     except Exception:
         pass
     return response_line
 
 
 def maybe_background_app_launch(message, response_line):
-    if not peekaboo_mode or peekaboo_mode == "background":
+    if not peekaboo_mode:
         return response_line
     params = message.get("params") or {}
     if params.get("name") != "app":
@@ -978,8 +891,6 @@ def maybe_background_app_launch(message, response_line):
             if isinstance(item, dict) and item.get("type") == "text"
         )
         if "Cold background app launch is refused" not in combined:
-            return response_line
-        if peekaboo_session_veto("app"):
             return response_line
         name = args.get("name")
         bundle_id = args.get("bundleId")
@@ -2435,10 +2346,6 @@ def handle_tool_call(message, line):
     global active_calls, last_activity, chrome_connected
     req_id = message["id"]
     tool_name = (message.get("params") or {}).get("name")
-    veto = peekaboo_foreground_veto(message) or peekaboo_session_veto(tool_name)
-    if veto:
-        write_line(lane_error(req_id, veto))
-        return
     with backend_lock:
         active_calls += 1
         last_activity = time.monotonic()
@@ -2524,15 +2431,7 @@ def handle_tool_call(message, line):
             app_fd = open_app_lock(app_pid)
             acquire_flock(app_fd, app_mode, lock_label(app_pid), deadline=lock_deadline, timeout_total=timeout)
         if proc.poll() is not None:
-            veto = peekaboo_session_veto(tool_name)
-            if veto:
-                write_line(lane_error(req_id, veto))
-                return
             proc, active_gen = ensure_backend(fetch_tools=True)
-        veto = peekaboo_session_veto(tool_name)
-        if veto:
-            write_line(lane_error(req_id, veto))
-            return
         if chrome:
             with backend_lock:
                 needs_reattach = chrome_idle_detached

@@ -171,11 +171,6 @@ extension CDPBrowserBackendAdapter {
     func captureViewport(tab: BrowserBackendTab, clip: BrowserNodeBinding?, intent: BrowserCaptureIntent) async throws -> BrowserRaster {
         guard (intent == .detail) == (clip != nil) else { throw Self.stale }
         let doc = try await current(tab.id, generation: tab.documentGeneration)
-        func privacy() async throws {
-            let tree = try await safeNodes(id: tab.id, doc: doc)
-            guard !tree.isEmpty, !tree.contains(where: { $0["secure"] == .bool(true) || $0["role"]?["value"]?.stringValue?.lowercased().contains("iframe") == true }) else { throw Self.protected }
-        }
-        try await privacy()
         var fields: CDPFields = ["format": .string(intent.format), "fromSurface": .bool(true), "captureBeyondViewport": .bool(false)]
         if let quality = intent.quality { fields["quality"] = .int(Int64(quality)) }
         var viewport: RectValue?, capture: RectValue?
@@ -204,7 +199,6 @@ extension CDPBrowserBackendAdapter {
             }
             let reply = try await send("Page.captureScreenshot", tab.id, fields, loader: doc.loader)
             if let viewport, try await viewportRect(tab.id) != viewport { throw Self.stale }
-            try await privacy()
             guard let encoded = reply["data"]?.stringValue else { throw Self.stale }
             if attempt == 0, intent == .overview, let edge = Self.jpegLongEdge(encoded), intent.scale(forLongEdge: edge) < 1 {
                 scale *= intent.scale(forLongEdge: edge)

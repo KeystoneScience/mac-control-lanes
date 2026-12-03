@@ -131,25 +131,25 @@ import Testing
             #expect(hits.structuredContent?["receipt"]?.stringValue.map { CompactHandle.isValid($0, prefix: "r") } == true)
             #expect(hits.structuredContent?["imageOmission"] == .string("no_exact_surface_pixels"))
         }
-        #expect(backend.state.withLock { $0.surfaces } == [.window, .window, .window, .window, .dialog, .menu])
+        #expect(backend.state.withLock { $0.surfaces } == [.window, .window, .dialog, .menu])
     }
 
-    @Test func noAXBridgeDoesNotGuessAndAXOnlyDoesNotCapture() async throws {
+    @Test func noAXBridgeStillCapturesPixelsAndAXOnlyDoesNotCapture() async throws {
         let backend = FixtureBackend(), service = backend.service()
         let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
         backend.state.withLock { $0.mapped = false }
         let pixels = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext)
-        #expect(pixels.structuredContent?["imageOmission"] == .string("incomplete_privacy_scan") && pixels.content.count == 1)
+        #expect(pixels.structuredContent?["imageOmission"] == nil && pixels.content.count == 2)
         #expect(pixels.structuredContent?["complete"] == .bool(false))
         await expectCode(.windowTargetUnverified) { _ = try await service.observeWindow(windowHandle: token, surface: "dialog", context: fixtureContext) }
         backend.state.withLock { $0.mapped = true; $0.grants = PermissionSnapshot(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) }
         let ax = try await service.observeWindow(windowHandle: token, context: fixtureContext)
         guard case let .text(text) = ax.content.first else { Issue.record("Missing observation text"); return }
         #expect(text.hasSuffix("\nSave"))
-        #expect(backend.state.withLock { $0.captureCalls } == 0)
+        #expect(backend.state.withLock { $0.captureCalls } == 1)
         backend.state.withLock { $0.grants = PermissionSnapshot(accessibility: .denied, screenRecording: .denied, eventSynthesis: .denied) }
         await expectCode(.permissionDenied) { _ = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext) }
-        #expect(backend.state.withLock { $0.captureCalls } == 0)
+        #expect(backend.state.withLock { $0.captureCalls } == 1)
     }
 
     @Test func captureCannotReleaseContentAfterLockOrDocumentDrift() async throws {
@@ -162,14 +162,13 @@ import Testing
         }
     }
 
-    @Test func knownSecureNodesWithholdPixelsBeforeCapture() async throws {
-        let backend = FixtureBackend(FixtureTree([0: TreeRow(role: "AXSecureTextField", value: "never read")]))
+    @Test func passwordFieldsDoNotWithholdPixels() async throws {
+        let backend = FixtureBackend(FixtureTree([0: TreeRow(role: "AXSecureTextField", title: "Password", value: "••••")]))
         let service = backend.service()
         let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
         let result = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext)
-        #expect(result.structuredContent?["imageOmission"] == .string("secure_content"))
-        #expect(backend.state.withLock { $0.captureCalls } == 0)
-        #expect(backend.tree.detailReads.withLock { $0.isEmpty })
+        #expect(result.structuredContent?["imageOmission"] == nil)
+        #expect(backend.state.withLock { $0.captureCalls } == 1)
     }
 
     @Test func windowReceiptDoesNotBecomeAMenuBaseline() async throws {
@@ -178,14 +177,5 @@ import Testing
         let first = try await service.observeWindow(windowHandle: token, context: fixtureContext)
         let menu = try await service.observeWindow(windowHandle: token, surface: "menu", sinceReceipt: first.structuredContent?["receipt"]?.stringValue, context: fixtureContext)
         #expect(menu.structuredContent?["mode"] == .string("full"))
-    }
-
-    @Test func secureContentAppearingDuringCaptureDiscardsTheImage() async throws {
-        let backend = FixtureBackend(), service = backend.service()
-        backend.state.withLock { $0.secureAfterCapture = true }
-        let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
-        let result = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext)
-        #expect(result.structuredContent?["imageOmission"] == .string("privacy_changed"))
-        #expect(result.content.count == 1 && result.structuredContent?["image"] == nil)
     }
 }

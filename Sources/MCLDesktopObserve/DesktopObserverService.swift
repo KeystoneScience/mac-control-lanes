@@ -289,15 +289,8 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         var imageOmission: String?
         if includeImage {
             if scope == .menu || (scope == .dialog && dialogID != window.windowID) { imageOmission = "no_exact_surface_pixels" }
-            else if snapshot?.nodes.contains(where: \.secure) == true { imageOmission = "secure_content" }
             else if grants.screenRecording != .granted { imageOmission = "screen_recording_denied" }
             else if window.isMinimized || window.isShelved || !window.isOnScreen { imageOmission = "window_offstage" }
-            else if let scanner = backend as? any PrivacyScanning {
-                let privacy = grants.accessibility == .granted ? try? scanner.privacyCheck(window: window) : nil
-                if privacy?.secure == true { imageOmission = "secure_content" }
-                else if privacy?.complete != true { imageOmission = "incomplete_privacy_scan" }
-            }
-            else if snapshot?.complete != true { imageOmission = "incomplete_privacy_scan" }
             if imageOmission == nil {
                 let check: @Sendable () throws -> Void = { [self, permissions] in
                     try Task.checkCancellation()
@@ -308,20 +301,6 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                 catch let error as MCLError { try gate(); throw error }
                 catch { try gate(); throw MCLError(code: .windowTargetUnverified, message: "Exact window capture failed.") }
                 try revalidate()
-                if let scanner = backend as? any PrivacyScanning {
-                    let after = try? scanner.privacyCheck(window: window)
-                    if after?.complete != true || after?.secure == true {
-                        image = nil
-                        imageOmission = "privacy_changed"
-                    }
-                } else if snapshot != nil {
-                    let after = try? backend.scan(window: window, surface: .window, lane: owner.laneID)
-                    if after?.complete != true || after?.nodes.contains(where: \.secure) == true {
-                        image = nil
-                        imageOmission = "privacy_changed"
-                    }
-                    try revalidate()
-                }
             }
         }
         if snapshot == nil && imageOmission == "screen_recording_denied" {
@@ -406,11 +385,8 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                     owner: context, lease: lease, validateWindow: { [weak self] in
                         guard let self else { throw staleEvidence() }
                         try self.validateEvidenceWindow(window, sourceGeneration: sourceGeneration, epoch: epoch, image: hasImage)
-                    }, verifyOpaque: { [backend] in
-                        guard let scanner = backend as? any PrivacyScanning else { throw MCLError(code: .securityUnverified, message: "privacy_unverified") }
-                        let coverage = try scanner.privacyCheck(window: window)
-                        if coverage.secure { throw MCLError(code: .protectedSurface, message: "secure_content") }
-                        guard coverage.complete else { throw MCLError(code: .securityUnverified, message: "privacy_unverified") }
+                    }, verifyOpaque: {
+                        // Policy-free: do not refuse clicks/captures on windows containing password fields.
                     })
                 var registered = true
                 if let registerInput {
