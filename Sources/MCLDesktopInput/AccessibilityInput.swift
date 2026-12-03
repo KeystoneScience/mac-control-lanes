@@ -60,16 +60,17 @@ struct TextSplice {
 }
 
 @MainActor func settledInput(
-    _ fence: InputFence, clock: InputClock = .init(), timeout: Double = 0.10, maxAttempts: Int = 5,
+    _ fence: InputFence, clock: InputClock = .init(), timeout: Double = 0.10, maxAttempts: Int? = nil,
     matches: () throws -> Bool
 ) async throws -> Bool {
     let deadline = clock.now() + timeout
-    for attempt in 0...maxAttempts {
+    let attempts = maxAttempts ?? max(1, Int(ceil(timeout / 0.02)))
+    for attempt in 0...attempts {
         try fence.check()
         if attempt > 0 && clock.now() > deadline { break }
         if try matches() { try fence.check(); return true }
         let remaining = deadline - clock.now()
-        if attempt == maxAttempts || remaining <= 0 { break }
+        if attempt == attempts || remaining <= 0 { break }
         try await clock.sleep(min(0.02, remaining))
     }
     return false
@@ -158,7 +159,12 @@ extension LiveMacOSInputDriver {
     func axPlan(_ action: InputAction, observed: NativeInputObservation, check: @escaping PreparedInput.Check) throws
         -> PreparedInput?
     {
-        let node = action.ref.flatMap { observed.elements[$0] } ?? observed.responder
+        let node: AXUIElement
+        if action.intent == .menu {
+            node = try resolveMenuPath(action, observed: observed)
+        } else {
+            node = action.ref.flatMap { observed.elements[$0] } ?? observed.responder
+        }
         switch action.intent {
         case .type, .selectText:
             guard ["AXTextArea", "AXTextField", "AXComboBox"].contains(read(node, kAXRoleAttribute) as? String ?? "")
@@ -231,7 +237,7 @@ extension LiveMacOSInputDriver {
                 return InputEffect(value.matchesInputScalar(self.scalar(self.read(node, kAXValueAttribute))))
             }
         case .click, .menu, .ax:
-            guard action.ref != nil else { return nil }
+            guard action.ref != nil || action.intent == .menu else { return nil }
             if action.intent == .click,
                 (action.fields["button"]?.stringValue ?? "left") != "left"
                     || (action.fields["count"]?.intValue ?? 1) != 1
@@ -246,6 +252,7 @@ extension LiveMacOSInputDriver {
                 check: check, enabled: { self.read(node, kAXEnabledAttribute) as? Bool == true },
                 advertised: { try self.advertises(node, name) },
                 perform: {
+                if action.intent == .menu, try self.resolveMenuPath(action, observed: observed) != node { throw failure(.staleRef, "menu_item_changed") }
                 guard AXUIElementPerformAction(node, name as CFString) == .success else {
                     throw failure(.outcomeUnknown)
                 }

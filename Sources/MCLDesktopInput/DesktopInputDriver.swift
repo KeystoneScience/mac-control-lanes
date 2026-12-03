@@ -5,8 +5,11 @@ public struct InputAction: Sendable {
     public let intent: DesktopIntent
     public let fields: InputArguments
     var ref: String? {
-        fields["ref"]?.stringValue ?? fields["at"]?.stringValue ?? fields["path"]?.arrayValue?.last?.stringValue
+        fields["ref"]?.stringValue ?? fields["at"].flatMap(Self.pointRef)
     }
+    static func pointRef(_ value: JSONValue) -> String? { DesktopPointToken.numericString(value) == nil ? value.stringValue : nil }
+    public var pointTokens: [JSONValue] { [fields["at"], fields["from"]].compactMap { $0 } + (fields["points"]?.arrayValue ?? []) + [fields["to"]].compactMap { $0 } }
+    public var references: [String] { [fields["ref"]?.stringValue].compactMap { $0 } + pointTokens.compactMap(Self.pointRef) }
 }
 
 public struct InputBinding: Sendable {
@@ -50,7 +53,7 @@ public struct PreparedInput: Sendable {
             try check()
             try bounded.check()
         } catch {
-            return .init(index: index, op: op, outcome: .refusedBeforeDispatch, reason: inputReason(error))
+            return .init(index: index, op: op, outcome: .refusedBeforeDispatch, reason: inputReason(error), cause: inputCause(error), details: (error as? MCLError)?.details)
         }
         do {
             let effect = try await write(bounded)
@@ -63,10 +66,15 @@ public struct PreparedInput: Sendable {
         } catch {
             let reason = inputReason(error)
             return .init(
-                index: index, op: op, outcome: .dispatchedUnverified, tier: tier, reason: reason,
+                index: index, op: op, outcome: .dispatchedUnverified, tier: tier, reason: reason, cause: inputCause(error), details: (error as? MCLError)?.details,
                 interference: reason == "human_intervention" ? .interferenceDetected : .unknown)
         }
     }
+}
+
+func inputCause(_ error: any Error) -> String? {
+    guard let error = error as? MCLError, error.message != inputReason(error) else { return nil }
+    return error.message
 }
 
 func inputReason(_ error: any Error) -> String {
@@ -85,6 +93,8 @@ public enum VerificationSample: Equatable, Sendable {
 @MainActor public protocol DesktopInputDriverProtocol: Sendable {
     func sessionCheck(context: SessionContext) throws
     func resolve(receipt: String, context: SessionContext) throws -> InputBinding
+    func resolve(window: String, context: SessionContext) throws -> InputBinding
+    func resolve(window: String, steps: [InputAction], context: SessionContext) async throws -> InputBinding
     func validate(_ action: InputAction, binding: InputBinding, context: SessionContext) throws
     func prepare(_ action: InputAction, tier: DispatchTier, binding: InputBinding, context: SessionContext) throws
         -> PreparedInput?
@@ -100,6 +110,8 @@ extension DesktopInputDriverProtocol {
     public func approvedSensitiveAction(_ action: InputAction, binding: InputBinding, context: SessionContext) -> Bool {
         false
     }
+    public func resolve(window: String, context: SessionContext) throws -> InputBinding { throw failure(.staleRef) }
+    public func resolve(window: String, steps: [InputAction], context: SessionContext) async throws -> InputBinding { try resolve(window: window, context: context) }
 }
 
 extension Dictionary where Key == String, Value == JSONValue {
@@ -125,16 +137,9 @@ extension Dictionary where Key == String, Value == JSONValue {
         return candidate
     }
     func point(_ key: String) throws {
-        if self[key]?.stringValue != nil {
-            _ = try string(key)
-            return
+        guard let value = self[key], DesktopPointToken.isPointShape(value) || value.stringValue != nil else {
+            throw failure(.invalidRequest)
         }
-        guard let coords = self[key]?.arrayValue, coords.count == 2,
-            coords.allSatisfy({
-                if case .int(let value) = $0 { return (0...Int64(Int32.max)).contains(value) }
-                return false
-            })
-        else { throw failure(.invalidRequest) }
     }
 }
 
@@ -166,9 +171,13 @@ extension InputAction {
             _ = try args.choice("dir", ["up", "down", "left", "right"])
             _ = try args.integer("ticks", range: 1...20, default: 3)
         case .drag:
-            try args.keysOnly("op", "from", "to")
+            try args.keysOnly("op", "from", "to", "points")
             try args.point("from")
             try args.point("to")
+            if let list = args["points"] {
+                guard let points = list.arrayValue, points.count <= 32 else { throw failure(.invalidRequest) }
+                for point in points { try ["point": point].point("point") }
+            }
         case .menu:
             try args.keysOnly("op", "path")
             guard let path = args["path"]?.arrayValue, (1...8).contains(path.count),

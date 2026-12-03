@@ -4,12 +4,13 @@ import Darwin
 import MCLContracts
 
 public struct InputImageGeometry: Sendable {
-    let width: Int, height: Int, crop: RectValue?
+    let width: Int, height: Int, crop: RectValue?, imageID: String?
 
-    public init(width: Int, height: Int, crop: RectValue? = nil) {
+    public init(width: Int, height: Int, crop: RectValue? = nil, imageID: String? = nil) {
         self.width = width
         self.height = height
         self.crop = crop
+        self.imageID = imageID
     }
 
     public func point(_ token: JSONValue, window: RectValue) -> CGPoint? {
@@ -28,6 +29,11 @@ public struct InputImageGeometry: Sendable {
             y: window.y + region.y + (Double(y) + 0.5) / Double(height) * region.height)
         return result.x.isFinite && result.y.isFinite ? result : nil
     }
+
+    public func point(x: Int, y: Int, imageID: String? = nil, window: RectValue) -> CGPoint? {
+        guard imageID == nil || imageID == self.imageID else { return nil }
+        return point(.array([.int(Int64(x)), .int(Int64(y))]), window: window)
+    }
 }
 
 /// Issued by a trusted observation adapter, never decoded from MCP arguments.
@@ -41,6 +47,7 @@ public struct InputImageGeometry: Sendable {
     let witness: @MainActor (InputAction) -> Bool
     let menuPaths: Set<[String]>
     let complete: Bool, isMenu: Bool
+    let scopeRoot: AXUIElement?, opaquePrivacy: @MainActor () throws -> Void
 
     /// `fresh` independently checks the document/editor and geometry epochs, not the window title.
     /// `point` maps a verified current image point or element ref to global Quartz points.
@@ -48,7 +55,7 @@ public struct InputImageGeometry: Sendable {
         descriptor: WindowDescriptor, window: AXUIElement, responder: AXUIElement, elements: [String: AXUIElement],
         expires: ContinuousClock.Instant, complete: Bool, plainTextRefs: Set<String> = [],
         menuPaths: Set<[String]> = [], imageGeometry: InputImageGeometry? = nil,
-        isMenu: Bool = false,
+        isMenu: Bool = false, scopeRoot: AXUIElement? = nil, opaquePrivacy: @escaping @MainActor () throws -> Void = { throw MCLError(code: .securityUnverified, message: "privacy_unverified") },
         fresh: @escaping @MainActor () -> Bool, point: @escaping @MainActor (JSONValue) -> CGPoint? = { _ in nil },
         qualified: @escaping @MainActor (InputAction, DispatchTier) -> Bool,
         witness: @escaping @MainActor (InputAction) -> Bool = { _ in false }
@@ -62,10 +69,18 @@ public struct InputImageGeometry: Sendable {
         self.plainTextRefs = plainTextRefs
         self.menuPaths = menuPaths
         self.isMenu = isMenu
+        self.scopeRoot = scopeRoot
+        self.opaquePrivacy = opaquePrivacy
         self.fresh = fresh
         self.point = { token in
-            if token.arrayValue != nil, let imageGeometry {
-                return imageGeometry.point(token, window: descriptor.bounds)
+            if let pair = DesktopPointToken.integerPair(token) { return CGPoint(x: pair.0, y: pair.1) }
+            if let pair = DesktopPointToken.numericString(token) { return CGPoint(x: pair.0, y: pair.1) }
+            if let decoded = DesktopPointToken.object(token) {
+                switch decoded.space {
+                case "window": return CGPoint(x: descriptor.bounds.x + Double(decoded.x), y: descriptor.bounds.y + Double(decoded.y))
+                case "image": return imageGeometry?.point(x: decoded.x, y: decoded.y, imageID: decoded.imageID, window: descriptor.bounds)
+                default: return nil
+                }
             }
             return point(token)
         }
@@ -80,6 +95,7 @@ public struct InputImageGeometry: Sendable {
     public typealias DocumentHook = @MainActor (InputAction, NativeInputObservation) throws -> ScopedDocumentEdit?
     let router: any AppRouterProtocol
     let document: DocumentHook?
+    public var launchedWindow: (@MainActor (ProcessIdentity, SessionContext) async throws -> String?)?
     let launchQualified: @MainActor (String) -> Bool
     let approval: @MainActor (InputAction, InputBinding, SessionContext) -> Bool
     let spaces: (any InputSpaceAdapter)?
@@ -138,9 +154,14 @@ public struct InputImageGeometry: Sendable {
         else { throw failure(.staleRef) }
         let target = InputTarget(
             handle: desc.handle, generation: desc.generation, process: desc.process, windowID: desc.windowID)
-        windows[scope, default: [:]][desc.handle] = Window(target: target, ax: observation.window)
-        receipts[scope, default: [:]] = (receipts[scope] ?? [:]).filter { $0.value.expires > .now }
-        receipts[scope, default: [:]][receipt] = observation
+        let exact = observation.isMenu ? currentAXWindow(pid: desc.process.pid, windowID: desc.windowID) : observation.window
+        windows[scope, default: [:]][desc.handle] = Window(target: target, ax: exact)
+        var scoped = (receipts[scope] ?? [:]).filter { $0.value.expires > .now }
+        scoped[receipt] = observation
+        if scoped.count > 16, let oldest = scoped.min(by: { $0.value.expires < $1.value.expires })?.key {
+            scoped.removeValue(forKey: oldest)
+        }
+        receipts[scope] = scoped
     }
 
     public func registerListedWindows(_ descriptors: [WindowDescriptor], context: SessionContext) throws {
@@ -192,7 +213,7 @@ public struct InputImageGeometry: Sendable {
     typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<UInt32>) -> AXError
     static let windowFunction: GetWindow? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow").map
     { unsafeBitCast($0, to: GetWindow.self) }
-    static func windowID(_ element: AXUIElement) -> UInt32? {
+    public static func windowID(_ element: AXUIElement) -> UInt32? {
         var id: UInt32 = 0
         guard windowFunction?(element, &id) == .success, id > 0 else { return nil }
         return id
@@ -250,28 +271,130 @@ public struct InputImageGeometry: Sendable {
         }
     }
 
+    private func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement, descriptor: WindowDescriptor) throws -> Bool {
+        var current = element
+        for _ in 0..<64 {
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(current, &owner) == .success, owner == descriptor.process.pid else { return false }
+            try secureCheck(current, bundle: descriptor.process.bundleID, title: read(current, kAXTitleAttribute) as? String)
+            if CFEqual(current, window) { return true }
+            guard let parent = self.element(current, kAXParentAttribute) else { return false }
+            if CFEqual(parent, current) { return false }
+            current = parent
+        }
+        return false
+    }
+
+    private func topmostNormalWindow(at point: CGPoint, target: InputTarget, bundle: String) throws -> Bool {
+        for row in try rows() {
+            guard row[kCGWindowIsOnscreen as String] as? Bool == true else { continue }
+            guard let bounds = bounds(row) else { return false }
+            guard bounds.contains(point), (row[kCGWindowAlpha as String] as? Double) != 0 else { continue }
+            let ownerPID = row[kCGWindowOwnerPID as String] as? pid_t
+            let windowID = row[kCGWindowNumber as String] as? UInt32
+            guard let ownerPID, let windowID else { return false }
+            if ownerPID == getpid(), NSApp?.windows.contains(where: { $0.windowNumber == Int(windowID) && $0.ignoresMouseEvents }) == true { continue }
+            let title = row[kCGWindowName as String] as? String
+            guard !router.isProtectedSurface(bundleID: NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier ?? bundle, role: nil, subrole: nil, windowTitle: title) else {
+                throw failure(.protectedSurface)
+            }
+            return Self.isTopmost(owner: ownerPID, windowID: windowID, target: target)
+        }
+        return false
+    }
+
+    static func isTopmost(owner: Int32, windowID: UInt32, target: InputTarget) -> Bool {
+        owner == target.process?.pid && windowID == target.windowID
+    }
+
     func checkHit(_ point: CGPoint, observed: NativeInputObservation, expected: AXUIElement? = nil) throws {
         let descriptor = observed.descriptor, box = descriptor.bounds
         guard point.x.isFinite, point.y.isFinite, point.x >= box.x, point.y >= box.y,
             point.x < box.x + box.width, point.y < box.y + box.height
-        else { throw failure(.staleRef) }
+        else { throw failure(.staleRef, "point_out_of_bounds") }
         var hit: AXUIElement?
         let app = AXUIElementCreateApplication(descriptor.process.pid)
-        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success, let hit,
-            let owner = element(hit, kAXWindowAttribute), CFEqual(owner, observed.window),
-            expected.map({ CFEqual($0, hit) }) != false
-        else { throw failure(.windowTargetUnverified) }
-        try secureCheck(hit, bundle: descriptor.process.bundleID, title: read(owner, kAXTitleAttribute) as? String)
+        let status = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
+        let target = InputTarget(handle: descriptor.handle, generation: descriptor.generation, process: descriptor.process, windowID: descriptor.windowID)
+        try Self.verifyHit(status: status, hit: hit, window: observed.window, scope: observed.scopeRoot, expected: expected,
+            topmost: topmostNormalWindow(at: point, target: target, bundle: descriptor.process.bundleID),
+            belongs: { try self.belongsToWindow($0, $1, descriptor: descriptor) }, privacy: observed.opaquePrivacy)
+    }
+
+    static func verifyHit<Element: Equatable>(status: AXError, hit: Element?, window: Element, scope: Element?, expected: Element?,
+        topmost: Bool, belongs: (Element, Element) throws -> Bool, privacy: () throws -> Void) throws {
+        let refusal = failure(.windowTargetUnverified, "hit_target_unverified")
+        guard topmost else { throw refusal }
+        if status == .success, let hit {
+            guard try belongs(hit, scope ?? window), try expected.map({ try belongs(hit, $0) }) != false else { throw refusal }
+            if hit == window { try privacy() }
+        } else {
+            guard [.cannotComplete, .noValue, .attributeUnsupported].contains(status), expected == nil, scope == nil || scope == window else { throw refusal }
+            try privacy()
+        }
+    }
+
+    private static func normalizedMenuTitle(_ title: String) -> String {
+        title.replacingOccurrences(of: "...", with: "…")
+            .split { $0.isWhitespace }
+            .joined(separator: " ")
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+
+    func resolveMenuPath(_ action: InputAction, observed: NativeInputObservation) throws -> AXUIElement {
+        guard let path = action.fields["path"]?.arrayValue?.compactMap(\.stringValue), !path.isEmpty else { throw failure(.invalidRequest) }
+        let pid = observed.descriptor.process.pid
+        let app = AXUIElementCreateApplication(pid)
+        guard let menuBar = element(app, kAXMenuBarAttribute) else { throw failure(.windowTargetUnverified, "menu_item_not_found") }
+        return try Self.walkMenu(path, root: menuBar, children: { self.read($0, kAXChildrenAttribute) as? [AXUIElement] ?? [] }, title: {
+            (self.read($0, kAXTitleAttribute) as? String) ?? (self.read($0, kAXDescriptionAttribute) as? String) ?? ""
+        }, validate: { item, leaf in
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(item, &owner) == .success, owner == pid else { throw failure(.windowTargetUnverified) }
+            try secureCheck(item, bundle: observed.descriptor.process.bundleID, title: read(item, kAXTitleAttribute) as? String)
+            let enabled = read(item, kAXEnabledAttribute) as? Bool
+            guard enabled != false, !leaf || enabled == true else { throw failure(.staleRef, "menu_item_disabled") }
+            if leaf, try !advertises(item, kAXPressAction) { throw failure(.staleRef, "menu_item_not_found") }
+        }, submenu: { item in
+            let menus = (read(item, kAXChildrenAttribute) as? [AXUIElement] ?? []).filter { read($0, kAXRoleAttribute) as? String == "AXMenu" }
+            guard menus.count <= 1 else { throw failure(.ambiguousTarget, "menu_path_ambiguous") }
+            return menus.first ?? element(item, "AXMenu") ?? item
+        })
+    }
+
+    static func walkMenu<Element>(_ path: [String], root: Element, children: (Element) -> [Element], title: (Element) -> String,
+        validate: (Element, Bool) throws -> Void, submenu: (Element) throws -> Element) throws -> Element {
+        var container = root
+        for (index, component) in path.enumerated() {
+            let normalized = normalizedMenuTitle(component)
+            let matches = children(container).filter { normalizedMenuTitle(title($0)) == normalized }
+            guard let item = matches.first else { throw failure(.staleRef, "menu_item_not_found") }
+            guard matches.count == 1 else { throw failure(.ambiguousTarget, "menu_path_ambiguous") }
+            let leaf = index == path.count - 1
+            try validate(item, leaf)
+            if leaf { return item }
+            container = try submenu(item)
+        }
+        throw failure(.staleRef, "menu_item_not_found")
     }
     public func resolve(receipt: String, context: SessionContext) throws -> InputBinding {
         try sessionCheck(context: context)
         let scope = InputScope(context)
-        guard let observed = receipts[scope]?[receipt], observed.expires > .now,
-            let window = windows[scope]?[observed.descriptor.handle],
-            Self.matches(window.target, descriptor: observed.descriptor), (window.ax.map { CFEqual($0, observed.window) } ?? false),
+        guard let observed = receipts[scope]?[receipt] else { throw failure(.staleRef, "receipt_not_found") }
+        guard observed.expires > .now else { throw failure(.staleRef, "receipt_expired") }
+        guard let window = windows[scope]?[observed.descriptor.handle],
+            Self.matches(window.target, descriptor: observed.descriptor), (observed.isMenu || window.ax == observed.window),
             observed.fresh()
         else { throw failure(.staleRef) }
         return InputBinding(target: window.target, receipt: receipt, complete: observed.complete)
+    }
+
+    public func resolve(window handle: String, context: SessionContext) throws -> InputBinding {
+        let scope = InputScope(context)
+        guard let receipt = receipts[scope]?.filter({ $0.value.descriptor.handle == handle && $0.value.expires > .now && $0.value.fresh() }).max(by: { $0.value.expires < $1.value.expires })?.key else {
+            throw failure(.staleRef, "receipt_not_found")
+        }
+        return try resolve(receipt: receipt, context: context)
     }
     public func validate(_ action: InputAction, binding: InputBinding, context: SessionContext) throws {
         let rebound = try resolve(receipt: binding.receipt, context: context)
@@ -298,7 +421,7 @@ public struct InputImageGeometry: Sendable {
         }
         let original = observed.descriptor.bounds
         guard box == CGRect(x: original.x, y: original.y, width: original.width, height: original.height) else {
-            throw failure(.staleRef)
+            throw failure(.staleRef, "window_moved")
         }
         let app = AXUIElementCreateApplication(proc.pid)
         let key = element(app, kAXFocusedWindowAttribute)
@@ -313,26 +436,28 @@ public struct InputImageGeometry: Sendable {
         let title = read(key ?? observed.window, kAXTitleAttribute) as? String
         try secureCheck(observed.window, bundle: proc.bundleID, title: title)
         if let responder { try secureCheck(responder, bundle: proc.bundleID, title: title) }
+        if action.intent == .menu {
+            guard observed.scopeRoot == nil || observed.scopeRoot == observed.window else { throw failure(.notApplicable) }
+            guard let key, Self.windowID(key) == binding.target.windowID else { throw failure(.wrongWindowFocused) }
+            try checkWindow(Window(target: binding.target, ax: key), context: context)
+            _ = try resolveMenuPath(action, observed: observed)
+        }
+        if let scopeRoot = observed.scopeRoot, scopeRoot != observed.window, [.press, .type].contains(action.intent) {
+            guard let responder, try belongsToWindow(responder, scopeRoot, descriptor: observed.descriptor) else { throw failure(.wrongElementFocused) }
+        }
         if let ref = action.ref {
             guard let node = observed.elements[ref] else { throw failure(.staleRef) }
-            if action.intent == .menu {
-                var pid: pid_t = 0
-                guard AXUIElementGetPid(node, &pid) == .success, pid == proc.pid,
-                    observed.menuPaths.contains(action.fields["path"]?.arrayValue?.compactMap(\.stringValue) ?? [])
-                else { throw failure(.staleRef) }
-            } else {
-                guard let nodeWindow = element(node, kAXWindowAttribute), CFEqual(nodeWindow, observed.window) else {
-                    throw failure(.windowTargetUnverified)
-                }
+            guard try belongsToWindow(node, observed.scopeRoot ?? observed.window, descriptor: observed.descriptor) else {
+                throw failure(.windowTargetUnverified, "hit_target_unverified")
             }
             try secureCheck(node, bundle: proc.bundleID, title: title)
             if action.intent == .type && !context.allowForeground && !CFEqual(node, responder) {
                 throw failure(.wrongElementFocused)
             }
         }
-        for field in ["at", "from", "to"] where action.fields[field]?.arrayValue != nil {
-            guard let token = action.fields[field], let point = observed.point(token), box.contains(point) else {
-                throw failure(.staleRef)
+        for token in action.pointTokens {
+            guard let point = observed.point(token), box.contains(point) else {
+                throw failure(.staleRef, "point_out_of_bounds")
             }
             if !context.allowForeground || NSWorkspace.shared.frontmostApplication?.processIdentifier == proc.pid {
                 try checkHit(point, observed: observed)
@@ -383,8 +508,9 @@ public struct InputImageGeometry: Sendable {
                 try fence.check()
                 effect = try await plan.write(fence)
             } catch {
-                let reason = inputReason(error)
-                effect = InputEffect(false, reason: reason, interference: reason == "human_intervention" ? .interferenceDetected : .unknown)
+                try check()
+                if let before, let after = frontmost(), after != before { return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected) }
+                throw error
             }
             try check()
             let after = frontmost()

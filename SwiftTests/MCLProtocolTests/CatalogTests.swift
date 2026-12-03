@@ -59,7 +59,7 @@ import Testing
         try SchemaValidator.validate(name: "act", arguments: act(.array(Array(repeating: click, count: 8))))
         for steps: JSONValue in [.array([]), .array(Array(repeating: click, count: 9)), .object(["op": .string("click")]),
             .object(["op": .string("press"), "chord": .string("Tab"), "at": .string("r")]),
-            .object(["op": .string("click"), "at": .array([.int(-1), .int(3)])]),
+            .object(["op": .string("click"), "at": .array([.int(Int64(Int32.max) + 1), .int(3)])]),
             .object(["op": .string("ax"), "ref": .string("r"), "name": .string("arbitrary")])] {
             Self.reject("act", act(steps))
         }
@@ -90,6 +90,24 @@ import Testing
             for count in [10, 16] { try SchemaValidator.validate(name: "browser_act", arguments: arguments(count), lane: lane) }
             #expect(throws: MCLError.self) { try SchemaValidator.validate(name: "browser_act", arguments: arguments(17), lane: lane) }
         }
+    }
+
+    @Test func desktopCoordinateMenuAndWindowSelectorsMatchDispatch() throws {
+        let window: JSONValue = .string("win_fixture"), ref: JSONValue = .string("ax_issued")
+        let local = JSONValue.object(["space": .string("window"), "x": .int(12), "y": .int(20)])
+        let pixel = JSONValue.object(["space": .string("image"), "x": .int(2), "y": .int(3), "imageID": .string("crop")])
+        let points: [JSONValue] = [.array([.int(-300), .int(-80)]), .string(" \t-23, +4 "), local, pixel, ref]
+        for point in points {
+            let drag = JSONValue.object(["op": .string("drag"), "from": point, "to": point, "points": .array(points)])
+            try SchemaValidator.validate(name: "act", arguments: ["window": window, "steps": drag])
+            Self.reject("act", ["receipt": ref, "window": window, "steps": drag]); Self.reject("act", ["steps": drag])
+        }
+        for invalid: JSONValue in [.object(["space": .string("window"), "x": .int(2)]), .object(["space": .string("canvas"), "x": .int(2), "y": .int(2)]), .array([.int(1), .double(1.5)])] {
+            Self.reject("act", ["window": window, "steps": .object(["op": .string("drag"), "from": ref, "to": ref, "points": .array([invalid])])])
+        }
+        Self.reject("act", ["window": window, "steps": .object(["op": .string("drag"), "from": ref, "to": ref, "points": .array(Array(repeating: ref, count: 33))])])
+        try SchemaValidator.validate(name: "act", arguments: ["receipt": ref, "steps": .object(["op": .string("ax"), "name": .string("AXPress"), "ref": ref])])
+        try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.geometry"), "window": window])
     }
 
     @Test func identifiersGeometryAndBrowserLimits() throws {

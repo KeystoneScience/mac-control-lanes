@@ -1,5 +1,6 @@
 import ApplicationServices
 import MCLContracts
+import MCLRouting
 import os
 
 extension BoundAXScan {
@@ -21,7 +22,10 @@ extension BoundAXScan {
                 var visited = Set<String>()
                 while visited.insert(current.ref).inserted, let candidate = elements[current.ref] {
                     let kind = try tree.kind(candidate)
-                    guard try !kind.isSecure && !(kind.isPanel && tree.panelTitle(candidate).map(AXKind.sensitive) == true) else {
+                    let protected = try AppRoutingRegistry().isProtectedSurface(
+                        bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole,
+                        windowTitle: kind.isPanel ? tree.panelTitle(candidate) : window.title)
+                    guard !kind.isSecure && !protected else {
                         throw MCLError(code: .secureTextField, message: "Accessibility element or ancestor became protected.")
                     }
                     guard kind.role == current.role, kind.subrole == current.subrole else { throw staleEvidence() }
@@ -38,10 +42,7 @@ extension BoundAXScan {
                             else { throw staleEvidence() }
                             return result
                         }
-                        if result != exact {
-                            guard let raw = try query.attributes(result, ["AXWindow"])[0], CFGetTypeID(raw) == AXUIElementGetTypeID(),
-                                  CFEqual(raw, exact) else { throw staleEvidence() }
-                        }
+                        if result != exact, let claimed = try query.related(result, "AXWindow", pid: window.process.pid), claimed != exact && claimed != candidate { throw staleEvidence() }
                         if candidate != exact {
                             guard surface == .dialog, kind.isDialog else { throw staleEvidence() }
                             let count = try query.count(exact, "AXSheets")
@@ -51,7 +52,8 @@ extension BoundAXScan {
                                 guard count == 1, try query.page(exact, "AXSheets", 0, 1).first == candidate else { throw staleEvidence() }
                             }
                             let windowKind = try tree.kind(exact)
-                            guard try !windowKind.isSecure && !(windowKind.isPanel && tree.panelTitle(exact).map(AXKind.sensitive) == true) else {
+                            guard !windowKind.isSecure && !AppRoutingRegistry().isProtectedSurface(
+                                bundleID: window.process.bundleID, role: windowKind.role, subrole: windowKind.subrole, windowTitle: window.title) else {
                                 throw MCLError(code: .protectedSurface, message: "Owning window became protected.")
                             }
                         }

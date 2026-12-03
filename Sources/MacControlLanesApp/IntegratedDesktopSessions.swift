@@ -11,6 +11,7 @@ import MCLDesktopObserve
     }
     private let projector: any SemanticProjectorProtocol, router: any AppRouterProtocol
     private let journal: RequestLedger, oracle: SessionOracle, permissions: PermissionProbe
+    private let leases: ForegroundLeaseManager
     private let makeBackend: () -> any DesktopObservationBackend, makeBridge: () -> ObservationInputBridge
     private let lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)?
     private let cursorSink: (any AgentCursorOverlaySink)?
@@ -18,13 +19,14 @@ import MCLDesktopObserve
 
     init(projector: any SemanticProjectorProtocol, router: any AppRouterProtocol, journal: RequestLedger,
          oracle: SessionOracle, permissions: PermissionProbe,
-         makeBackend: @escaping () -> any DesktopObservationBackend = { NativeDesktopObservationBackend() },
+         leases: ForegroundLeaseManager = .shared, makeBackend: @escaping () -> any DesktopObservationBackend = { NativeDesktopObservationBackend() },
          makeBridge: (() -> ObservationInputBridge)? = nil,
          lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)? = nil,
          cursorSink: (any AgentCursorOverlaySink)? = AgentCursorOverlayManager.defaultSink) {
         self.projector = projector; self.router = router; self.journal = journal; self.oracle = oracle; self.permissions = permissions
         self.makeBackend = makeBackend; self.makeBridge = makeBridge ?? { ObservationInputBridge(router: router) }
         self.lockedSessionHandler = lockedSessionHandler
+        self.leases = leases
         self.cursorSink = cursorSink
     }
 
@@ -36,7 +38,16 @@ import MCLDesktopObserve
         let session = Session(observer: DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions,
                                                                backend: makeBackend(), lockedSessionHandler: handler),
                               driver: driver, input: DesktopInputService(
-                                driver: driver, router: router, ledger: journal, allowImplicitForeground: true))
+                                driver: driver, router: router, ledger: journal, leases: leases, allowImplicitForeground: true))
+        driver.acquireObservation = { [observer = session.observer, weak driver] handle, context in
+            let result = try await observer.observeWindow(windowHandle: handle, context: context) { [weak driver] evidence in
+                guard let driver else { throw MCLError(code: .staleRef, message: "session_retired") }
+                try driver.register(evidence, context: context)
+            }
+            guard result.structuredContent?["inputReceipt"] == .bool(true), let receipt = result.structuredContent?["receipt"]?.stringValue else { throw MCLError(code: .staleRef, message: "receipt_not_found") }
+            return receipt
+        }
+        driver.bindLaunches(to: session.observer)
         sessions[key] = session
         return session
     }
@@ -51,12 +62,10 @@ import MCLDesktopObserve
         let service = session(context), image = args["image"]
         let window: String
         if requestedWindow == "frontmost" {
-            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
             let listed = try await service.observer.listWindows(appBundleID: nil)
             try service.driver.registerListedWindows(listed, context: context)
-            guard let chosen = listed.first(where: { $0.isOnScreen && $0.process.bundleID == frontBundle })
-                ?? listed.first(where: \.isOnScreen)
-                ?? listed.first else {
+            guard let chosen = listed.first(where: { $0.isOnScreen && $0.process.pid == frontPID }), NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else {
                 throw MCLError(code: .staleRef, message: "No frontmost window available.")
             }
             window = chosen.handle
@@ -71,31 +80,27 @@ import MCLDesktopObserve
         }
         let result = try await service.observer.observeWindow(windowHandle: window, surface: args["surface"]?.stringValue ?? "window",
             sinceReceipt: args["since"]?.stringValue, find: find, includeImage: image != nil, crop: crop,
-            maxEdge: image?["maxEdge"]?.intValue, context: context)
-        guard var metadata = result.structuredContent?.objectValue else { return result }
-        if metadata["complete"] != .bool(true) { await service.input.recordIncompleteObservation(window: window, context: context) }
-        if let receipt = metadata["receipt"]?.stringValue {
-            do {
-                let evidence = try await service.observer.lastObservationEvidence(for: receipt, context: context)
+            maxEdge: image?["maxEdge"]?.intValue, context: context) { evidence in
                 try service.driver.register(evidence, context: context)
-                metadata["inputReceipt"] = .bool(true)
-            } catch { metadata["inputReceipt"] = .bool(false) }
-        }
+            }
+        guard let metadata = result.structuredContent?.objectValue else { return result }
+        let capturedWindow = metadata["window"]?.stringValue ?? window
+        if metadata["complete"] != .bool(true) { await service.input.recordIncompleteObservation(window: capturedWindow, context: context) }
         cursorSink?.display(AgentCursorEvent(
             context: context,
             action: .viewing,
-            point: service.driver.cursorPointForWindow(window, context: context)))
+            point: service.driver.cursorPointForWindow(capturedWindow, context: context)))
         var content = result.content
-        if let receipt = metadata["receipt"]?.stringValue,
+        if metadata["inputReceipt"] == .bool(true), let receipt = metadata["receipt"]?.stringValue,
            case .text(let body)? = content.first {
-            content[0] = .text("receipt=\(receipt) window=\(window)\n" + body)
+            content[0] = .text("receipt=\(receipt) window=\(capturedWindow)\n" + body)
         }
         return MCPCallResult(content: content, isError: result.isError, structuredContent: .object(metadata))
     }
 
     func executeAct(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
         let service = session(context)
-        emitActionEvents(arguments["steps"], context: context, bridge: service.driver)
+        emitActionEvents(arguments, context: context, bridge: service.driver)
         return await service.input.executeAct(arguments: arguments, context: context)
     }
     func executeManage(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
@@ -107,12 +112,7 @@ import MCLDesktopObserve
         do {
             let app = arguments["app"]?.stringValue
             func bundle(for token: String) throws -> String {
-                if token.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil {
-                    return token
-                }
-                guard token.hasPrefix("app_") else {
-                    throw MCLError(code: .staleRef, message: "App token has no unique current process.")
-                }
+                if !token.hasPrefix("app_") { return try LiveMacOSInputDriver.resolveAppBundleID(token) }
                 let apps = try service.driver.readManagement(["op": .string("app.list")], context: context).arrayValue ?? []
                 guard let bundle = apps.first(where: { $0["app"] == .string(token) })?["bundleId"]?.stringValue,
                       apps.filter({ $0["bundleId"] == .string(bundle) }).count == 1 else {
@@ -121,6 +121,7 @@ import MCLDesktopObserve
                 return bundle
             }
             let scope = try app.map(bundle(for:))
+            if let scope, router.isProtectedSurface(bundleID: scope, role: nil, subrole: nil, windowTitle: nil) { throw MCLError(code: .protectedSurface, message: "protected_surface") }
             let rows = try await service.observer.listWindows(appBundleID: scope)
             try service.driver.registerListedWindows(rows, context: context)
             if let app, app.hasPrefix("app_"), try bundle(for: app) != scope {
@@ -151,11 +152,12 @@ import MCLDesktopObserve
         catch { return .error(MCLError(code: .windowTargetUnverified, message: "Could not verify windows.")) }
     }
 
-    private func emitActionEvents(_ raw: JSONValue?, context: SessionContext, bridge: ObservationInputBridge) {
+    private func emitActionEvents(_ arguments: [String: JSONValue], context: SessionContext, bridge: ObservationInputBridge) {
+        let raw = arguments["steps"]
         let values = raw?.arrayValue ?? (raw.map { [$0] } ?? [])
         for value in values {
             guard let action = try? InputAction(value) else { continue }
-            let points = bridge.cursorPoints(for: action, context: context)
+            let points = bridge.cursorPoints(for: action, receipt: arguments["receipt"]?.stringValue, window: arguments["window"]?.stringValue, context: context)
             cursorSink?.display(AgentCursorEvent(
                 context: context,
                 action: cursorAction(for: action),

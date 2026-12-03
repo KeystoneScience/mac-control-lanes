@@ -21,8 +21,19 @@ extension ObservationRegisteringDriver {
         let evidence: ObservationEvidence, window: AXUIElement, responder: AXUIElement, focusedRef: String?
         var observation: NativeInputObservation?
     }
-    private var target: Target?
-    private var actionDriver: (refs: String, driver: any ObservationRegisteringDriver)?
+    private var targets: [String: Target] = [:]
+    private var targetOrder: [String] = []
+    private var currentReceipt: String?
+    var acquireObservation: ((String, SessionContext) async throws -> String)?
+    func bindLaunches(to observer: DesktopObserverService) {
+        (live as? LiveMacOSInputDriver)?.launchedWindow = { [weak self] process, context in
+            let rows = try await observer.listWindows(appBundleID: process.bundleID).filter { $0.process == process && $0.isOnScreen && !$0.isMinimized && !$0.isShelved }
+            guard let self else { throw MCLError(code: .staleRef, message: "session_retired") }
+            try self.registerListedWindows(rows, context: context)
+            return rows.first?.handle
+        }
+    }
+    private var actionDrivers: [String: (refs: String, driver: any ObservationRegisteringDriver)] = [:]
     private var listedWindows: [InputScope: [String: WindowDescriptor]] = [:]
     private var stale: MCLError { MCLError(code: .staleRef, message: "No current, exact input evidence.") }
 
@@ -50,10 +61,12 @@ extension ObservationRegisteringDriver {
     }
 
     func register(_ evidence: ObservationEvidence, context: SessionContext) throws {
-        target = nil; actionDriver = nil
-        guard [.window, .menu].contains(evidence.surface),
+        guard [.window, .dialog, .menu].contains(evidence.surface),
             let root = evidence.nodes.first(where: { $0.parentRef == nil && !$0.secure }) else { throw stale }
-        let window = try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: root.ref, context: context)
+        let surfaceRoot = try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: root.ref, context: context)
+        let window: AXUIElement
+        if evidence.surface == .dialog, let raw = Self.read(surfaceRoot, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID(), LiveMacOSInputDriver.windowID(raw as! AXUIElement) == evidence.window.windowID { window = raw as! AXUIElement }
+        else { window = surfaceRoot }
         let responder = (try? focusedElement(evidence.window.process.pid, window)) ?? window
         let editable = evidence.nodes.filter { !$0.secure && $0.enabled && ["AXTextArea", "AXTextField", "AXComboBox"].contains($0.role) }
         let candidates = editable.count == 1 ? editable : editable.filter(\.focused)
@@ -63,7 +76,16 @@ extension ObservationRegisteringDriver {
         }?.ref
         var bound = Target(evidence: evidence, window: window, responder: responder, focusedRef: focusedRef, observation: nil)
         bound.observation = try install(bound, refs: [], context: context, on: live)
-        target = bound
+        if targets.updateValue(bound, forKey: evidence.receipt) != nil {
+            targetOrder.removeAll { $0 == evidence.receipt }
+        }
+        targetOrder.append(evidence.receipt)
+        while targetOrder.count > 16 {
+            let old = targetOrder.removeFirst()
+            targets.removeValue(forKey: old)
+            actionDrivers.removeValue(forKey: old)
+        }
+        currentReceipt = evidence.receipt
     }
 
     @discardableResult
@@ -73,10 +95,11 @@ extension ObservationRegisteringDriver {
             (ref, try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: ref, context: context))
         })
         let observation = NativeInputObservation(descriptor: evidence.window, window: target.window, responder: target.responder, elements: elements,
-            expires: evidence.expires, complete: evidence.complete, menuPaths: evidence.surface == .menu ? Self.menuPaths(evidence.nodes) : [],
+            expires: evidence.expires, complete: evidence.complete,
             imageGeometry: evidence.imageGeometry.map {
-                InputImageGeometry(width: $0.width, height: $0.height, crop: $0.cropOrigin)
-            }, isMenu: evidence.surface == .menu,
+                InputImageGeometry(width: $0.width, height: $0.height, crop: $0.cropOrigin, imageID: $0.imageID)
+            }, isMenu: evidence.surface == .menu, scopeRoot: evidence.surface == .dialog ? try evidence.nodes.first(where: { $0.parentRef == nil }).map { try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: $0.ref, context: context) } : nil,
+            opaquePrivacy: { try evidence.checkPrivacyForOpaqueHit() },
             fresh: { evidence.isCurrent(context: context) }, point: { token in
                 guard let ref = token.stringValue, let element = elements[ref] else { return nil }
                 var position = CGPoint.zero, size = CGSize.zero
@@ -92,22 +115,19 @@ extension ObservationRegisteringDriver {
                 return CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
             }, qualified: { action, tier in
                 guard evidence.isCurrent(context: context) else { return false }
-                let refs = [action.fields["ref"]?.stringValue, action.fields["at"]?.stringValue,
-                    action.fields["from"]?.stringValue, action.fields["to"]?.stringValue,
-                    action.fields["path"]?.arrayValue?.last?.stringValue].compactMap { $0 }
+                let refs = Self.actionRefs(action)
                 guard refs.allSatisfy({ ref in
                     guard let element = elements[ref],
                         let current = try? evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: ref, context: context)
                     else { return false }
                     return CFEqual(element, current)
                 }) else { return false }
-                let primaryRef = action.fields["ref"]?.stringValue ?? action.fields["at"]?.stringValue
-                    ?? action.fields["path"]?.arrayValue?.last?.stringValue
+                let primaryRef = action.fields["ref"]?.stringValue ?? refs.first
                 let resolved = primaryRef.flatMap { elements[$0] }
                 switch tier {
                 case .accessibility:
-                    if let resolved { return action.intent != .type || resolved == target.responder || ["AXTextArea", "AXTextField", "AXComboBox"].contains(Self.read(resolved, kAXRoleAttribute) as? String ?? "") }
-                    return action.intent == .type && ["AXTextArea", "AXTextField", "AXComboBox"].contains(Self.read(target.responder, kAXRoleAttribute) as? String ?? "")
+                    if let resolved { return action.intent == .menu || action.intent != .type || resolved == target.responder || ["AXTextArea", "AXTextField", "AXComboBox"].contains(Self.read(resolved, kAXRoleAttribute) as? String ?? "") }
+                    return action.intent == .menu || (action.intent == .type && (target.focusedRef.flatMap { elements[$0] } == target.responder || ["AXTextArea", "AXTextField", "AXComboBox"].contains(Self.read(target.responder, kAXRoleAttribute) as? String ?? "")))
                 case .controlledForeground:
                     return [.press, .type, .click, .scroll, .drag, .hover].contains(action.intent)
                 case .pidQuartz:
@@ -120,11 +140,11 @@ extension ObservationRegisteringDriver {
         return observation
     }
 
-    func cursorPoints(for action: InputAction, context: SessionContext) -> (primary: CGPoint?, secondary: CGPoint?) {
-        guard let target, target.evidence.isCurrent(context: context) else { return (nil, nil) }
+    func cursorPoints(for action: InputAction, receipt: String? = nil, window: String? = nil, context: SessionContext) -> (primary: CGPoint?, secondary: CGPoint?) {
+        guard let receipt = receipt ?? window.flatMap({ latestReceipt(for: $0, context: context) }) ?? (window == nil ? currentReceipt : nil), let target = targets[receipt], target.evidence.isCurrent(context: context) else { return (nil, nil) }
         func point(_ token: JSONValue?) -> CGPoint? {
             guard let token else { return nil }
-            if token.arrayValue != nil { return target.observation?.point(for: token) }
+            if token.arrayValue != nil || token.objectValue != nil || DesktopPointToken.numericString(token) != nil { return target.observation?.point(for: token) }
             guard let ref = token.stringValue,
                   let element = try? target.evidence.resolveLiveAXElement(receipt: target.evidence.receipt, ref: ref, context: context)
             else { return nil }
@@ -148,7 +168,7 @@ extension ObservationRegisteringDriver {
     }
 
     func cursorPointForWindow(_ handle: String, context: SessionContext) -> CGPoint? {
-        if let target, target.evidence.isCurrent(context: context), target.evidence.window.handle == handle {
+        if let receipt = currentReceipt, let target = targets[receipt], target.evidence.isCurrent(context: context), target.evidence.window.handle == handle {
             return Self.center(of: target.evidence.window.bounds)
         }
         return listedWindows[InputScope(context)]?[handle].flatMap { Self.center(of: $0.bounds) }
@@ -185,42 +205,48 @@ extension ObservationRegisteringDriver {
         return CGPoint(x: rect.x + rect.width / 2, y: rect.y + rect.height / 2)
     }
 
-    private static func menuPaths(_ nodes: [SemanticNode]) -> Set<[String]> {
-        let byRef = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
-        var result = Set<[String]>()
-        for node in nodes where node.role == "AXMenuItem" {
-            var labels: [String] = []
-            var current: SemanticNode? = node
-            var visited = Set<String>()
-            while let item = current, visited.insert(item.ref).inserted {
-                if ["AXMenuItem", "AXMenu", "AXMenuBarItem"].contains(item.role),
-                    let label = item.label ?? item.value, !label.isEmpty {
-                    labels.append(label)
-                }
-                current = item.parentRef.flatMap { byRef[$0] }
-            }
-            if !labels.isEmpty { result.insert(Array(labels.reversed())) }
-        }
-        return result
-    }
-
     private func driver(for action: InputAction, binding: InputBinding, context: SessionContext) throws -> any ObservationRegisteringDriver {
-        guard let target, target.evidence.receipt == binding.receipt, target.evidence.isCurrent(context: context) else { throw stale }
-        let refs = [action.fields["ref"]?.stringValue, action.fields["at"]?.stringValue,
-            action.fields["from"]?.stringValue, action.fields["to"]?.stringValue,
-            action.fields["path"]?.arrayValue?.last?.stringValue,
-            action.intent == .type ? target.focusedRef : nil].compactMap { $0 }
+        guard let target = targets[binding.receipt] else { throw stale }
+        try target.evidence.validate(receipt: binding.receipt, context: context)
+        let refs = Self.actionRefs(action) + (action.intent == .type ? [target.focusedRef].compactMap { $0 } : [])
         let refKey = Array(Set(refs)).sorted().joined(separator: "\u{1f}")
         guard !refKey.isEmpty else { return live }
-        if let actionDriver, actionDriver.refs == refKey { return actionDriver.driver }
+        if let actionDriver = actionDrivers[binding.receipt], actionDriver.refs == refKey { return actionDriver.driver }
         let driver = makeDriver()
         try install(target, refs: Array(Set(refs)), context: context, on: driver)
-        actionDriver = (refKey, driver)
+        actionDrivers[binding.receipt] = (refKey, driver)
         return driver
     }
 
+    func latestReceipt(for window: String, context: SessionContext) -> String? {
+        targetOrder.reversed().first { receipt in
+            guard let target = targets[receipt], target.evidence.window.handle == window else { return false }
+            return target.evidence.isCurrent(context: context)
+        }
+    }
+
+    private static func actionRefs(_ action: InputAction) -> [String] {
+        Array(Set(action.references)).sorted()
+    }
+
     func sessionCheck(context: SessionContext) throws { try live.sessionCheck(context: context) }
-    func resolve(receipt: String, context: SessionContext) throws -> InputBinding { try live.resolve(receipt: receipt, context: context) }
+    func resolve(receipt: String, context: SessionContext) throws -> InputBinding {
+        guard let target = targets[receipt] else { throw stale }
+        try target.evidence.validate(receipt: receipt, context: context)
+        return try live.resolve(receipt: receipt, context: context)
+    }
+    func resolve(window: String, context: SessionContext) throws -> InputBinding {
+        guard let receipt = latestReceipt(for: window, context: context) else { throw stale }
+        return try live.resolve(receipt: receipt, context: context)
+    }
+    func resolve(window: String, steps: [InputAction], context: SessionContext) async throws -> InputBinding {
+        if let receipt = latestReceipt(for: window, context: context) { return try resolve(receipt: receipt, context: context) }
+        guard steps.allSatisfy({ $0.references.isEmpty }), let acquireObservation else { throw stale }
+        let receipt = try await acquireObservation(window, context)
+        let binding = try resolve(receipt: receipt, context: context)
+        guard binding.target.handle == window else { throw stale }
+        return binding
+    }
     func validate(_ action: InputAction, binding: InputBinding, context: SessionContext) throws {
         try driver(for: action, binding: binding, context: context).validate(action, binding: binding, context: context)
     }

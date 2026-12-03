@@ -8,7 +8,7 @@ func containsProtocolControl(_ text: String) -> Bool {
 public enum SchemaValidator {
     static let browserFormFieldCount = 1...16
     private typealias Fields = [String: JSONValue]
-    private static let identifiers: Set<String> = ["app", "window", "space", "ref", "root", "within", "at", "from", "to", "tab", "since", "cursor", "receipt", "requestID", "foregroundGrant", "resume", "bundleId", "id", "role", "profiles", "site", "chord", "key", "url"]
+    private static let identifiers: Set<String> = ["app", "window", "space", "ref", "root", "within", "at", "from", "to", "points", "tab", "since", "cursor", "receipt", "requestID", "foregroundGrant", "resume", "bundleId", "id", "role", "profiles", "site", "chord", "key", "url"]
 
     public static func validate(name: String, arguments: [String: JSONValue], lane: LaneKind = .unified) throws {
         let launch = name == "launch" || (name == "manage" && ["app.launch", "launch"].contains(arguments["op"]?.stringValue))
@@ -21,6 +21,8 @@ public enum SchemaValidator {
         try check(.object(arguments), schema: tool.inputSchema, path: name, root: tool.inputSchema)
         switch name {
         case "act":
+            let hasReceipt = arguments["receipt"] != nil, hasWindow = arguments["window"] != nil
+            guard hasReceipt != hasWindow else { throw invalid("act needs exactly one of receipt or window.") }
             let steps = arguments["steps"]?.arrayValue ?? arguments["steps"].map { [$0] } ?? []
             if arguments["foregroundGrant"] != nil, steps.count != 1 { throw invalid("foregroundGrant needs exactly one step.") }
             for (index, step) in steps.enumerated() { try validateStep(step.objectValue ?? [:], "steps[\(index)]") }
@@ -70,18 +72,16 @@ public enum SchemaValidator {
 
     private static func validateStep(_ fields: Fields, _ path: String) throws {
         try matrix(fields, rules: ["click": ("at", "button count"), "type": ("text", "ref mode"), "press": ("chord", ""),
-            "set_value": ("ref value", ""), "scroll": ("at dir", "ticks"), "drag": ("from to", ""), "menu": ("path", ""),
+            "set_value": ("ref value", ""), "scroll": ("at dir", "ticks"), "drag": ("from to", "points"), "menu": ("path", ""),
             "ax": ("ref name", ""), "select_text": ("ref text", "prefix suffix edge"), "hover": ("at", "")], path: path)
-        for key in ["at", "from", "to"] {
-            if let coords = fields[key]?.arrayValue {
-                guard coords.count == 2 else { throw invalid("\(path).\(key) needs [x,y].") }
-                for coord in coords { try bound(coord, 0...Int(Int32.max), "\(path).\(key)") }
-            }
+        for key in ["at", "from", "to"] { try point(fields[key], "\(path).\(key)") }
+        if let points = fields["points"]?.arrayValue {
+            for (index, value) in points.enumerated() { try point(value, "\(path).points[\(index)]") }
         }
         try bound(fields["count"], 1...3, "\(path).count"); try bound(fields["ticks"], 1...20, "\(path).ticks")
         if let chord = fields["chord"]?.stringValue, chord.utf8.count > 64 { throw invalid("\(path).chord too long.") }
         if let parts = fields["path"]?.arrayValue, !(1...8).contains(parts.count) { throw invalid("\(path).path needs 1...8 items.") }
-        if let action = fields["name"]?.stringValue, !["AXIncrement", "AXDecrement", "AXConfirm", "AXCancel", "AXShowMenu"].contains(action) {
+        if let action = fields["name"]?.stringValue, !["AXPress", "AXIncrement", "AXDecrement", "AXConfirm", "AXCancel", "AXShowMenu"].contains(action) {
             throw invalid("\(path).name is not an allowed AX action.")
         }
         if fields["op"] == .string("select_text"), fields["text"] == .string("") { throw invalid("\(path).text is empty.") }
@@ -89,18 +89,37 @@ public enum SchemaValidator {
 
     private static func manage(_ fields: Fields) throws {
         try matrix(fields, rules: ["app.list": ("", ""), "app.launch": ("app", ""), "app.quit": ("app", ""),
-            "window.list": ("", "app"), "window.geometry": ("window geometry", ""), "window.close": ("window", ""),
+            "window.list": ("", "app"), "window.geometry": ("window", "geometry"), "window.close": ("window", ""),
             "window.minimize": ("window", ""), "window.restore": ("window", ""), "window.zoom": ("window", ""),
             "window.focus": ("window", "foregroundGrant"), "window.place": ("window space", ""), "space.list": ("", ""),
             "clipboard.read": ("", ""), "clipboard.write": ("text", "foregroundGrant")], common: "op requestID")
-        if fields["op"] == .string("app.launch"), fields["app"]?.stringValue?.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) == nil {
-            throw invalid("app.launch needs an exact bundle identifier.")
+        if let app = fields["app"]?.stringValue, app.isEmpty || app.contains("/") {
+            throw invalid("app_path_rejected")
         }
         if let geometry = fields["geometry"]?.objectValue {
             guard !geometry.isEmpty else { throw invalid("geometry cannot be empty.") }
             for key in ["x", "y"] { try bound(geometry[key], Int(Int32.min)...Int(Int32.max), "geometry.\(key)") }
             for key in ["width", "height"] { try bound(geometry[key], 1...Int(Int32.max), "geometry.\(key)") }
         }
+    }
+
+    private static func point(_ value: JSONValue?, _ path: String) throws {
+        guard let value else { return }
+        if let pair = DesktopPointToken.integerPair(value) ?? DesktopPointToken.numericString(value) {
+            guard (Int(Int32.min)...Int(Int32.max)).contains(pair.0), (Int(Int32.min)...Int(Int32.max)).contains(pair.1) else {
+                throw invalid("\(path) outside signed screen coordinates.")
+            }
+            return
+        }
+        if value.stringValue != nil { return }
+        if let decoded = DesktopPointToken.object(value) {
+            guard decoded.imageID == nil || decoded.space == "image" else { throw invalid("Invalid \(path) point object.") }
+            guard (Int(Int32.min)...Int(Int32.max)).contains(decoded.x), (Int(Int32.min)...Int(Int32.max)).contains(decoded.y) else {
+                throw invalid("\(path) outside signed screen coordinates.")
+            }
+            return
+        }
+        throw invalid("Invalid \(path) point.")
     }
 
     private static func wait(_ fields: Fields) throws {
@@ -161,6 +180,9 @@ public enum SchemaValidator {
 
     private static func check(_ value: JSONValue, schema: JSONValue, path: String, key: String = "", root: JSONValue) throws {
         if let ref = schema["$ref"]?.stringValue {
+            if ref == "#p", let anchored = root["properties"]?["steps"]?["oneOf"]?.arrayValue?.first?["properties"]?["at"], anchored["$anchor"] == .string("p") {
+                try check(value, schema: anchored, path: path, key: key, root: root); return
+            }
             guard ref.hasPrefix("#/") else { throw invalid("Unresolved schema for \(path).") }
             var target = root
             for segment in ref.dropFirst(2).split(separator: "/") {
@@ -171,8 +193,9 @@ public enum SchemaValidator {
             try check(value, schema: target, path: path, key: key, root: root); return
         }
         if let alternatives = schema["oneOf"]?.arrayValue {
-            guard let branch = alternatives.first(where: { ($0["type"] == .string("array")) == (value.arrayValue != nil) }) else { throw invalid("Invalid \(path).") }
-            try check(value, schema: branch, path: path, key: key, root: root); return
+            let matches = alternatives.filter { (try? check(value, schema: $0, path: path, key: key, root: root)) != nil }
+            guard matches.count == 1 else { throw invalid("Invalid \(path).") }
+            return
         }
         if let values = schema["enum"]?.arrayValue {
             guard values.contains(value) else { throw invalid("Invalid \(path).") }; return
@@ -185,7 +208,8 @@ public enum SchemaValidator {
             fits = accepts("string")
             guard string.utf8.count <= 16_384,
                   !string.isEmpty || ["text", "value", "prefix", "suffix", "label"].contains(key) else { throw invalid("Invalid length for \(path).") }
-            if identifiers.contains(key), containsProtocolControl(string) { throw invalid("Invalid control character in \(path).") }
+            if identifiers.contains(key), containsProtocolControl(string),
+               !(["at", "from", "to", "points"].contains(key) && DesktopPointToken.numericString(value) != nil) { throw invalid("Invalid control character in \(path).") }
         case .int, .double:
             fits = (accepts("integer") && exactInteger(value) != nil) || (accepts("number") && value.doubleValue?.isFinite == true)
         case .bool: fits = accepts("boolean")

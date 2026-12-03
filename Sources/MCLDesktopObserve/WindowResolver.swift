@@ -16,7 +16,6 @@ struct WindowResolver {
         let windowGeneration: UInt64
         let process: ProcessIdentity
         let windowID: UInt32
-        let documentID: String?
     }
 
     private var handles: [Key: String] = [:]
@@ -30,12 +29,15 @@ struct WindowResolver {
         let present = Set(visibleKeys)
         for old in handles.keys where old.client == context.clientID && (bundleID == nil || old.process.bundleID == bundleID)
             && !present.contains(old) { discard(old) }
-        return zip(rows, visibleKeys).map { row, identity in
-            let token = handles[identity] ?? "win_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            handles[identity] = token
-            keys[token] = identity
-            return descriptor(row, token, context.generation)
-        }
+        return rows.map { register($0, context: context) }
+    }
+
+    mutating func register(_ row: WindowDescriptor, context: SessionContext) -> WindowDescriptor {
+        let identity = key(row, context)
+        let token = handles[identity] ?? "win_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        handles[identity] = token
+        keys[token] = identity
+        return descriptor(row, token, context.generation)
     }
 
     func windowID(_ token: String, context: SessionContext) throws -> UInt32 {
@@ -61,7 +63,7 @@ struct WindowResolver {
 
     private func key(_ row: WindowDescriptor, _ context: SessionContext) -> Key {
         Key(client: context.clientID, generation: context.generation, windowGeneration: row.generation,
-            process: row.process, windowID: row.windowID, documentID: row.documentID)
+            process: row.process, windowID: row.windowID)
     }
     private mutating func discard(_ key: Key) { if let token = handles.removeValue(forKey: key) { keys.removeValue(forKey: token) } }
     private func stale() -> MCLError { MCLError(code: .staleRef, message: "Window handle is unknown or its identity has changed.") }

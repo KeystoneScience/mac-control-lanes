@@ -53,7 +53,7 @@ import Testing
         }
     }
 
-    @Test func notesRenamePreservesHandleButOtherDocumentRevokesIt() async throws {
+    @Test func windowHandleSurvivesRenameAndDocumentChange() async throws {
         let backend = FixtureBackend(), service = backend.service()
         let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
         backend.state.withLock { $0.rows = [fixtureWindow(title: "Renamed")] }
@@ -61,9 +61,9 @@ import Testing
         #expect(renamed.title == "Renamed" && renamed.handle == token)
         #expect(try await !service.observeWindow(windowHandle: token, context: fixtureContext).isError)
         backend.state.withLock { $0.rows = [fixtureWindow(title: "Renamed", document: "note:43")] }
-        await expectCode(.staleRef) { _ = try await service.observeWindow(windowHandle: token, context: fixtureContext) }
+        #expect(try await !service.observeWindow(windowHandle: token, context: fixtureContext).isError)
         backend.state.withLock { $0.rows = [fixtureWindow()] }
-        #expect(try await service.listWindows(appBundleID: nil).first?.handle != token)
+        #expect(try await service.listWindows(appBundleID: nil).first?.handle == token)
     }
 
     @Test func pidReuseWindowGenerationAndDisappearanceRevokeHandles() async throws {
@@ -110,16 +110,16 @@ import Testing
         let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
         backend.state.withLock { $0.mapped = false }
         let pixels = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext)
-        #expect(pixels.structuredContent?["coverage"] == .string("pixels_only") && pixels.content.count == 2)
+        #expect(pixels.structuredContent?["imageOmission"] == .string("incomplete_privacy_scan") && pixels.content.count == 1)
         #expect(pixels.structuredContent?["complete"] == .bool(false))
         await expectCode(.windowTargetUnverified) { _ = try await service.observeWindow(windowHandle: token, surface: "dialog", context: fixtureContext) }
         backend.state.withLock { $0.mapped = true; $0.grants = PermissionSnapshot(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) }
         let ax = try await service.observeWindow(windowHandle: token, context: fixtureContext)
         #expect(ax.content == [.text("Save")])
-        #expect(backend.state.withLock { $0.captureCalls } == 1)
+        #expect(backend.state.withLock { $0.captureCalls } == 0)
         backend.state.withLock { $0.grants = PermissionSnapshot(accessibility: .denied, screenRecording: .denied, eventSynthesis: .denied) }
         await expectCode(.permissionDenied) { _ = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext) }
-        #expect(backend.state.withLock { $0.captureCalls } == 1)
+        #expect(backend.state.withLock { $0.captureCalls } == 0)
     }
 
     @Test func captureCannotReleaseContentAfterLockOrDocumentDrift() async throws {

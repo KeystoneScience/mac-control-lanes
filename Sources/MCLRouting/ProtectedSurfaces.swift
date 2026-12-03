@@ -52,7 +52,7 @@ private extension AppRoutingRegistry {
 
     static let protectedRoles: Set<String> = [
         "axsecuretextfield", "axsecuretextarea", "axpasswordfield", "axprotectedtextfield",
-        "axpassworddialog", "axauthenticationdialog", "axauthorizationdialog", "axtccdialog",
+        "axpassworddialog", "axpasswordpanel", "axauthenticationdialog", "axauthorizationdialog", "axtccdialog",
     ]
 
     static let modalRoles: Set<String> = [
@@ -70,7 +70,7 @@ private extension AppRoutingRegistry {
 
     static let protectedDialogTitles: Set<String> = [
         "1password", "bitwarden", "keychain access", "password", "passwords", "passkey", "passkeys",
-        "authentication", "authentication required", "authorization required", "credential prompt",
+        "authentication", "authentication required", "authorization", "authorization required", "credential prompt",
         "administrator password", "password sheet", "security agent", "permission request", "tcc", "tcc dialog",
         "tcc prompt",
         "touch id", "accessibility access", "automation access", "screen recording access",

@@ -14,7 +14,7 @@ import Testing
         let sessions = IntegratedDesktopSessions(projector: SemanticEngine(), router: AppRoutingRegistry(), journal: RequestLedger(),
             oracle: SessionOracle { .init(locked: false, onConsole: true, loginDone: true) },
             permissions: PermissionProbe { .init(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) },
-            makeBackend: { DesktopFixtureObserver() }, makeBridge: {
+            leases: ForegroundLeaseManager(), makeBackend: { DesktopFixtureObserver() }, makeBridge: {
                 ObservationInputBridge(makeDriver: { DesktopFixtureDriver(fixture) }, focusedElement: { _, _ in DesktopFixtureObserver.editor })
             })
         let listed = await sessions.executeManage(arguments: ["op": .string("window.list")], context: context)
@@ -31,8 +31,8 @@ import Testing
             let receipt = try #require(observation.structuredContent?["receipt"])
             let step: JSONValue = .array([.object(["op": .string("type"), "text": .string(find ? "second" : "first")])])
             if let previous {
-                let rejected = await sessions.executeAct(arguments: ["receipt": previous, "steps": step], context: context)
-                #expect(rejected.isError)
+                let retained = await sessions.executeAct(arguments: ["receipt": previous, "steps": step], context: context)
+                #expect(!retained.isError)
             }
             let act = await sessions.executeAct(arguments: ["receipt": receipt, "steps": step], context: context)
             #expect(!act.isError, "\(act)")
@@ -41,7 +41,7 @@ import Testing
             #expect(verified.structuredContent?["state"] == .string("satisfied"))
             previous = receipt
         }
-        #expect(fixture.writes == ["first", "second"])
+        #expect(fixture.writes == ["first", "second", "second"])
     }
 
     @MainActor @Test func windowListAcceptsBundleIDsRegistersHandlesAndReturnsState() async throws {
@@ -69,6 +69,30 @@ import Testing
         #expect(!tokenListed.isError)
     }
 
+    @MainActor @Test func windowActionsAndCanvasReceiptSurvivePaletteFindAndMissingDialog() async throws {
+        let fixture = DesktopFixtureState(), context = SessionContext(clientID: "paired", laneID: "desktop", laneKind: .desktop)
+        let sessions = IntegratedDesktopSessions(projector: SemanticEngine(), router: AppRoutingRegistry(), journal: RequestLedger(),
+            oracle: SessionOracle { .init(locked: false, onConsole: true, loginDone: true) },
+            permissions: PermissionProbe { .init(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) },
+            leases: ForegroundLeaseManager(), makeBackend: { DesktopFixtureObserver(includePalette: true) }, makeBridge: {
+                ObservationInputBridge(makeDriver: { DesktopFixtureDriver(fixture) }, focusedElement: { _, _ in DesktopFixtureObserver.editor })
+            }, cursorSink: nil)
+        let inventory = await sessions.executeManage(arguments: ["op": .string("window.list")], context: context)
+        let rows = try #require(inventory.structuredContent?["result"]?.arrayValue)
+        let main = try #require(rows.first?["window"]), palette = try #require(rows.last?["window"])
+        let edit = JSONValue.object(["op": .string("type"), "text": .string("stroke")])
+        let unissued = await sessions.executeAct(arguments: ["window": main, "steps": .object(["op": .string("click"), "at": .string("unissued")])], context: context)
+        #expect(unissued.isError)
+        let first = await sessions.executeAct(arguments: ["window": main, "steps": edit], context: context)
+        let receipt = try #require(first.structuredContent?["baseReceipt"])
+        #expect(!first.isError && main != palette)
+        _ = try await sessions.observe(["window": palette], context: context)
+        await #expect(throws: MCLError.self) { try await sessions.observe(["window": main, "surface": .string("dialog")], context: context) }
+        _ = try await sessions.observe(["window": main, "find": .object(["role": .string("AXTextArea")])], context: context)
+        #expect(!(await sessions.executeAct(arguments: ["receipt": receipt, "steps": edit], context: context)).isError)
+        #expect(fixture.writes == ["stroke", "stroke"])
+    }
+
     @MainActor @Test func unfocusedObservationStillRegistersAnInputReceipt() async throws {
         let fixture = DesktopFixtureState()
         let context = SessionContext(clientID: "paired", laneID: "desktop", laneKind: .desktop, generation: 45)
@@ -87,12 +111,16 @@ import Testing
 }
 
 private struct DesktopFixtureObserver: BoundAXScanning {
+    var includePalette = false
     @MainActor static let root = AXUIElementCreateApplication(2_100_001), editor = AXUIElementCreateApplication(2_100_002)
     func inventory(bundleID: String?, windowID: UInt32?, accessibility: Bool) throws -> [WindowDescriptor] {
-        [.init(handle: "fixture", windowID: 9, process: .init(pid: 2_100_001, startTimeMicros: 1, bundleID: "com.apple.TextEdit"),
-               title: "Fixture", bounds: .init(x: 0, y: 0, width: 200, height: 100), documentID: "fixture-doc")]
+        (includePalette ? [UInt32(9), 10] : [UInt32(9)]).filter { windowID == nil || $0 == windowID }.map { id in
+            .init(handle: "fixture", windowID: id, process: .init(pid: 2_100_001, startTimeMicros: 1, bundleID: "com.apple.TextEdit"),
+                  title: id == 9 ? "Fixture" : "Tools", bounds: .init(x: 0, y: 0, width: 200, height: 100), documentID: "fixture-doc")
+        }
     }
     func boundScan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> BoundAXScan? {
+        if surface == .dialog { return nil }
         let snapshot = SemanticSnapshot(laneAlias: lane, targetHandle: window.handle, revision: "rev", generation: window.generation,
             nodes: [.init(ref: "root", role: "AXWindow"), .init(ref: "editor", parentRef: "root", role: "AXTextArea", identifier: "editor")])
         return BoundAXScan(snapshot: snapshot) { node in node.ref == "root" ? Self.root : Self.editor }
@@ -107,7 +135,7 @@ private var fixtureError: MCLError { .init(code: .staleRef, message: "Fixture re
 @MainActor private final class DesktopFixtureDriver: ObservationRegisteringDriver {
     let state: DesktopFixtureState
     let expectedResponder: AXUIElement
-    var registered: (String, NativeInputObservation)?
+    var registered: [String: NativeInputObservation] = [:]
     var listedWindows: [WindowDescriptor] = []
     init(_ state: DesktopFixtureState, expectedResponder: AXUIElement = DesktopFixtureObserver.editor) {
         self.state = state
@@ -119,26 +147,26 @@ private var fixtureError: MCLError { .init(code: .staleRef, message: "Fixture re
     func registerObservation(receipt: String, observation: NativeInputObservation, context: SessionContext) throws {
         guard observation.descriptor.generation == context.generation, observation.window == DesktopFixtureObserver.root,
               observation.responder == expectedResponder else { throw fixtureError }
-        registered = (receipt, observation)
+        registered[receipt] = observation
     }
     func sessionCheck(context: SessionContext) throws {}
     func resolve(receipt: String, context: SessionContext) throws -> InputBinding {
-        guard let (key, observation) = registered, key == receipt, observation.fresh() else { throw fixtureError }
+        guard let observation = registered[receipt], observation.fresh() else { throw fixtureError }
         let window = observation.descriptor
         return .init(target: .init(handle: window.handle, generation: window.generation, process: window.process, windowID: window.windowID), receipt: receipt, complete: observation.complete)
     }
     func validate(_ action: InputAction, binding: InputBinding, context: SessionContext) throws {
         guard try resolve(receipt: binding.receipt, context: context).target == binding.target,
-              registered?.1.elements["editor"] == DesktopFixtureObserver.editor else { throw fixtureError }
+              registered[binding.receipt]?.elements["editor"] == DesktopFixtureObserver.editor else { throw fixtureError }
     }
     func prepare(_ action: InputAction, tier: DispatchTier, binding: InputBinding, context: SessionContext) throws -> PreparedInput? {
-        guard let observation = registered?.1, observation.qualified(action, tier), let text = action.fields["text"]?.stringValue else { return nil }
+        guard let observation = registered[binding.receipt], observation.qualified(action, tier), let text = action.fields["text"]?.stringValue else { return nil }
         return PreparedInput(check: { try self.validate(action, binding: binding, context: context) }) { fence in
             try fence.check(); self.state.writes.append(text); return InputEffect(true)
         }
     }
     func sample(window: String, expect: InputArguments, context: SessionContext) -> VerificationSample {
-        guard registered?.1.descriptor.handle == window, let text = state.writes.last,
+        guard registered.values.contains(where: { $0.descriptor.handle == window }), let text = state.writes.last,
               expect["elements"]?.arrayValue?.first?["value"] == .string(text) else { return .unsatisfied }
         return .satisfied(text)
     }

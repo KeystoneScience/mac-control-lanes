@@ -1,6 +1,7 @@
 import ApplicationServices
 import Foundation
 import MCLContracts
+import MCLRouting
 
 public enum DesktopSurface: String, Sendable { case window, dialog, menu }
 
@@ -111,12 +112,12 @@ struct AXKind {
     let role: String
     let subrole: String?
     var isDialog: Bool { role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSystemDialog" }
-    var isPanel: Bool { isDialog || role == "AXPanel" || subrole == "AXFloatingWindow" }
-    static func sensitive(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        return ["secure", "password", "passphrase", "credential", "authentication", "authorization", "passcode"].contains { lower.contains($0) }
+    var isPanel: Bool { isDialog || ["AXPanel", "AXAlert", "AXPopover"].contains(role) || subrole == "AXFloatingWindow" }
+    var isSecure: Bool {
+        ["AXSecureTextField", "AXSecureTextArea", "AXPasswordField", "AXProtectedTextField", "AXPasswordDialog",
+         "AXAuthenticationDialog", "AXAuthorizationDialog", "AXTCCDialog"].contains(role)
+            || ["AXSecureTextField", "AXSecureTextArea", "AXPasswordDialog", "AXAuthenticationDialog", "AXAuthorizationDialog", "AXTCCDialog"].contains(subrole)
     }
-    var isSecure: Bool { Self.sensitive(role) || subrole.map(Self.sensitive) == true }
 
     var scanPriority: Int {
         switch role {
@@ -277,7 +278,10 @@ struct AXScanner {
             guard seen.insert(element).inserted else { return }
             do {
                 let kind = try tree.kind(element)
-                let secure = try kind.isSecure || (kind.isPanel && (tree.panelTitle(element).map(AXKind.sensitive) == true))
+                let protected = AppRoutingRegistry().isProtectedSurface(
+                    bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole,
+                    windowTitle: kind.isPanel ? try tree.panelTitle(element) : window.title)
+                let secure = kind.isSecure || protected
                 let ref = reference(element)
                 if secure {
                     nodes.append(SemanticNode(ref: ref, parentRef: parent, role: kind.role, subrole: kind.subrole, secure: true))
@@ -329,6 +333,68 @@ struct AXScanner {
                                 generation: window.generation, complete: reason == nil, truncatedBy: reason, nodes: nodes)
     }
 
+    func privacy(window: WindowDescriptor) throws -> (secure: Bool, complete: Bool) {
+        let query = AXQuery(deadline: .now.advanced(by: .milliseconds(500)))
+        let tree = NativeAXTree(query: query, pid: window.process.pid)
+        guard let root = try ExactAX.windows(window.process.pid, query: query)[window.windowID] else { return (false, false) }
+        let count = try query.count(root, "AXSheets")
+        guard count <= 32 else { return (false, false) }
+        let sheets = count == 0 ? [] : try query.page(root, "AXSheets", 0, count)
+        return try privacy(tree, roots: [root] + sheets, window: window, expired: { .now >= query.deadline })
+    }
+
+    func privacy<Tree: AXTreeReader>(_ tree: Tree, roots: [Tree.Element], window: WindowDescriptor,
+                                     expired: () -> Bool) throws -> (secure: Bool, complete: Bool) {
+        var stack = roots
+        var seen = Set<Tree.Element>()
+        var visited = 0
+        while let element = stack.popLast() {
+            if expired() || visited >= 2048 { return (false, false) }
+            guard seen.insert(element).inserted else { continue }
+            visited += 1
+            let kind = try tree.kind(element)
+            let protected = AppRoutingRegistry().isProtectedSurface(
+                bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole,
+                windowTitle: kind.isPanel ? try tree.panelTitle(element) : window.title)
+            if kind.isSecure || protected {
+                return (true, true)
+            }
+            let count = try tree.count(element)
+            guard count <= 2048 - stack.count else { return (false, false) }
+            if count == 0 { continue }
+            for offset in stride(from: 0, to: count, by: 32) {
+                let page = try tree.children(element, offset: offset, limit: min(32, count - offset))
+                guard page.count == min(32, count - offset) else { return (false, false) }
+                stack.append(contentsOf: page)
+            }
+        }
+        return (false, true)
+    }
+
+    func dialogTarget(_ descriptor: WindowDescriptor) throws -> UInt32? {
+        let query = AXQuery(), tree = NativeAXTree(query: query, pid: descriptor.process.pid)
+        let windows = try ExactAX.windows(descriptor.process.pid, query: query)
+        guard let exact = windows[descriptor.windowID] else { throw staleEvidence() }
+        func dialog(_ element: AXUIElement) throws -> Bool {
+            let kind = try tree.kind(element)
+            return try kind.isDialog || (kind.role == "AXWindow" && kind.subrole != "AXFloatingWindow" && query.attributes(element, ["AXModal"])[0] as? Bool == true)
+        }
+        if try dialog(exact) { return descriptor.windowID }
+        if try query.count(exact, "AXSheets") > 0 { return nil }
+        do { _ = try directDialog(tree, of: exact); return nil }
+        catch let error as MCLError where error.code == .notApplicable {
+            let candidates = try windows.filter { _, candidate in
+                guard try dialog(candidate) else { return false }
+                if let owner = try query.related(candidate, "AXWindow", pid: descriptor.process.pid), owner != candidate { return false }
+                if let parent = try tree.parent(candidate), try tree.kind(parent).role != "AXApplication" { return false }
+                return true
+            }
+            guard let first = candidates.first else { throw error }
+            guard candidates.count == 1 else { throw MCLError(code: .ambiguousTarget, message: "Multiple standalone dialogs.") }
+            return first.key
+        }
+    }
+
     func native(window: WindowDescriptor, surface: DesktopSurface, lane: String,
                 exactWindow: (AXUIElement) -> Void = { _ in },
                 reference: (AXUIElement) -> String) throws -> SemanticSnapshot? {
@@ -340,11 +406,13 @@ struct AXScanner {
         var traversal = self
         if surface != .window {
             let kind = try tree.kind(exact)
-            guard try !kind.isSecure && !(kind.isPanel && tree.panelTitle(exact).map(AXKind.sensitive) == true) else {
+            guard !kind.isSecure && !AppRoutingRegistry().isProtectedSurface(
+                bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole, windowTitle: window.title) else {
                 throw MCLError(code: .protectedSurface, message: "Protected window.")
             }
             switch surface {
             case .dialog where !kind.isDialog:
+                if try kind.role == "AXWindow" && kind.subrole != "AXFloatingWindow" && query.attributes(exact, ["AXModal"])[0] as? Bool == true { break }
                 let count = try query.count(exact, "AXSheets")
                 guard count <= 1 else { throw MCLError(code: .ambiguousTarget, message: "Multiple attached sheets.") }
                 if count == 1 { root = try query.page(exact, "AXSheets", 0, 1)[0] }

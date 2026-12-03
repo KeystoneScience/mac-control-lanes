@@ -1,7 +1,7 @@
 import MCLContracts
 
 public enum CompactCatalog {
-    public static let instructions = "Background-first; foreground fallback is automatic when allowed. List windows, observe before acting, inspect uncertain results; never replay."
+    public static let instructions = "Background-first. Act on a receipt or window. Points: [x,y] or 'x,y' are global Quartz; {space:window|image,x,y,imageID?} or element ref. Inspect uncertain results; never replay."
 
     public static func desktopTools() -> [MCPToolDefinition] { desktop }
     public static func browserTools() -> [MCPToolDefinition] { browser }
@@ -20,7 +20,10 @@ public enum CompactCatalog {
 
     private static let text = type("string"), integer = type("integer"), flag = type("boolean")
     private static let scalar = types("string boolean number")
-    private static let point = JSONValue.object(["type": strings("string array"), "items": integer, "minItems": .int(2), "maxItems": .int(2)])
+    private static let point = JSONValue.object([
+        "$anchor": .string("p"), "type": strings("array object string"), "items": integer, "minItems": .int(2), "maxItems": .int(2),
+        "additionalProperties": .bool(false), "properties": .object(["space": choices("window image"), "x": integer, "y": integer, "imageID": text]), "required": strings("space x y")
+    ])
     private static func strings(_ words: String) -> JSONValue {
         .array(words.split(separator: " ").map { .string(String($0)) })
     }
@@ -31,7 +34,7 @@ public enum CompactCatalog {
     private static func array(_ items: JSONValue, _ range: ClosedRange<Int>? = nil) -> JSONValue {
         var schema: [String: JSONValue] = ["type": .string("array"), "items": items]
         if let range {
-            schema["minItems"] = .int(Int64(range.lowerBound)); schema["maxItems"] = .int(Int64(range.upperBound))
+            if range.lowerBound > 0 { schema["minItems"] = .int(Int64(range.lowerBound)) }; schema["maxItems"] = .int(Int64(range.upperBound))
         }
         return .object(schema)
     }
@@ -45,38 +48,37 @@ public enum CompactCatalog {
         .init(name: name, description: note, inputSchema: object(fields, required))
     }
 
-    private static let pointRef = reference("#/$defs/point")
+    private static let pointRef = reference("#p")
     private static let step = object([
-        "op": choices("click type press set_value scroll drag menu ax select_text hover"), "at": pointRef,
+        "op": choices("click type press set_value scroll drag menu ax select_text hover"), "at": point,
         "ref": text, "text": text, "value": scalar, "chord": text, "dir": choices("up down left right"),
-        "from": pointRef, "to": pointRef, "path": array(text), "name": text, "count": integer, "ticks": integer,
+        "from": pointRef, "to": pointRef, "points": array(pointRef, 0...32), "path": array(text), "name": text, "count": integer, "ticks": integer,
         "button": choices("left right middle"), "mode": choices("insert replace"), "prefix": text, "suffix": text,
         "edge": choices("select before after")
     ], "op")
 
     private static let act: MCPToolDefinition = {
         let batch = array(reference("#/properties/steps/oneOf/0"), 1...MCLConstants.maxBatchSteps)
-        var schema = object(["receipt": text, "requestID": text, "foregroundGrant": text,
-            "steps": .object(["oneOf": .array([step, batch])])], "receipt steps").objectValue!
-        schema["$defs"] = .object(["point": point])
-        return .init(name: "act", description: "Act with observation receipt", inputSchema: .object(schema))
+        let schema = object(["receipt": text, "window": text, "requestID": text, "foregroundGrant": text,
+            "steps": .object(["oneOf": .array([step, batch])])], "steps")
+        return .init(name: "act", description: "Input", inputSchema: schema)
     }()
 
     private static let desktop: [MCPToolDefinition] = [
-        tool("observe", "Inspect window without activation", ["window": text, "surface": choices("window dialog menu"),
+        tool("observe", "Inspect window", ["window": text, "surface": choices("window dialog menu"),
             "since": text, "limit": integer, "find": object(["text": text, "role": text, "within": text]),
             "image": object(["crop": array(integer), "maxEdge": integer])], "window"),
         act,
-        tool("manage", "Desktop and host clipboard", [
+        tool("manage", "Manage desktop", [
             "op": choices("app.list app.launch app.quit window.list window.geometry window.close window.minimize window.restore window.zoom window.focus window.place space.list clipboard.read clipboard.write"),
             "app": text, "window": text, "space": text, "text": text, "requestID": text, "foregroundGrant": text,
             "geometry": object(["x": integer, "y": integer, "width": integer, "height": integer])], "op"),
-        tool("status", "Permissions and readiness", [:]),
-        tool("verify_state", "Verify stable state", ["window": text, "timeoutMs": integer,
+        tool("status", "Readiness", [:]),
+        tool("verify_state", "Verify state", ["window": text, "timeoutMs": integer,
             "expect": object(["windowExists": flag, "bounds": array(integer), "elements": array(object([
                 "match": object(["id": text, "role": text, "label": text]), "exists": flag, "enabled": flag,
                 "selected": flag, "value": scalar], "match"))])], "window expect"),
-        tool("wait_for_user", "Wait or resume", ["resume": text, "timeoutSec": integer,
+        tool("wait_for_user", "Wait/resume", ["resume": text, "timeoutSec": integer,
             "until": object(["kind": choices("idle window_closed app_frontmost permission_granted"), "window": text,
                 "idleSec": integer, "bundleId": text, "permission": choices("accessibility screenRecording eventSynthesis")], "kind")])
     ]

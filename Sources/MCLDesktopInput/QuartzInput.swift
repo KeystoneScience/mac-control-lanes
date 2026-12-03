@@ -53,6 +53,38 @@ enum QuartzChord {
 }
 
 extension LiveMacOSInputDriver {
+    static func postStroke(_ events: [CGEvent], gate: (CGEvent) throws -> Void, send: (CGEvent) -> Void,
+        pause: () async throws -> Void, canRelease: () -> Bool) async throws {
+        guard events.first?.type == .leftMouseDown, let up = events.last, up.type == .leftMouseUp else { throw failure(.internalError) }
+        var heldAt: CGPoint?
+        defer { if let heldAt, canRelease() { up.location = heldAt; send(up) } }
+        for event in events {
+            if event.type == .leftMouseDragged { try await pause() }
+            try gate(event)
+            send(event)
+            heldAt = event.type == .leftMouseUp ? nil : event.location
+        }
+    }
+
+    static func smoothDragPoints(_ vertices: [CGPoint]) -> [CGPoint] {
+        guard vertices.count >= 2 else { return vertices }
+        let distances = zip(vertices, vertices.dropFirst()).map { hypot($1.x - $0.x, $1.y - $0.y) }
+        let spacing = max(4, distances.reduce(0, +) / CGFloat(512 - vertices.count))
+        var result = [vertices[0]]
+        for (index, pair) in zip(vertices, vertices.dropFirst()).enumerated() {
+            let start = pair.0, end = pair.1
+            let steps = max(1, Int(ceil(distances[index] / spacing)))
+            for sample in 1..<steps {
+                let progress = CGFloat(sample) / CGFloat(steps)
+                result.append(CGPoint(
+                    x: start.x + (end.x - start.x) * progress,
+                    y: start.y + (end.y - start.y) * progress))
+            }
+            result.append(end)
+        }
+        return result
+    }
+
     private func unicodeEvents(_ text: String) -> [CGEvent]? {
         let units = Array(text.utf16)
         guard units.count <= 16_384 else { return nil }
@@ -168,6 +200,7 @@ extension LiveMacOSInputDriver {
         guard CGPreflightPostEventAccess() else { throw failure(.permissionDenied) }
         var events: [CGEvent] = []
         var points: [CGPoint] = []
+        var pointTokens: [JSONValue] = []
         switch action.intent {
         case .press:
             guard let chord = action.fields["chord"]?.stringValue, let pair = keyEvents(chord) else { return nil }
@@ -212,11 +245,20 @@ extension LiveMacOSInputDriver {
             guard let from = action.fields["from"], let to = action.fields["to"],
                 let start = observed.point(from), let end = observed.point(to),
                 let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left),
-                let move = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: end, mouseButton: .left),
                 let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left)
             else { return nil }
-            points = [start, end]
-            events = [down, move, up]
+            let middle = action.fields["points"]?.arrayValue ?? []
+            let tokens = [from] + middle + [to]
+            let vertices = tokens.compactMap(observed.point)
+            guard vertices.count == tokens.count else { return nil }
+            let path = Self.smoothDragPoints(vertices)
+            let moves = path.dropFirst().compactMap {
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: $0, mouseButton: .left)
+            }
+            guard moves.count == path.count - 1 else { return nil }
+            pointTokens = tokens
+            points = vertices
+            events = [down] + moves + [up]
         case .hover:
             guard let at = action.fields["at"], let location = observed.point(at),
                 let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: location, mouseButton: .left)
@@ -231,13 +273,26 @@ extension LiveMacOSInputDriver {
         }
         let eventList = events
         let originalPoints = points
+        let originalTokens = pointTokens.isEmpty ? (action.intent == .drag ? [] : [action.fields["at"]].compactMap { $0 }) : pointTokens
         let initialText = action.intent == .type ? action.ref.flatMap { observed.elements[$0] }.flatMap { read($0, kAXValueAttribute) as? String } : nil
         let gate: PreparedInput.Check = {
             try check()
             guard CGPreflightPostEventAccess() else { throw failure(.permissionDenied) }
-            for (index, point) in originalPoints.enumerated() {
-                let field = action.intent == .drag ? (index == 0 ? "from" : "to") : "at"
-                guard let token = action.fields[field], observed.point(token) == point else { throw failure(.staleRef) }
+            if action.intent == .drag {
+                guard originalTokens.count >= 2, originalTokens.count == (action.fields["points"]?.arrayValue?.count ?? 0) + 2 else {
+                    throw failure(.staleRef, "point_out_of_bounds")
+                }
+                for (token, original) in zip(originalTokens, originalPoints) {
+                    guard observed.point(token) == original else {
+                        throw failure(.staleRef, "point_out_of_bounds")
+                    }
+                }
+            } else {
+                for point in originalPoints {
+                    guard let token = action.fields["at"], observed.point(token) == point else { throw failure(.staleRef, "point_out_of_bounds") }
+                }
+            }
+            for point in originalPoints {
                 if !foreground || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
                     try self.checkHit(point, observed: observed, expected: action.ref.flatMap { observed.elements[$0] })
                 }
@@ -253,7 +308,7 @@ extension LiveMacOSInputDriver {
                 try gate()
             }
             var dispatchedAny = false
-            try QuartzChord.post(eventList, keyPair: action.intent == .press, gate: {
+            let eventGate = {
                 try fence.check()
                 if !dispatchedAny { try gate() }
                 if foreground && !self.isKeyWindow(observed, pid: pid) {
@@ -264,10 +319,19 @@ extension LiveMacOSInputDriver {
                     throw failure(.wrongElementFocused)
                 }
                 try fence.check()
-            }, send: { event in
+            }
+            if action.intent == .drag {
+                try await Self.postStroke(eventList, gate: { event in
+                    try eventGate(); try self.sessionCheck(context: context)
+                    guard self.identity(pid) == desc.process, observed.fresh() else { throw failure(.staleRef) }
+                    try self.checkHit(event.location, observed: observed)
+                    try fence.check()
+                }, send: { event in dispatchedAny = true; event.timestamp = DispatchTime.now().uptimeNanoseconds; event.postToPid(pid) }, pause: { try await Task.sleep(for: .milliseconds(3)) },
+                   canRelease: { self.identity(pid) == desc.process && self.currentAXWindow(pid: pid, windowID: desc.windowID) == observed.window })
+            } else { try QuartzChord.post(eventList, keyPair: action.intent == .press, gate: eventGate, send: { event in
                 dispatchedAny = true
                 event.postToPid(pid)
-            })
+            }) }
             try fence.check()
             try self.sessionCheck(context: context)
             let after = NSWorkspace.shared.frontmostApplication?.processIdentifier

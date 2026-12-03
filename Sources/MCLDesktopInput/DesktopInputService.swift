@@ -46,8 +46,8 @@ public actor DesktopInputService: DesktopInputProtocol {
         evidenceRevisions[EvidenceKey(scope: InputScope(context), window: window)] = UUID()
     }
 
-    func key(_ args: InputArguments, context: SessionContext, fallback: String) throws -> RequestLedger.Key {
-        .init(clientID: context.clientID, requestID: args["requestID"] == nil ? fallback : try args.string("requestID"))
+    func key(_ args: InputArguments, context: SessionContext) throws -> RequestLedger.Key {
+        .init(clientID: context.clientID, requestID: args["requestID"] == nil ? UUID().uuidString : try args.string("requestID"))
     }
     func journalDigest(_ args: InputArguments, _ tool: String, _ context: SessionContext) throws -> String {
         try InputDigest.hash(
@@ -70,11 +70,18 @@ public actor DesktopInputService: DesktopInputProtocol {
                 if let reason = receipt.steps.last?.reason, !reason.isEmpty {
                     summary += " reason=\(reason)"
                 }
+                if let cause = receipt.steps.last?.cause { object["cause"] = .string(cause); summary += " cause=\(cause)" }
+                if let candidates = receipt.steps.last?.details?["candidates"]?.arrayValue { summary += " candidates=" + candidates.compactMap(\.stringValue).joined(separator: ",") }
             }
         }
         if receipt.skippedCount > 0 {
             object["skipped"] = .int(Int64(receipt.skippedCount))
             summary += " skipped=\(receipt.skippedCount)"
+        }
+        if let reason = receipt.steps.last?.reason, reason == "process_started_no_window" || reason.hasPrefix("window=") {
+            object["reason"] = .string(reason)
+            if reason.hasPrefix("window=") { object["window"] = .string(String(reason.dropFirst(7))) }
+            summary += " \(reason)"
         }
         if receipt.recommendedNext != "none" { summary += " next=\(receipt.recommendedNext)" }
         return .text(summary, isError: failed, structured: .object(object))
@@ -125,8 +132,10 @@ public actor DesktopInputService: DesktopInputProtocol {
 
     public func executeAct(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
         do {
-            try args.keysOnly("requestID", "receipt", "steps", "foregroundGrant")
-            let base = try args.string("receipt")
+            try args.keysOnly("requestID", "receipt", "window", "steps", "foregroundGrant")
+            let requestedReceipt = try args["receipt"].map { _ in try args.string("receipt") }
+            let requestedWindow = try args["window"].map { _ in try args.string("window") }
+            guard (requestedReceipt != nil) != (requestedWindow != nil) else { throw failure(.invalidRequest) }
             guard let raw = args["steps"] else { throw failure(.invalidRequest) }
             let list = raw.arrayValue ?? [raw]
             guard (1...MCLConstants.maxBatchSteps).contains(list.count) else { throw failure(.invalidRequest) }
@@ -134,18 +143,23 @@ public actor DesktopInputService: DesktopInputProtocol {
             let token = args["foregroundGrant"] == nil ? nil : try args.string("foregroundGrant")
             if token != nil && list.count != 1 { throw failure(.invalidRequest) }
             let digest = try InputDigest.intent(tool: "act", arguments: args)
-            let requestKey = try key(args, context: context, fallback: journalDigest(args, "act", context))
+            let requestKey = try key(args, context: context)
             switch try await ledger.admit(requestKey, digest: journalDigest(args, "act", context)) {
             case .replay(let saved): return try result(saved)
             case .fresh: break
             }
             var outcomes: [StepOutcome] = []
             var window = ""
+            var base = requestedReceipt ?? ""
             var lease: ForegroundLeaseManager.Lease?
             do {
                 guard token == nil || context.allowForeground else { throw failure(.foregroundDisallowed) }
+                if let requestedWindow {
+                    let binding = try await driver.resolve(window: requestedWindow, steps: steps, context: context)
+                    base = binding.receipt
+                }
                 guard !uncertainReceipts.contains(EvidenceKey(scope: InputScope(context), window: base)) else {
-                    throw failure(.staleRef)
+                    throw failure(.staleRef, "receipt_uncertain")
                 }
                 try await driver.sessionCheck(context: context)
                 let binding = try await driver.resolve(receipt: base, context: context)
@@ -157,7 +171,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                 lease = try await leases.acquire(
                     binding.target, context: context, exclusive: false, digest: digest, token: nil)
                 guard !uncertainReceipts.contains(EvidenceKey(scope: InputScope(context), window: base)) else {
-                    throw failure(.staleRef)
+                    throw failure(.staleRef, "receipt_uncertain")
                 }
                 for action in steps { try await driver.validate(action, binding: binding, context: context) }
                 for (index, action) in steps.enumerated() {
@@ -214,7 +228,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                 outcomes.append(
                     .init(
                         index: index, op: steps[index].intent.rawValue, outcome: .refusedBeforeDispatch,
-                        reason: inputReason(error)))
+                        reason: inputReason(error), cause: inputCause(error), details: (error as? MCLError)?.details))
             }
             if outcomes.last?.outcome == .dispatchedUnverified {
                 recordIncompleteObservation(window: window, context: context)
@@ -230,7 +244,7 @@ public actor DesktopInputService: DesktopInputProtocol {
     public func executeManage(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
         do {
             let op = try args.string("op")
-            let reads = ["app.list", "window.list", "space.list", "clipboard.read"]
+            let reads = ["app.list", "window.list", "window.geometry", "space.list", "clipboard.read"]
             let fields = args.filter { $0.key != "requestID" }
             switch op {
             case "app.list", "space.list", "clipboard.read": try fields.keysOnly("op")
@@ -239,12 +253,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                 if fields["app"] != nil { _ = try fields.string("app") }
             case "app.launch", "app.quit":
                 try fields.keysOnly("op", "app")
-                let app = try fields.string("app")
-                if op == "app.launch",
-                    app.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) == nil
-                {
-                    throw failure(.invalidRequest)
-                }
+                _ = try fields.string("app")
             case "window.close", "window.minimize", "window.restore", "window.zoom":
                 try fields.keysOnly("op", "window")
                 _ = try fields.string("window")
@@ -255,12 +264,14 @@ public actor DesktopInputService: DesktopInputProtocol {
             case "window.geometry":
                 try fields.keysOnly("op", "window", "geometry")
                 _ = try fields.string("window")
-                guard let geo = fields["geometry"]?.objectValue, !geo.isEmpty else { throw failure(.invalidRequest) }
-                try geo.keysOnly("x", "y", "width", "height")
-                for field in geo.keys {
-                    _ = try geo.integer(
-                        field, range: (["width", "height"].contains(field) ? 1 : Int(Int32.min))...Int(Int32.max),
-                        default: 0)
+                if let raw = fields["geometry"] {
+                    guard let geo = raw.objectValue, !geo.isEmpty else { throw failure(.invalidRequest) }
+                    try geo.keysOnly("x", "y", "width", "height")
+                    for field in geo.keys {
+                        _ = try geo.integer(
+                            field, range: (["width", "height"].contains(field) ? 1 : Int(Int32.min))...Int(Int32.max),
+                            default: 0)
+                    }
                 }
             case "window.focus":
                 try fields.keysOnly("op", "window", "foregroundGrant")
@@ -274,7 +285,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                 guard context.allowForeground else { throw failure(.foregroundDisallowed) }
                 guard context.allowClipboard else { throw failure(.permissionDenied) }
             }
-            if reads.contains(op) {
+            if reads.contains(op) && (op != "window.geometry" || fields["geometry"] == nil) {
                 try await driver.sessionCheck(context: context)
                 let value = try await driver.readManagement(fields, context: context)
                 try await driver.sessionCheck(context: context)
@@ -286,7 +297,7 @@ public actor DesktopInputService: DesktopInputProtocol {
             let token = fields["foregroundGrant"] == nil ? nil : try fields.string("foregroundGrant")
             if exclusive && token == nil && !allowImplicitForeground { throw failure(.needsForeground) }
             let digest = try InputDigest.intent(tool: "manage", arguments: args)
-            let key = try key(args, context: context, fallback: journalDigest(args, "manage", context))
+            let key = try key(args, context: context)
             switch try await ledger.admit(key, digest: journalDigest(args, "manage", context)) {
             case .replay(let saved): return try result(saved)
             case .fresh: break
@@ -299,7 +310,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                 let target = try await driver.manageTarget(fields, context: context)
                 handle = target.handle
                 let held = try await leases.acquire(
-                    target, context: context, exclusive: exclusive, digest: digest, token: token)
+                    target, context: context, exclusive: exclusive || (op == "app.launch" && context.allowForeground), digest: digest, token: token)
                 lease = held
                 let plan = try await driver.prepareManagement(fields, target: target, context: context)
                 try await plan.check()
@@ -312,7 +323,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                 try await ledger.markPossible(
                     key, pending: receipt(key, window: handle, base: "", steps: [pending], count: 1))
                 step = await plan.dispatch(held.fence, index: 0, op: op, tier: tier)
-            } catch { step = .init(index: 0, op: op, outcome: .refusedBeforeDispatch, reason: inputReason(error)) }
+            } catch { step = .init(index: 0, op: op, outcome: .refusedBeforeDispatch, reason: inputReason(error), cause: inputCause(error), details: (error as? MCLError)?.details) }
             if let lease { await leases.release(lease) }
             if step.outcome == .dispatchedUnverified { recordIncompleteObservation(window: handle, context: context) }
             let saved = receipt(key, window: handle, base: "", steps: [step], count: 1)

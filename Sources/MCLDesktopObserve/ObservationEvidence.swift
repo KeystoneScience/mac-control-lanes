@@ -25,6 +25,10 @@ protocol BoundAXScanning: DesktopObservationBackend {
     func boundScan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> BoundAXScan?
 }
 
+protocol PrivacyScanning: DesktopObservationBackend {
+    func privacyCheck(window: WindowDescriptor) throws -> (secure: Bool, complete: Bool)
+}
+
 struct ObservationLRU<Key: Hashable, Value> {
     let capacity: Int
     private var entries: [Key: Value] = [:]
@@ -66,7 +70,7 @@ final class ObservationLease: Sendable {
     }
     func revoke() { state.withLock { $0 = (true, nil) } }
     func check() throws {
-        if now() >= expires { revoke() }
+        if now() >= expires { revoke(); throw MCLError(code: .staleRef, message: "receipt_expired") }
         guard !state.withLock({ $0.revoked }) else { throw staleEvidence() }
     }
 
@@ -93,8 +97,11 @@ public struct ObservationEvidence: Sendable {
     let owner: SessionContext
     let lease: ObservationLease
     let validateWindow: @Sendable () throws -> Void
+    var verifyOpaque: @Sendable () throws -> Void = { throw MCLError(code: .securityUnverified, message: "privacy_unverified") }
 
-    func validate(receipt: String, context: SessionContext) throws {
+    public func checkPrivacyForOpaqueHit() throws { try verifyOpaque() }
+
+    public func validate(receipt: String, context: SessionContext) throws {
         guard receipt == self.receipt, context.clientID == owner.clientID, context.generation == generation,
               context.laneID == owner.laneID, context.laneKind == owner.laneKind else { throw staleEvidence() }
         try lease.check()

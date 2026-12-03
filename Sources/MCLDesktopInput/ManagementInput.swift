@@ -2,6 +2,19 @@ import AppKit
 import ApplicationServices
 import MCLContracts
 
+@MainActor private final class WorkspaceLaunch {
+    private(set) var result: Result<NSRunningApplication, Error>?
+
+    init(_ url: URL, configuration: NSWorkspace.OpenConfiguration) {
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
+            Task { @MainActor in
+                if let app { self.result = .success(app) }
+                else { self.result = .failure(error ?? failure(.outcomeUnknown)) }
+            }
+        }
+    }
+}
+
 @MainActor public protocol InputSpaceAdapter {
     func list(context: SessionContext) throws -> JSONValue
     func prepareNonFollowingPlacement(window: InputTarget, space: String, context: SessionContext) throws
@@ -87,10 +100,71 @@ struct WindowGeometryEdit {
 }
 
 extension LiveMacOSInputDriver {
-    func process(for app: String, scope: InputScope) -> ProcessIdentity? {
+    struct ResolvedApp {
+        let bundleID: String
+        let names: [String]
+    }
+
+    private static func appInventory() -> [ResolvedApp] {
+        var inventory: [ResolvedApp] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bundle = app.bundleIdentifier else { continue }
+            inventory.append(ResolvedApp(bundleID: bundle, names: [app.localizedName, app.bundleURL?.deletingPathExtension().lastPathComponent].compactMap { $0 }))
+        }
+        let roots = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
+                     (NSHomeDirectory() as NSString).appendingPathComponent("Applications")]
+        for root in roots {
+            guard let urls = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: root),
+                                                                            includingPropertiesForKeys: nil,
+                                                                            options: [.skipsHiddenFiles]) else { continue }
+            for url in urls where url.pathExtension.lowercased() == "app" {
+                guard let bundle = Bundle(url: url), let bundleID = bundle.bundleIdentifier else { continue }
+                let display = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? url.deletingPathExtension().lastPathComponent
+                let names = [display, bundle.object(forInfoDictionaryKey: "CFBundleName") as? String, url.deletingPathExtension().lastPathComponent].compactMap { $0 }
+                inventory.append(ResolvedApp(bundleID: bundleID, names: names))
+            }
+        }
+        return inventory
+    }
+
+    public static func resolveAppBundleID(_ token: String) throws -> String {
+        guard !token.contains("/") else { throw failure(.invalidRequest, "app_path_rejected") }
+        if token.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: token), let canonical = Bundle(url: url)?.bundleIdentifier { return canonical }
+        return try resolveAppName(token, inventory: appInventory())
+    }
+
+    static func resolveAppName(_ token: String, inventory: [ResolvedApp]) throws -> String {
+        guard !token.contains("/") else { throw failure(.invalidRequest, "app_path_rejected") }
+        let query = token.lowercased().hasSuffix(".app") ? String(token.dropLast(4)) : token
+        let candidates = Set(inventory.filter { item in
+            item.bundleID.caseInsensitiveCompare(token) == .orderedSame || item.names.contains { $0.caseInsensitiveCompare(query) == .orderedSame }
+        }.map(\.bundleID)).sorted()
+        guard candidates.count == 1 else {
+            if candidates.count > 1 {
+                throw MCLError(code: .ambiguousTarget, message: "app_name_ambiguous", details: [
+                    "candidates": .array(candidates.map(JSONValue.string))
+                ])
+            }
+            throw failure(.staleRef, "app_not_found")
+        }
+        return candidates[0]
+    }
+
+    func resolvedBundle(_ app: String, scope: InputScope) throws -> String {
+        if app.hasPrefix("app_") {
+            guard let process = apps[scope]?[app], identity(process.pid) == process else { throw failure(.staleRef, "app_handle_expired") }
+            return process.bundleID
+        }
+        return try Self.resolveAppBundleID(app)
+    }
+
+    func process(for app: String, scope: InputScope) throws -> ProcessIdentity? {
+        let bundle = try resolvedBundle(app, scope: scope)
+        try protected(bundle)
         if let process = apps[scope]?[app] { return process }
-        guard app.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil else { return nil }
-        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: app).compactMap { identity($0.processIdentifier) }
+        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).compactMap { identity($0.processIdentifier) }
         guard matches.count == 1 else { return nil }
         return matches[0]
     }
@@ -165,11 +239,18 @@ extension LiveMacOSInputDriver {
                     return .object(["app": .string(appToken(proc, scope: scope)), "bundleId": .string(proc.bundleID)])
                 })
         case "window.list":
-            let proc = args["app"]?.stringValue.flatMap { process(for: $0, scope: scope) }
+            let proc = try args["app"]?.stringValue.flatMap { try process(for: $0, scope: scope) }
             if args["app"] != nil, proc == nil || proc != proc.flatMap({ identity($0.pid) }) {
                 throw failure(.staleRef)
             }
             return try listWindows(scope, process: proc, generation: context.generation)
+        case "window.geometry":
+            let target = try manageTarget(args, context: context)
+            guard let handle = args["window"]?.stringValue, let window = windows[scope]?[handle] else { throw failure(.staleRef) }
+            try checkWindow(window, context: context)
+            guard let current = try row(target).flatMap(bounds) else { throw failure(.staleRef) }
+            return .object(["x": .int(Int64(current.minX.rounded())), "y": .int(Int64(current.minY.rounded())),
+                            "width": .int(Int64(current.width.rounded())), "height": .int(Int64(current.height.rounded()))])
         case "space.list":
             if let spaces { return try spaces.list(context: context) }
             throw failure(.unsupported, "no qualified Space inventory adapter")
@@ -196,11 +277,11 @@ extension LiveMacOSInputDriver {
         switch try args.string("op") {
         case "app.quit":
             let key = try args.string("app")
-            guard let proc = process(for: key, scope: scope), identity(proc.pid) == proc else { throw failure(.staleRef) }
+            guard let proc = try process(for: key, scope: scope), identity(proc.pid) == proc else { throw failure(.staleRef) }
             try protected(proc.bundleID)
             return InputTarget(handle: key, generation: context.generation, process: proc)
         case "app.launch":
-            let bundle = try args.string("app")
+            let bundle = try resolvedBundle(args.string("app"), scope: scope)
             try protected(bundle)
             return InputTarget(handle: "launch:" + bundle, generation: context.generation)
         case "clipboard.write": return InputTarget(handle: "clipboard", generation: context.generation)
@@ -263,15 +344,15 @@ extension LiveMacOSInputDriver {
                 clear: { board.clearContents() }, set: { board.setString($0, forType: .string) }
             ) { board.string(forType: .string) }
         case "app.launch":
-            let bundle = try args.string("app")
+            let bundle = try resolvedBundle(args.string("app"), scope: InputScope(context))
             guard launchQualified(bundle), let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
                 Bundle(url: url)?.bundleIdentifier == bundle
             else { throw failure(.unsupported, "requires_user_launch") }
             let runningApplications = {
                 NSRunningApplication.runningApplications(withBundleIdentifier: bundle).filter { !$0.isTerminated }
             }
-            let hasOnScreenWindow: (NSRunningApplication) -> Bool = { app in
-                (try? self.rows().contains { row in
+            let hasOnScreenWindow: (NSRunningApplication) throws -> Bool = { app in
+                try self.rows().contains { row in
                     guard row[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier,
                         row[kCGWindowLayer as String] as? Int == 0,
                         row[kCGWindowIsOnscreen as String] as? Bool == true,
@@ -279,44 +360,46 @@ extension LiveMacOSInputDriver {
                         let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary)
                     else { return false }
                     return bounds.width >= 50 && bounds.height >= 50
-                }) == true
-            }
-            if !runningApplications().isEmpty {
-                return .init(check: {
-                    try check()
-                    guard !runningApplications().isEmpty else { throw failure(.staleRef) }
-                }) { fence in
-                    let apps = runningApplications()
-                    guard !apps.isEmpty else { throw failure(.staleRef) }
-                    if apps.contains(where: hasOnScreenWindow) { return InputEffect(true, reason: "already_running") }
-                    if !context.allowForeground {
-                        apps.forEach { if $0.isHidden { $0.unhide() } }
-                        return InputEffect(true, reason: "already_running")
-                    }
-                    apps.forEach { if $0.isHidden { $0.unhide() } }
-                    let config = NSWorkspace.OpenConfiguration()
-                    config.activates = true
-                    config.createsNewApplicationInstance = false
-                    config.promptsUserIfNeeded = false
-                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-                    let settled = try await settledInput(fence, timeout: 2.0, maxAttempts: 20) {
-                        try self.sessionCheck(context: context)
-                        return runningApplications().contains(where: hasOnScreenWindow)
-                    }
-                    return InputEffect(settled, reason: settled ? "reopened_window" : "window_timeout", interference: .expectedForeground)
                 }
             }
-            return .init(check: {
-                try check()
-                guard self.launchQualified(bundle), runningApplications().isEmpty else { throw failure(.staleRef) }
-            }) { fence in
-                let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: Self.backgroundLaunchConfiguration())
-                try self.sessionCheck(context: context)
-                let settled = try await settledInput(fence, timeout: 2.0, maxAttempts: 20) {
-                    try self.sessionCheck(context: context)
-                    return launched.bundleIdentifier == bundle && !launched.isTerminated
+            func readyWindowHandle(_ process: ProcessIdentity) async throws -> String? {
+                if let register = self.launchedWindow { return try await register(process, context) }
+                guard let rows = try self.listWindows(InputScope(context), process: process, generation: context.generation).arrayValue else { return nil }
+                return rows.first {
+                    $0["bundleId"] == .string(bundle) && $0["onScreen"] == .bool(true) && $0["minimized"] != .bool(true)
+                }?["window"]?.stringValue
+            }
+            return .init(check: check) { fence in
+                let start = ContinuousClock.now, deadline = start + .seconds(2)
+                let initial = runningApplications()
+                guard initial.count <= 1 else { throw failure(.ambiguousTarget) }
+                let cold = initial.isEmpty ? WorkspaceLaunch(url, configuration: Self.backgroundLaunchConfiguration()) : nil
+                var reopen: WorkspaceLaunch?, started: ProcessIdentity?
+                while ContinuousClock.now < deadline {
+                    try fence.check(); try self.sessionCheck(context: context)
+                    if let app = try initial.first ?? cold?.result?.get() {
+                        guard let process = self.identity(app.processIdentifier), process.bundleID == bundle, !app.isTerminated,
+                            started == nil || started == process else { throw failure(.staleRef) }
+                        started = process
+                        if let reopened = try reopen?.result?.get(), reopened.processIdentifier != process.pid { throw failure(.staleRef) }
+                        if try hasOnScreenWindow(app) {
+                            if let handle = try await readyWindowHandle(process) {
+                                return InputEffect(true, reason: "window=\(handle)", interference: reopen == nil ? .unknown : .expectedForeground)
+                            }
+                        } else if context.allowForeground, reopen == nil, .now >= start + .milliseconds(350) {
+                            let config = Self.backgroundLaunchConfiguration()
+                            config.activates = true
+                            try fence.check(); if app.isHidden { app.unhide() }
+                            try fence.check(); reopen = WorkspaceLaunch(url, configuration: config)
+                        }
+                    }
+                    try await Task.sleep(until: min(deadline, .now + .milliseconds(20)), clock: .continuous)
                 }
-                return InputEffect(settled, reason: settled ? "process_only" : "launch_timeout")
+                guard let started, self.identity(started.pid) == started else { throw failure(.timeout, "launch_not_confirmed") }
+                guard let app = NSRunningApplication(processIdentifier: started.pid), try !hasOnScreenWindow(app) else {
+                    throw failure(.windowTargetUnverified, "window_registration_unverified")
+                }
+                return InputEffect(true, reason: "process_started_no_window", interference: reopen == nil ? .unknown : .expectedForeground)
             }
         case "app.quit":
             guard let proc = target.process, let app = NSRunningApplication(processIdentifier: proc.pid) else {

@@ -57,7 +57,7 @@ public struct InputFence: Sendable {
 }
 
 public actor ForegroundLeaseManager {
-    public static let shared = ForegroundLeaseManager()
+    public static let shared = ForegroundLeaseManager(allowImplicitForeground: true)
     public typealias Probe = @Sendable () -> ActivitySample
     struct Grant {
         let scope: InputScope, target: InputTarget, digest: String, expiry: ContinuousClock.Instant
@@ -108,16 +108,15 @@ public actor ForegroundLeaseManager {
     func acquire(_ target: InputTarget, context: SessionContext, exclusive: Bool, digest: String, token: String?) async throws
         -> Lease
     {
-        if exclusive && !context.allowForeground { throw failure(.foregroundDisallowed) }
-        guard !held.values.contains(where: { exclusive || $0.exclusive }) else { throw failure(.busy) }
-        if let process = target.process, held.values.contains(where: { $0.target.process == process }) {
-            throw failure(.busy)
+        func available() -> Bool {
+            !held.values.contains(where: { exclusive || $0.exclusive })
+                && !(target.process.map { process in held.values.contains(where: { $0.target.process == process }) } ?? false)
+                && !held.values.contains(where: {
+                    $0.target.handle == target.handle || (target.windowID != nil && $0.target.windowID == target.windowID)
+                })
         }
-        guard
-            !held.values.contains(where: {
-                $0.target.handle == target.handle || (target.windowID != nil && $0.target.windowID == target.windowID)
-            })
-        else { throw failure(.busy) }
+        if exclusive && !context.allowForeground { throw failure(.foregroundDisallowed) }
+        guard available() else { throw failure(.busy) }
         let validity = LeaseValidity()
         var fence = InputFence(checkBody: { try validity.check() })
         if exclusive {
@@ -141,6 +140,7 @@ public actor ForegroundLeaseManager {
                     let deadline = now().advanced(by: .seconds(1.5))
                     repeat {
                         try await sleep(.milliseconds(100))
+                        guard available() else { throw failure(.busy) }
                         sample = probe()
                         guard sample.idle.isFinite, sample.lastHardwareInput.isFinite else {
                             throw failure(.busy, "human_active")
@@ -165,6 +165,7 @@ public actor ForegroundLeaseManager {
             }
             if let token { grants.removeValue(forKey: token) }
         }
+        guard available() else { throw failure(.busy) }
         let id = UUID()
         held[id] = Held(target: target, exclusive: exclusive)
         return Lease(id: id, fence: fence, validity: validity)

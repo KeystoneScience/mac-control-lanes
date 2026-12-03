@@ -80,7 +80,7 @@ public enum JSONValue: Sendable, Hashable, Codable {
     public var intValue: Int? {
         switch self {
         case .int(let i): return Int(i)
-        case .double(let d) where d.rounded() == d: return Int(d)
+        case .double(let d): return Int(exactly: d)
         default: return nil
         }
     }
@@ -106,6 +106,37 @@ public enum JSONValue: Sendable, Hashable, Codable {
     public subscript(key: String) -> JSONValue? {
         if case .object(let o) = self { return o[key] }
         return nil
+    }
+}
+
+public enum DesktopPointToken {
+    public static func integerPair(_ value: JSONValue) -> (Int, Int)? {
+        guard let pair = value.arrayValue, pair.count == 2,
+              let x = pair[0].intValue, let y = pair[1].intValue else { return nil }
+        return (x, y)
+    }
+
+    public static func numericString(_ value: JSONValue) -> (Int, Int)? {
+        guard let string = value.stringValue else { return nil }
+        let parts = string.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let x = Int(parts[0].trimmingCharacters(in: .whitespacesAndNewlines)),
+              let y = Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return (x, y)
+    }
+
+    public static func object(_ value: JSONValue) -> (space: String, x: Int, y: Int, imageID: String?)? {
+        guard let fields = value.objectValue,
+              let space = fields["space"]?.stringValue,
+              ["window", "image"].contains(space),
+              Set(fields.keys).isSubset(of: ["x", "y", "space", "imageID"]),
+              fields["imageID"] == nil || (space == "image" && fields["imageID"]?.stringValue?.isEmpty == false),
+              let x = fields["x"]?.intValue, let y = fields["y"]?.intValue else { return nil }
+        return (space, x, y, fields["imageID"]?.stringValue)
+    }
+
+    public static func isPointShape(_ value: JSONValue) -> Bool {
+        integerPair(value) != nil || numericString(value) != nil || object(value) != nil
     }
 }
 
@@ -656,6 +687,8 @@ public struct StepOutcome: Sendable, Codable, Equatable {
     public let outcome: ActionOutcome
     public let tier: DispatchTier?
     public let reason: String?
+    public let cause: String?
+    public let details: [String: JSONValue]?
     public let interference: InterferenceAssessment
 
     public init(
@@ -664,6 +697,7 @@ public struct StepOutcome: Sendable, Codable, Equatable {
         outcome: ActionOutcome,
         tier: DispatchTier? = nil,
         reason: String? = nil,
+        cause: String? = nil, details: [String: JSONValue]? = nil,
         interference: InterferenceAssessment = .noneObserved
     ) {
         self.index = index
@@ -671,6 +705,8 @@ public struct StepOutcome: Sendable, Codable, Equatable {
         self.outcome = outcome
         self.tier = tier
         self.reason = reason
+        self.cause = cause
+        self.details = details
         self.interference = interference
     }
 }
