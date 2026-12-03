@@ -103,6 +103,17 @@ class OnboardingTest(unittest.TestCase):
         for key in ("install_peekaboo", "ensure_peekaboo_permissions", "install_helper", "ensure_helper_accessibility"):
             self.steps[key].assert_not_called()
 
+    def test_dry_run_survives_unreadable_chrome_data(self):
+        """The launchd updater may be denied Chrome's data; its staged dry run must still pass."""
+        self._sandbox_installer()
+        self.config.write_text('[profiles.work]\ndirectory = "Default"\n')
+        denied = ValueError("Could not read Chrome Local State: [Errno 1] Operation not permitted")
+        with patch.object(detect_profiles, "detect_profiles", side_effect=denied):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(install_mod.main(["--dry-run", "--no-auto-update"]), 0)
+            with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                install_mod.main(["--no-auto-update", "--skip-chrome-bootstrap"])
+
     def test_browser_only_dry_run_and_install_preserve_existing_config(self):
         self._sandbox_installer()
         original = ('# desktop = true\n"desktop" = true # local only\nlocal_prefix = "lab"\n'
