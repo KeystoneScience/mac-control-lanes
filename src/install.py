@@ -602,10 +602,16 @@ def _prompt_detect_profiles(detect_mod, *, auto_profiles=True, browser_only=Fals
     text = existing_text
     added = []
     if auto_profiles:
-        detected = detect_mod.detect_profiles()
-        skip = tomllib.loads(existing_text or "").get("skip_profiles", [])
-        detected = [p for p in detected if p["directory"] not in skip and p["id"] not in skip]
-        added, rendered = detect_mod.render_config_update(detected, existing_text)
+        try:
+            detected = detect_mod.detect_profiles()
+            skip = tomllib.loads(existing_text or "").get("skip_profiles", [])
+            detected = [p for p in detected if p["directory"] not in skip and p["id"] not in skip]
+            added, rendered = detect_mod.render_config_update(detected, existing_text)
+        except ValueError:
+            if not dry:
+                raise
+            # A preview (e.g. the launchd updater, which macOS may deny Chrome's data) lists no new profiles.
+            added, rendered = [], existing_text
         if added:
             text = rendered
             if not dry:
