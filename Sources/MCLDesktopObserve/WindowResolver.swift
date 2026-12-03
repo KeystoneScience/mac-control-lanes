@@ -121,12 +121,15 @@ enum NativeWindows {
                                logicalSize: axSize(metadata?[3]), minimized: minimized)
             guard startTime(pid) == process.startTimeMicros else { return nil }
             let title = row[kCGWindowName as String] as? String ?? ""
+            let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? (row[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             let document = metadata?[0] as? String ?? (metadata?[0] as? URL)?.absoluteString
             return WindowDescriptor(handle: "", windowID: id, process: process, title: title,
                                     bounds: RectValue(bounds), isMinimized: minimized, isOnScreen: onScreen, isShelved: shelved,
                                     documentID: document.flatMap { $0.isEmpty ? nil : $0 }, discovery: .init(
                                         regularApp: NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular,
-                                        axWindow: element != nil, role: metadata?[4] as? String, subrole: metadata?[2] as? String))
+                                        axWindow: element != nil, role: metadata?[4] as? String, subrole: metadata?[2] as? String,
+                                        layer: layer, alpha: alpha))
         }
         return rows.sorted {
             let left = ($0.isOnScreen ? 0 : 1, $0.title.isEmpty ? 1 : 0, -($0.bounds.width * $0.bounds.height))

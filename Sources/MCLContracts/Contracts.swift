@@ -457,24 +457,36 @@ public struct ProcessIdentity: Sendable, Codable, Hashable {
 
 public struct WindowDescriptor: Sendable, Codable, Equatable {
     public struct Discovery: Sendable, Codable, Equatable {
-        public let regularApp: Bool, axWindow: Bool, dialog: Bool
-        public init(regularApp: Bool, axWindow: Bool, role: String?, subrole: String?) {
-            self.regularApp = regularApp; self.axWindow = axWindow
+        public let regularApp: Bool, axWindow: Bool, dialog: Bool, layer: Int, alpha: Double
+        public init(regularApp: Bool, axWindow: Bool, role: String?, subrole: String?, layer: Int = 0, alpha: Double = 1) {
+            self.regularApp = regularApp; self.axWindow = axWindow; self.layer = layer; self.alpha = alpha
             dialog = role == "AXSheet" || ["AXDialog", "AXSystemDialog", "AXSheet", "AXFloatingWindow"].contains(subrole)
         }
 
-        public func useful(bundle: String, title: String, onScreen: Bool, minimized: Bool, document: Bool = false) -> Bool {
-            if onScreen || minimized || dialog || document { return true }
-            let bundle = bundle.lowercased()
-            let helpers = [".xpc.", "cursoruiviewservice", "openandsavepanelservice", "documentpopoverviewservice", "safariplatformsupport.helper", "localauthenticationremoteservice", "loginwindow"]
-            return !helpers.contains(where: bundle.contains) && (regularApp || axWindow || !title.isEmpty)
+        public func useful(bundle: String, title: String, onScreen: Bool, minimized: Bool, document: Bool = false, bounds: RectValue? = nil) -> Bool {
+            if dialog { return true }
+            let lower = bundle.lowercased()
+            let helpers = [
+                ".xpc.", "cursoruiviewservice", "openandsavepanelservice", "documentpopoverviewservice",
+                "safariplatformsupport.helper", "localauthenticationremoteservice", "loginwindow",
+                "com.apple.dock", "com.apple.menubaragent", "com.apple.notificationcenterui",
+                "com.apple.windowmanager", "com.apple.controlcenter", "com.apple.systemuiserver",
+                "com.apple.wallpaper.agent",
+            ]
+            if helpers.contains(where: lower.contains) { return false }
+            if alpha <= 0 && !minimized { return false }
+            if layer != 0 && !(axWindow && onScreen) { return false }
+            if let bounds, title.isEmpty, (bounds.width < 50 || bounds.height < 50) { return false }
+            if onScreen || minimized || document { return true }
+            if title.isEmpty && !axWindow { return false }
+            return regularApp || axWindow || !title.isEmpty
         }
     }
 
     public let discovery: Discovery?
     public var usefulForDiscovery: Bool {
         (discovery ?? Discovery(regularApp: false, axWindow: false, role: nil, subrole: nil))
-            .useful(bundle: process.bundleID, title: title, onScreen: isOnScreen, minimized: isMinimized, document: documentID != nil)
+            .useful(bundle: process.bundleID, title: title, onScreen: isOnScreen, minimized: isMinimized, document: documentID != nil, bounds: bounds)
     }
     public let handle: String
     public let windowID: UInt32

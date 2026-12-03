@@ -89,8 +89,10 @@ struct AXQuery {
     func page(_ element: AXUIElement, _ name: String, _ offset: Int, _ limit: Int) throws -> [AXUIElement] {
         try prepare(element)
         var result: CFArray?
-        guard AXUIElementCopyAttributeValues(element, name as CFString, offset, limit, &result) == .success,
-              let objects = result as? [AnyObject], objects.count == limit,
+        let status = AXUIElementCopyAttributeValues(element, name as CFString, offset, limit, &result)
+        if status == .noValue || status == .attributeUnsupported || status == .notImplemented { return [] }
+        guard status == .success,
+              let objects = result as? [AnyObject], objects.count <= limit,
               objects.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { throw AXReadFailure.unavailable }
         return objects.map { $0 as! AXUIElement }
     }
@@ -334,7 +336,7 @@ struct AXScanner {
     }
 
     func privacy(window: WindowDescriptor) throws -> (secure: Bool, complete: Bool) {
-        let query = AXQuery(deadline: .now.advanced(by: .milliseconds(500)))
+        let query = AXQuery(deadline: .now.advanced(by: .milliseconds(750)))
         let tree = NativeAXTree(query: query, pid: window.process.pid)
         guard let root = try ExactAX.windows(window.process.pid, query: query)[window.windowID] else { return (false, false) }
         let count = try query.count(root, "AXSheets")
@@ -348,24 +350,53 @@ struct AXScanner {
         var stack = roots
         var seen = Set<Tree.Element>()
         var visited = 0
+        let rootSet = Set(roots)
         while let element = stack.popLast() {
-            if expired() || visited >= 2048 { return (false, false) }
+            if expired() || visited >= 4096 { return (false, false) }
             guard seen.insert(element).inserted else { continue }
             visited += 1
-            let kind = try tree.kind(element)
+            let kind: AXKind
+            do { kind = try tree.kind(element) }
+            catch AXReadFailure.deadline { return (false, false) }
+            catch {
+                if rootSet.contains(element) { throw error }
+                continue
+            }
+            let title: String?
+            if kind.isPanel {
+                do { title = try tree.panelTitle(element) }
+                catch AXReadFailure.deadline { return (false, false) }
+                catch { title = nil }
+            } else {
+                title = window.title
+            }
             let protected = AppRoutingRegistry().isProtectedSurface(
                 bundleID: window.process.bundleID, role: kind.role, subrole: kind.subrole,
-                windowTitle: kind.isPanel ? try tree.panelTitle(element) : window.title)
+                windowTitle: title)
             if kind.isSecure || protected {
                 return (true, true)
             }
-            let count = try tree.count(element)
-            guard count <= 2048 - stack.count else { return (false, false) }
+            let count: Int
+            do { count = try tree.count(element) }
+            catch AXReadFailure.deadline { return (false, false) }
+            catch {
+                if rootSet.contains(element) { throw error }
+                continue
+            }
+            guard count <= 4096 - stack.count else { return (false, false) }
             if count == 0 { continue }
             for offset in stride(from: 0, to: count, by: 32) {
-                let page = try tree.children(element, offset: offset, limit: min(32, count - offset))
-                guard page.count == min(32, count - offset) else { return (false, false) }
+                let want = min(32, count - offset)
+                let page: [Tree.Element]
+                do { page = try tree.children(element, offset: offset, limit: want) }
+                catch AXReadFailure.deadline { return (false, false) }
+                catch {
+                    if rootSet.contains(element) { throw error }
+                    break
+                }
+                if page.isEmpty { break }
                 stack.append(contentsOf: page)
+                if page.count < want { break }
             }
         }
         return (false, true)
