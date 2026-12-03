@@ -190,12 +190,6 @@ def peekaboo_instructions():
     )
 
 
-def lane_error(req_id, reason):
-    return encode({"jsonrpc": "2.0", "id": req_id, "result": {
-        "isError": True, "content": [{"type": "text", "text": reason}],
-    }})
-
-
 PID_TARGET_RE = re.compile(r"^PID:([1-9][0-9]*)$")
 TCC_OBSERVE_TOOLS = frozenset(("inspect_ui", "see", "dialog", "verify_state"))
 TCC_PHRASE_RE = re.compile(
@@ -1156,15 +1150,6 @@ def compact_chrome_response(tool_name, response_line):
             name = header[4:].strip()
             if name == "Ran Playwright code":
                 changed = True
-                continue
-            if name == "Events":
-                kept_lines = [ln for ln in body.splitlines() if not ln.strip().startswith("- New console entries:")]
-                if kept_lines != body.splitlines():
-                    changed = True
-                if any(ln.strip() for ln in kept_lines):
-                    out_sections.append(header + "\n" + "\n".join(kept_lines) + "\n")
-                else:
-                    changed = True
                 continue
             if name == "Page":
                 kept_lines = [ln for ln in body.splitlines() if not re.match(r"^- Console:\s*0 errors\b", ln.strip())]

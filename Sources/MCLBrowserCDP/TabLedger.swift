@@ -277,7 +277,6 @@ public actor TabLedger {
                   routes[session] == Route(client: id, handle: handle, target: tab.info.targetID, parent: nil) else {
                 throw fault(.staleRef, "Page authority has ended")
             }
-            guard active.authority.childIDs.isEmpty else { throw fault(.privilegedFrameDenied, "Embedded frame coverage is not proven") }
             return active
         }
         _ = try current()
@@ -294,7 +293,7 @@ public actor TabLedger {
         if method == "Page.getFrameTree" { return tree }
         if method == "Page.navigateToHistoryEntry" {
             let history = try await transport.send("Page.getNavigationHistory", params: [:], sessionId: session)
-            guard try PageDocumentAuthority.checkedHistory(history).contains(where: { $0["id"] == fields["entryId"] && $0["url"]?.stringValue.map(CDPPolicyGuard.permittedChildURL) == true }) else {
+            guard try PageDocumentAuthority.checkedHistory(history).contains(where: { $0["id"] == fields["entryId"] && $0["url"]?.stringValue.map(CDPPolicyGuard.permittedURL) == true }) else {
                 throw fault(.privilegedFrameDenied, "Requested history entry is not an ordinary web page")
             }
             guard try current().authority.revision == authority.revision else { throw fault(.staleRef, "History authority changed") }
@@ -355,7 +354,7 @@ public actor TabLedger {
             case "Target.targetCreated":
                 guard let info, seen.insert(info.targetID).inserted, let opener = info.openerID,
                       let (id, handle) = owner(of: opener), let client = clients[id], let parent = client.tabs[handle],
-                      client.role == .operatorClient, parent.provenance != .borrowed, parent.attachment != nil, closes[handle] == nil, info.browserContextID == client.context,
+                      client.role == .operatorClient, parent.attachment != nil, closes[handle] == nil, info.browserContextID == client.context,
                       info.type == "page", CDPPolicyGuard.permittedURL(info.url) else { return nil }
                 if parent.provenance == .untouchedInitial { clients[id]?.tabs[handle]?.provenance = .created }
                 return Task { _ = try? await acquire(target: info.targetID, expectedURL: nil, provenance: .createdPopup, clientID: id, opener: parent.key) }

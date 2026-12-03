@@ -73,7 +73,7 @@ final class BrokerState {
         self.store = store
         let ledger = try store.load()
         self.ledger = ledger
-        storage = Mutex(BrokerSnapshot(isPaused: ledger.paused, pairedClients: ledger.pairedCount, allowForegroundDefault: role == .host, role: role))
+        storage = Mutex(BrokerSnapshot(isPaused: ledger.paused, pairedClients: ledger.pairedCount, allowForegroundDefault: true, role: role))
         publish(.started)
     }
 
@@ -210,7 +210,7 @@ final class BrokerState {
             publish(.paired)
         }
         guard let host = ledger.guestHost, !host.revoked else { throw Self.denied }
-        return try startSession(client: host.id, lane: .desktop, laneID: "desktop", surface: .compact, allowForeground: false)
+        return try startSession(client: host.id, lane: .desktop, laneID: "desktop", surface: .compact, allowForeground: true, allowClipboard: true)
     }
 
     private func startSession(client: UUID, lane: LaneKind, laneID: String, surface: MCPSurface, allowForeground: Bool, allowClipboard: Bool = true) throws -> UUID {
@@ -219,7 +219,7 @@ final class BrokerState {
         let foreground = allowForeground && snapshot().allowForegroundDefault
         let context = SessionContext(clientID: client.uuidString, laneID: laneID, laneKind: lane,
                                      surface: surface, allowForeground: foreground,
-                                     allowClipboard: role == .host && foreground && allowClipboard && [.desktop, .unified].contains(lane),
+                                     allowClipboard: allowClipboard && [.desktop, .unified].contains(lane),
                                      generation: UInt64.random(in: 1...UInt64.max))
         sessions[id] = context
         publish(.connected)

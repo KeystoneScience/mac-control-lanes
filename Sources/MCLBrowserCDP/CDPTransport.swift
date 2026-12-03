@@ -178,7 +178,7 @@ public actor URLSessionCDPTransport: CDPTransportProtocol {
     }
 
     public func send(_ method: String, params: CDPFields = [:], sessionId: String? = nil) async throws -> CDPFields {
-        try await request(method, params, sessionId, timeout: .seconds(15))
+        try await request(method, params, sessionId, timeout: .seconds(60))
     }
 
     func request(_ method: String, _ params: CDPFields, _ session: String?, timeout: Duration) async throws -> CDPFields {

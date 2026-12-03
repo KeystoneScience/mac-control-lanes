@@ -87,7 +87,7 @@ extension LiveMacOSInputDriver {
 
     private func unicodeEvents(_ text: String) -> [CGEvent]? {
         let units = Array(text.utf16)
-        guard units.count <= 16_384 else { return nil }
+        guard units.count <= 1_048_576 else { return nil }
         var events: [CGEvent] = []
         var printable: [UniChar] = []
         func flush() -> Bool {

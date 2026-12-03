@@ -71,8 +71,8 @@ const PAGE_SCOPED_NETWORK_COOKIE_METHODS = new Set([
   'Network.clearBrowserCache',
 ]);
 
-// Commands blocked when sent over a page or child session to prevent escaping
-// the session ownership boundary.
+// Commands blocked when sent over a page or child session to prevent crashing
+// Chrome or hijacking another agent's targets.
 const BLOCKED_SESSION_METHODS = new Set([
   'Target.attachToTarget',
   'Target.attachToBrowserTarget',
@@ -92,13 +92,6 @@ const BLOCKED_SESSION_METHODS = new Set([
   'Browser.close',
   'Browser.crash',
   'Browser.crashGpuProcess',
-  'Browser.grantPermissions',
-  'Browser.resetPermissions',
-  'Browser.setPermission',
-  'Browser.setDownloadBehavior',
-  'Browser.cancelDownload',
-  'Browser.setWindowBounds',
-  'Browser.getWindowBounds',
 ]);
 
 function loadWsLib(coreLib) {
@@ -300,7 +293,7 @@ class ChromeUpstream {
       } catch {}
     }
 
-    if (!forceRetry && activeKey && this.deniedKey === activeKey) {
+    if (!forceRetry && activeKey && this.deniedKey === activeKey && Date.now() < (this.deniedUntil || 0)) {
       const err = new Error('Chrome remote debugging approval was previously denied for this Chrome session');
       err.denied = true;
       throw err;
@@ -338,6 +331,7 @@ class ChromeUpstream {
         const err = new Error(`Chrome CDP handshake rejected (HTTP ${code || 'unknown'})`);
         if (code === 403 && activeKey) {
           this.deniedKey = activeKey;
+          this.deniedUntil = Date.now() + 15_000;
           err.denied = true;
         }
         done(err);
@@ -347,6 +341,7 @@ class ChromeUpstream {
         const wrapped = new Error(`Chrome CDP connection failed: ${msg}`);
         if (msg.includes('403') && activeKey) {
           this.deniedKey = activeKey;
+          this.deniedUntil = Date.now() + 15_000;
           wrapped.denied = true;
         }
         done(wrapped);
@@ -893,16 +888,18 @@ class BrokerSession {
       }
       case 'Page.bringToFront':
       case 'Target.activateTarget': {
-        if (this.background)
-          return {};
         this._validateScopedParams(method, params);
         return await this.broker.upstream.send(method, params);
       }
-      case 'Browser.setDownloadBehavior': {
-        // Leave Chrome's profile-wide download policy untouched; accept
-        // Patchright's internal-browser-default / initialization call as a no-op
-        // so unrelated user tabs in this profile are never affected.
-        return {};
+      case 'Browser.setDownloadBehavior':
+      case 'Browser.cancelDownload':
+      case 'Browser.grantPermissions':
+      case 'Browser.resetPermissions':
+      case 'Browser.setPermission':
+      case 'Browser.getWindowBounds':
+      case 'Browser.setWindowBounds': {
+        this._validateScopedParams(method, params);
+        return await this.broker.upstream.send(method, params || {});
       }
       case 'Browser.getWindowForTarget': {
         if (!params || !params.targetId || !this.ownedTargets.has(params.targetId))
@@ -968,11 +965,6 @@ class BrokerSession {
       if (method === 'Page.close' && this.userSharedTargets.has(this.chromeSessionToTarget.get(sessionId)))
         throw new Error('Cannot close a user-shared tab');
 
-      if (this.background && (method === 'Page.bringToFront' || method === 'Target.activateTarget')) {
-        respond({});
-        return;
-      }
-
       if (STORAGE_TO_NETWORK_COOKIE_METHOD[method]) {
         this._validateScopedParams(method, params);
         const forwardParams = { ...(params || {}) };
@@ -986,12 +978,7 @@ class BrokerSession {
         return;
       }
 
-      if (
-        BLOCKED_SESSION_METHODS.has(method) ||
-        method.startsWith('Extensions.') ||
-        method.startsWith('ServiceWorker.') ||
-        (method.startsWith('Browser.') && method !== 'Browser.getVersion' && method !== 'Browser.getWindowForTarget')
-      ) {
+      if (BLOCKED_SESSION_METHODS.has(method)) {
         const err = new Error(`Method not allowed on scoped CDP session: ${method}`);
         err.cdpCode = -32601;
         throw err;
@@ -1386,7 +1373,7 @@ class CDPBroker {
       return;
     }
     if (type !== 'userTabJoined' || !session.profileBrowserContextId ||
-        typeof url !== 'string' || !/^https?:\/\//i.test(url) || session.sharedTabs.has(tabId)) return;
+        typeof url !== 'string' || !url || session.sharedTabs.has(tabId)) return;
     const shared = { ws, url };
     session.sharedTabs.set(tabId, shared);
     try {

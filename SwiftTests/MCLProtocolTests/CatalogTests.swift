@@ -60,14 +60,15 @@ import Testing
         for steps: JSONValue in [.array([]), .array(Array(repeating: click, count: 9)), .object(["op": .string("click")]),
             .object(["op": .string("press"), "chord": .string("Tab"), "at": .string("r")]),
             .object(["op": .string("click"), "at": .array([.int(Int64(Int32.max) + 1), .int(3)])]),
-            .object(["op": .string("ax"), "ref": .string("r"), "name": .string("arbitrary")])] {
+            .object(["op": .string("ax"), "ref": .string("r"), "name": .string("")])] {
             Self.reject("act", act(steps))
         }
-        Self.reject("act", act(.array([click, move]), grant: true))
+        try SchemaValidator.validate(name: "act", arguments: act(.object(["op": .string("ax"), "ref": .string("r"), "name": .string("AXOpen")])))
+        try SchemaValidator.validate(name: "act", arguments: act(.array([click, move]), grant: true))
         try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.list"), "app": .string("a")])
+        try SchemaValidator.validate(name: "manage", arguments: ["op": .string("app.launch"), "app": .string("/Applications/X.app")])
         for fields: Fields in [["op": .string("app.launch")], ["op": .string("window.list"), "space": .string("s")],
-            ["op": .string("clipboard.read"), "text": .string("v")],
-            ["op": .string("app.launch"), "app": .string("/Applications/X.app")]] { Self.reject("manage", fields) }
+            ["op": .string("clipboard.read"), "text": .string("v")]] { Self.reject("manage", fields) }
         try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.focus"), "window": .string("w")])
         try SchemaValidator.validate(name: "manage", arguments: ["op": .string("clipboard.write"), "text": .string("v")])
         try SchemaValidator.validate(name: "manage", arguments: [
@@ -80,15 +81,15 @@ import Testing
 
     @Test func fillFormFieldLimitMatchesCatalogAndValidation() throws {
         let tool = try #require(CompactCatalog.browserTools().first { $0.name == "browser_act" })
-        #expect(tool.inputSchema["properties"]?["fields"]?["maxItems"] == .int(16))
+        #expect(tool.inputSchema["properties"]?["fields"]?["maxItems"] == .int(64))
         func arguments(_ count: Int) -> Fields {
             ["action": .string("fill_form"), "fields": .array((0..<count).map { index in
                 .object(["ref": .string("field-\(index)"), "value": .string("value")])
             })]
         }
         for lane in [LaneKind.chrome, .chromeHeadless, .unified] {
-            for count in [10, 16] { try SchemaValidator.validate(name: "browser_act", arguments: arguments(count), lane: lane) }
-            #expect(throws: MCLError.self) { try SchemaValidator.validate(name: "browser_act", arguments: arguments(17), lane: lane) }
+            for count in [10, 64] { try SchemaValidator.validate(name: "browser_act", arguments: arguments(count), lane: lane) }
+            #expect(throws: MCLError.self) { try SchemaValidator.validate(name: "browser_act", arguments: arguments(65), lane: lane) }
         }
     }
 
@@ -173,7 +174,8 @@ import Testing
     @Test func browserAndWaitMatrices() throws {
         try SchemaValidator.validate(name: "browser_tabs", arguments: ["action": .string("new"), "url": .string("https://example.org")])
         Self.reject("browser_tabs", ["action": .string("close")]); Self.reject("browser_tabs", ["action": .string("list"), "tab": .string("t")])
-        Self.reject("browser_navigate", ["url": .string("file:///tmp/nothing")]); Self.reject("browser_navigate", [:])
+        try SchemaValidator.validate(name: "browser_navigate", arguments: ["url": .string("file:///tmp/nothing")])
+        Self.reject("browser_navigate", ["url": .string("not-a-url")]); Self.reject("browser_navigate", [:])
         Self.reject("browser_act", ["action": .string("click"), "ref": .string("r"), "text": .string("unexpected")])
         Self.reject("browser_act", ["action": .string("check"), "ref": .string("r"), "checked": .string("true")])
         Self.reject("browser_act", ["action": .string("fill_form"), "fields": .array([])])

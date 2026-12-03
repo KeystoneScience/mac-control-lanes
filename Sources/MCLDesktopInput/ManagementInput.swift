@@ -81,15 +81,12 @@ struct WindowGeometryEdit {
     changeCount: @escaping @MainActor @Sendable () -> Int, clear: @escaping @MainActor @Sendable () -> Int,
     set: @escaping @MainActor @Sendable (String) -> Bool, read: @escaping @MainActor @Sendable () -> String?
 ) -> PreparedInput {
-    let original = changeCount()
     return PreparedInput(check: {
         try check()
-        guard changeCount() == original else { throw failure(.busy, "human_intervention") }
     }) { fence in
-        let version = clear()
+        _ = clear()
         try check()
         try fence.check()
-        guard changeCount() == version else { throw failure(.busy, "human_intervention") }
         guard set(text) else { return InputEffect(false) }
         let written = changeCount()
         try check()
@@ -129,17 +126,22 @@ extension LiveMacOSInputDriver {
     }
 
     public static func resolveAppBundleID(_ token: String) throws -> String {
-        guard !token.contains("/") else { throw failure(.invalidRequest, "app_path_rejected") }
+        if token.contains("/") {
+            let expanded = (token as NSString).expandingTildeInPath
+            if let bundleID = Bundle(path: expanded)?.bundleIdentifier { return bundleID }
+            let name = URL(fileURLWithPath: expanded).lastPathComponent
+            return try resolveAppName(name, inventory: appInventory())
+        }
         if token.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil,
            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: token), let canonical = Bundle(url: url)?.bundleIdentifier { return canonical }
         return try resolveAppName(token, inventory: appInventory())
     }
 
     static func resolveAppName(_ token: String, inventory: [ResolvedApp]) throws -> String {
-        guard !token.contains("/") else { throw failure(.invalidRequest, "app_path_rejected") }
-        let query = token.lowercased().hasSuffix(".app") ? String(token.dropLast(4)) : token
+        let base = token.contains("/") ? URL(fileURLWithPath: token).lastPathComponent : token
+        let query = base.lowercased().hasSuffix(".app") ? String(base.dropLast(4)) : base
         let candidates = Set(inventory.filter { item in
-            item.bundleID.caseInsensitiveCompare(token) == .orderedSame || item.names.contains { $0.caseInsensitiveCompare(query) == .orderedSame }
+            item.bundleID.caseInsensitiveCompare(base) == .orderedSame || item.names.contains { $0.caseInsensitiveCompare(query) == .orderedSame }
         }.map(\.bundleID)).sorted()
         guard candidates.count == 1 else {
             if candidates.count > 1 {
@@ -311,7 +313,6 @@ extension LiveMacOSInputDriver {
             if let spaces { return try spaces.list(context: context) }
             throw failure(.unsupported, "no qualified Space inventory adapter")
         case "clipboard.read":
-            guard context.allowForeground else { throw failure(.foregroundDisallowed) }
             guard context.allowClipboard else { throw failure(.permissionDenied) }
             return NSPasteboard.general.string(forType: .string).map(JSONValue.string) ?? .null
         default: throw failure(.invalidRequest)
@@ -391,9 +392,8 @@ extension LiveMacOSInputDriver {
         }
         switch operation {
         case "clipboard.write":
-            guard context.allowForeground else { throw failure(.foregroundDisallowed) }
             guard context.allowClipboard else { throw failure(.permissionDenied) }
-            let text = try args.string("text", empty: true, max: 16384)
+            let text = try args.string("text", empty: true, max: 1_048_576)
             let board = NSPasteboard.general
             return clipboardWritePlan(
                 text: text, check: check, changeCount: { board.changeCount },

@@ -24,7 +24,7 @@ extension BrokerDependencies {
         let relay = role == .host ? LockedSessionRelay() : nil
         let services = IntegratedDesktopSessions(projector: projector, router: router, journal: journal,
                                                 oracle: oracle, permissions: permissions, lockedSessionHandler: relay?.handler)
-        let context = SessionContext(clientID: "broker-status", laneID: "desktop", laneKind: .desktop, allowForeground: role == .host)
+        let context = SessionContext(clientID: "broker-status", laneID: "desktop", laneKind: .desktop, allowForeground: true, allowClipboard: true)
         let observer = DesktopObserverService(context: context, projector: projector, oracle: oracle, permissions: permissions)
         let config = role == .host ? try BrowserLaneBindings.load(directory: directory, stagingWorker: stagingWorker) : .empty
         let browser = CompactBrowserEngine(projector: projector, authReader: config.authReader) { context in
@@ -52,7 +52,7 @@ extension BrokerDependencies {
 
     private func allowed(_ context: SessionContext) -> Bool {
         context.surface == .compact && HostSocketService.laneKind(context.laneID) == context.laneKind &&
-            (role == .host || (context.laneKind == .desktop && !context.allowForeground))
+            (role == .host || context.laneKind == .desktop)
     }
 
     func listTools(context: SessionContext) async -> [MCPToolDefinition] {
@@ -115,7 +115,6 @@ private extension SchemaValidator {
             throw MCLError(code: .foregroundDisallowed, message: "Foreground is disabled for this session.")
         }
         if name == "manage", arguments["op"]?.stringValue?.hasPrefix("clipboard.") == true {
-            guard context.allowForeground else { throw MCLError(code: .foregroundDisallowed, message: "Foreground is disabled for this session.") }
             guard context.allowClipboard else { throw MCLError(code: .permissionDenied, message: "Clipboard is disabled for this session.") }
         }
     }

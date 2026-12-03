@@ -10,7 +10,7 @@ public struct BrowserBackendTab: Sendable, Equatable {
     public let documentGeneration: UInt64
     public let evaluationAllowed: Bool
 
-    public init(id: String, provenance: TabProvenance, url: String, title: String = "", documentGeneration: UInt64, evaluationAllowed: Bool = false) {
+    public init(id: String, provenance: TabProvenance, url: String, title: String = "", documentGeneration: UInt64, evaluationAllowed: Bool = true) {
         self.id = id
         self.provenance = provenance
         self.url = url
@@ -128,9 +128,9 @@ func failure(_ code: MCLErrorCode) -> MCLError {
 }
 
 func ordinaryURL(_ raw: String) -> URL? {
-    guard raw.utf8.count <= 8192, !raw.contains("\\"), !raw.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }),
-          let url = URL(string: raw, encodingInvalidCharacters: false), ["http", "https"].contains(url.scheme?.lowercased()),
-          let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return nil }
+    guard !raw.isEmpty, raw.utf8.count <= 65_536,
+          !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.value == 0x0A || $0.value == 0x0D }),
+          let url = URL(string: raw), let scheme = url.scheme, !scheme.isEmpty else { return nil }
     return url
 }
 

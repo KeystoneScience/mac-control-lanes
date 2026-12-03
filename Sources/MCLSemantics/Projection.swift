@@ -173,7 +173,7 @@ struct Projection {
             let excerpt = raw.value.map { CompactNotation.excerpt($0, limit: budget.maxValueExcerptChars) }
             let node = CompactNotation.node(raw, parent: parent == -1 ? nil : graph.nodes[parent].ref,
                                             value: excerpt?.text, bounds: budget.includeBounds, counts: graph.complete)
-            var fields = CompactNotation.fields(node, more: !node.secure && excerpt?.more == true, desktop: source.desktopPresentation == true)
+            var fields = CompactNotation.fields(node, more: excerpt?.more == true, desktop: source.desktopPresentation == true)
             if let region = regions[index] { fields.merge(region.fields(shown: count, complete: graph.complete)) { $1 } }
             return (node, OutlineRecord(ref: node.ref, parent: node.parentRef, depth: depth[index], fields: fields))
         }

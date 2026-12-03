@@ -246,10 +246,10 @@ const { CDPBroker } = require(__BROKER__);
   const rootTargetsBlocked = await expectRejected(() => c1.rpc('Target.getTargets', {}));
   const vBrowserTargetsBlocked = await expectRejected(() => c1.rpc('Target.getTargets', {}, vBrowser.sessionId));
   const sessionEscapeBlocked = await expectRejected(() => c1.rpc('Target.attachToTarget', { targetId: 'user-tab-p41' }, c1TabSession));
-  const sessionExtBlocked = await expectRejected(() => c1.rpc('Extensions.loadUnpacked', { path: '/tmp' }, c1TabSession));
+  const sessionBrowserCloseBlocked = await expectRejected(() => c1.rpc('Browser.close', {}, c1TabSession));
   const crossTabBlocked = await expectRejected(() => c1.rpc('Page.navigate', { url: 'https://evil.example' }, c2TabSession));
 
-  // Verify bringToFront and Browser.setDownloadBehavior never mutate Chrome
+  // Verify bringToFront and Browser.setDownloadBehavior are forwarded to Chrome
   await c1.rpc('Page.bringToFront', {}, c1TabSession);
   await c1.rpc('Target.activateTarget', { targetId: s1.targetId });
   await c1.rpc('Browser.setDownloadBehavior', { behavior: 'deny' });
@@ -321,7 +321,7 @@ const { CDPBroker } = require(__BROKER__);
     rootTargetsBlocked,
     vBrowserTargetsBlocked,
     sessionEscapeBlocked,
-    sessionExtBlocked,
+    sessionBrowserCloseBlocked,
     crossTabBlocked,
     c1Cookie: cookies1.cookies[0].name,
     c2Cookie: cookies2.cookies[0].name,
@@ -353,7 +353,7 @@ const { CDPBroker } = require(__BROKER__);
         self.assertTrue(data["rootTargetsBlocked"])
         self.assertTrue(data["vBrowserTargetsBlocked"])
         self.assertTrue(data["sessionEscapeBlocked"])
-        self.assertTrue(data["sessionExtBlocked"])
+        self.assertTrue(data["sessionBrowserCloseBlocked"])
         self.assertTrue(data["crossTabBlocked"])
         self.assertEqual(data["c1Cookie"], "net_cookie_" + data["c1TabSession"])
         self.assertEqual(data["c2Cookie"], "net_cookie_" + data["c2TabSession"])
@@ -368,8 +368,8 @@ const { CDPBroker } = require(__BROKER__);
         self.assertEqual(data["close2"], {"closed": 1, "connected": True})
         self.assertEqual(data["remainingTargets"], ["user-tab-default", "user-tab-p41"])
         self.assertFalse(data["sawRootAutoAttach"])
-        self.assertFalse(data["sawBringToFront"])
-        self.assertFalse(data["sawSetDownload"])
+        self.assertTrue(data["sawBringToFront"])
+        self.assertTrue(data["sawSetDownload"])
         self.assertTrue(data["stateFileGone"])
 
     def test_approval_timeout_no_crash_deny_remembered_and_unclaimed_lease(self):

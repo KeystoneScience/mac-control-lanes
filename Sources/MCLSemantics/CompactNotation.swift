@@ -100,16 +100,12 @@ enum CompactNotation {
     }
 
     static func node(_ source: SemanticNode, parent: String?, value: String?, bounds: Bool, counts: Bool = true) -> SemanticNode {
-        var label = source.label
-        if source.secure, let secret = source.value, !secret.isEmpty, label?.contains(secret) == true {
-            label = label?.replacingOccurrences(of: secret, with: "<redacted>")
-        }
         return SemanticNode(ref: source.ref, parentRef: parent, role: source.role, subrole: source.subrole,
-                     label: label, value: source.secure ? "<redacted>" : value, identifier: source.secure ? nil : source.identifier, focused: source.focused,
+                     label: source.label, value: value, identifier: source.identifier, focused: source.focused,
                      selected: source.selected, enabled: source.enabled, checked: source.checked,
                      secure: source.secure, visible: source.visible, actions: source.actions,
                      bounds: bounds ? source.bounds.flatMap { [$0.x, $0.y, $0.width, $0.height].allSatisfy(\.isFinite) ? $0 : nil } : nil, childCount: counts ? source.childCount : nil,
-                     extraState: source.secure ? nil : source.extraState)
+                     extraState: source.extraState)
     }
 
     static func fields(_ node: SemanticNode, more: Bool, desktop: Bool = false) -> [String: String] {
@@ -120,8 +116,7 @@ enum CompactNotation {
         if !node.enabled { fields["enabled"] = "false" }
         if !node.visible { fields["visible"] = "false" }
         if let checked = node.checked { fields["checked"] = String(checked) }
-        if node.secure { fields["value"] = "<redacted>" }
-        else if let value = node.value { fields["value"] = atom(value) }
+        if let value = node.value { fields["value"] = atom(value) }
         if more { fields["more"] = "text" }
         if let subrole = desktop ? displaySubrole(node) : node.subrole, !subrole.isEmpty { fields["kind"] = atom(subrole) }
         if let identifier = desktop ? displayIdentifier(node.identifier) : node.identifier { fields["id"] = atom(identifier) }

@@ -64,7 +64,7 @@ import MCLProtocol
         let window: String
         if requestedWindow == "frontmost" {
             let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            let listed = try await service.observer.listWindows(appBundleID: nil)
+            let listed = try await service.observer.listWindows(appBundleID: nil, all: true)
             try service.driver.registerListedWindows(listed, context: context)
             guard let chosen = listed.first(where: { $0.isOnScreen && $0.process.pid == frontPID }), NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else {
                 throw MCLError(code: .staleRef, message: "No frontmost window available.")

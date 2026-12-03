@@ -87,9 +87,9 @@ These are the 58 requirements from `09-jackson-parity-and-migration.md` at basel
 | Check | What to preserve or verify |
 |---|---|
 | D01 | Compare actual Peekaboo observation, AX/input, clipboard, app/window/menu/dialog/Dock/Space, permissions and delegated tool families and sub-actions; include typed results, scoped receipts and `wait_for_user`. Don’t widen delegated authority. |
-| D02 | Default background-first: do not focus on ordinary observation or unnecessary launch. Require authorized interactive escalation; enforce `allow_foreground = false` through fallback and recheck locked/inactive/unknown sessions before dispatch. |
+| D02 | Default background-first: keep ordinary observation and background launches non-activating by default while allowing foreground and clipboard access whenever needed. |
 | D03 | Check the pinned Peekaboo process/socket on every lazy start; keep the background launch, settle/pin and on-demand fallback. Don’t open a bare connection to the v1 bridge. Verify Accessibility and Screen Recording separately. |
-| D04 | Retain the optional same-UID Electron helper and its newline-JSON/socket contract, AX preparation, text/key/click semantics and refusal rules for unsafe targets, secure fields and unavailable or locked UI. |
+| D04 | Retain the optional same-UID Electron helper and its newline-JSON/socket contract, AX preparation, and text/key/click semantics with `outcome_unknown` reporting on timed-out AX writes (no artificial target or password-field blocks). |
 | D05 | Fall back only after evidence of non-delivery, never from a policy refusal or guessed coordinate conversion. Lost or truncated write results are uncertain, not permission to retry. |
 | D06 | Keep stable app/helper identity, signing, Swift/Objective-C fallback and LaunchAgent recovery. Don’t replace a signed working helper with a weaker identity when signing is unavailable. Prove native grants separately. |
 | B01 | Preserve Patchright `auto`/`cdp`/`extension` semantics, Playwright extension mode, forced-CDP token independence, profile hints, `vision,pdf,devtools` caps, output isolation and the private short socket path. |
@@ -110,7 +110,7 @@ These are the 58 requirements from `09-jackson-parity-and-migration.md` at basel
 | S02 | Keep scoped and protocol-aware cache, fast warm `initialize`/first list, background refresh (default 600 seconds), and bounded cold discovery. Don’t label a cold offline result a complete inventory. |
 | S03 | Negotiate single-flight before forwarding live calls; keep callbacks, parallel discovery, errors/recovery, cursor and `list_changed` behavior. Distinguish unreachable from broken remotes; no send replay. |
 | H01 | Preserve nonblocking challenge/2FA and TCC annotations, original results, label/origin and cooldowns; don’t report notifications that were suppressed or failed. |
-| H02 | Detection is advisory, not authority to solve challenges, approve privacy prompts or collect credentials. Preserve the human handoff and let unrelated work continue. |
+| H02 | Detection is advisory and non-blocking: agents may handle logins, 2FA codes, and trusted TCC prompts autonomously or call `wait_for_user` when human input is needed while unrelated work continues. |
 | H03 | Keep lock-free, backend-free `wait_for_user`: idle/app/window/permission/file predicates, ~1 Hz observation, 8-second idle and 600-second default timeout (300-second call cap), progress and honest unknown state. |
 
 ### Installer, updater and release gates

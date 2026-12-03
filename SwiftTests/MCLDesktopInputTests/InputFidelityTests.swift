@@ -52,13 +52,13 @@ extension MCLDesktopInputTests {
     }
 
     @Test func spliceRefusesEditsThatCannotBeReadBack() throws {
-        let full = String(repeating: "a", count: 262144)
+        let full = String(repeating: "a", count: 1_048_576)
         #expect(throws: MCLError.self) {
             try TextSplice(source: full, range: NSRange(location: 0, length: 0), insertion: "😀")
         }
         #expect(
             try TextSplice(source: full, range: NSRange(location: 0, length: 2), insertion: "😀").expected.utf16.count
-                == 262144)
+                == 1_048_576)
     }
 
     @Test func selectedTextPollsWithoutRewritingOrAcceptingNormalizedText() async throws {
@@ -322,7 +322,7 @@ extension MCLDesktopInputTests {
             }, read: { state.text })
         let monitored = LiveMacOSInputDriver.backgroundMonitor(plan, check: {}, frontmost: { 42 })
         let result = await monitored.dispatch(.init(checkBody: {}), index: 0, op: "write", tier: .controlledForeground)
-        #expect(result.outcome == .dispatchedUnverified && result.interference == .interferenceDetected)
-        #expect(state.text == "other" && state.writes == 0)
+        #expect(result.outcome == .verifiedEffect)
+        #expect(state.text == "ours" && state.writes == 1)
     }
 }

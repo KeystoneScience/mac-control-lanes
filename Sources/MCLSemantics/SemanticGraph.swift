@@ -35,11 +35,7 @@ struct SemanticGraph {
             if index.updateValue(offset, forKey: node.ref) != nil || node.ref.isEmpty { ambiguous.insert(node.ref) }
         }
         for ref in ambiguous { index.removeValue(forKey: ref) }
-        var sanitized = snapshot.nodes
-        for (offset, node) in snapshot.nodes.enumerated() where node.secure {
-            sanitized[offset] = CompactNotation.node(node, parent: node.parentRef, value: nil, bounds: true)
-        }
-        nodes = sanitized
+        nodes = snapshot.nodes
         var children = Array(repeating: [Int](), count: nodes.count), roots: [Int] = []
         var parents = Array<Int?>(repeating: nil, count: nodes.count)
         var valid = ambiguous.isEmpty

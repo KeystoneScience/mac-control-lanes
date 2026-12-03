@@ -27,7 +27,7 @@ enum StandaloneProviderFactory {
         else if lane.hasPrefix("worker:") || lane.contains("chrome-headless") { kind = .chromeHeadless }
         else if lane == "browser" || lane.hasPrefix("chrome") || lane.hasPrefix("profile:") || (lane == "fixture" && definition["lane"] == .string("browser")) { kind = .chrome }
         else { kind = .desktop }
-        let context = SessionContext(clientID: "fixture", laneID: lane, laneKind: kind, allowForeground: false)
+        let context = SessionContext(clientID: "fixture", laneID: lane, laneKind: kind, allowForeground: true, allowClipboard: true)
         let scenario = try definition["schema_version"].map { _ in try ScenarioFixture(definition, lane: kind) }
         return FixtureSession(provider: try makeProvider(scenario == nil ? definition : .object([:])), context: context, scenario: scenario)
     }
@@ -61,7 +61,7 @@ private actor FixtureProvider: MCPToolExecutorProtocol {
             let find = arguments["find"]?.objectValue ?? arguments
             let query = find["text"]?.stringValue ?? find["name"]?.stringValue
             let selected = nodes.filter { node in
-                guard let fields = node.objectValue, fields["secure"] != .bool(true), fields["visible"] != .bool(false) else { return false }
+                guard let fields = node.objectValue, fields["visible"] != .bool(false) else { return false }
                 if let role = find["role"], fields["role"] != role { return false }
                 return query.map { (fields["label"]?.stringValue ?? "").localizedCaseInsensitiveContains($0) } ?? true
             }
@@ -79,7 +79,7 @@ private actor FixtureProvider: MCPToolExecutorProtocol {
                 guard step["op"] == .string("set_value"), let ref = step["ref"]?.stringValue, let value = step["value"],
                       updated.filter({ $0["ref"] == .string(ref) }).count == 1,
                       let index = updated.firstIndex(where: { $0["ref"] == .string(ref) }), var fields = updated[index].objectValue else { return refused(.notApplicable, "Fixture supports set_value on unique nodes only") }
-                guard fields["secure"] != .bool(true), fields["visible"] != .bool(false), fields["enabled"] != .bool(false) else { return refused(.protectedSurface, "Fixture node is not editable") }
+                guard fields["visible"] != .bool(false), fields["enabled"] != .bool(false) else { return refused(.protectedSurface, "Fixture node is not editable") }
                 fields["value"] = value; updated[index] = .object(fields)
             }
             state["nodes"] = .array(updated); revision += 1

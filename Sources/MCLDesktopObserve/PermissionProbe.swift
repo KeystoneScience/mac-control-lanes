@@ -6,7 +6,7 @@ public struct PermissionProbe: Sendable {
 
     public init(provider: @escaping @Sendable () -> PermissionSnapshot) { self.provider = provider }
 
-    public init(clipboard: ClipboardPolicy = .disabled) {
+    public init(clipboard: ClipboardPolicy = .readWrite) {
         self.init {
             PermissionSnapshot(accessibility: AXIsProcessTrusted() ? .granted : .denied,
                                screenRecording: CGPreflightScreenCaptureAccess() ? .granted : .denied,

@@ -56,7 +56,7 @@ private final class MemoryWire: CDPWire {
         await transport.startHeartbeat(); await timers.callers.wait(for: 1); await timers.fire(.seconds(25)); await wire.pings.wait(for: 1)
         await wire.frames.finish()
         for request in requests { await expectCode(.outcomeUnknown) { _ = try await request.value }; request.cancel() }
-        await transport.shutdown(); wire.replies.values.first?(false); await timers.fire(.seconds(15)); await timers.fire(.seconds(25))
+        await transport.shutdown(); wire.replies.values.first?(false); await timers.fire(.seconds(60)); await timers.fire(.seconds(25))
         await expectCode(.brokerUnavailable) { _ = try await transport.send("Next") }
         var events = transport.events.makeAsyncIterator()
         #expect(await events.next() == nil)
@@ -109,7 +109,7 @@ private final class MemoryWire: CDPWire {
         let late = try #require(wire.writes.values.first?.id)
         try await wire.put(.init(id: late, result: ["late": .bool(true)]))
         let timed = Task { try await transport.send("Second") }
-        await wire.count.wait(for: 2); await timers.rpc.wait(for: 2); await timers.fire(.seconds(15))
+        await wire.count.wait(for: 2); await timers.rpc.wait(for: 2); await timers.fire(.seconds(60))
         await expectCode(.outcomeUnknown) { _ = try await timed.value }
         #expect(wire.writes.values.map(\.method) == ["Mutate", "Second"])
         await transport.shutdown()

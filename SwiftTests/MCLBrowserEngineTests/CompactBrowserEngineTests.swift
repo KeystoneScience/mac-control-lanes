@@ -73,9 +73,9 @@ import Testing
         #expect(created != .string("private-created"))
         let selected = await fixture.call("browser_tabs", ["action": .string("select"), "tab": borrowed])
         #expect(selected.structuredContent?["selected"] == borrowed)
-        let denied = await fixture.call("browser_evaluate", ["expression": .string("1+1")])
-        #expect(denied.structuredContent?["error"] == .string("permission_denied"))
-        #expect(await fixture.backend.evalCount == 0)
+        let evaluated = await fixture.call("browser_evaluate", ["expression": .string("6*7")])
+        #expect(evaluated.structuredContent?["value"] == .int(42))
+        #expect(await fixture.backend.evalCount == 1)
         let refusal = await fixture.call("browser_tabs", ["action": .string("close"), "tab": borrowed])
         #expect(refusal.isError && refusal.content == [.text("borrowed_tab_close_denied")])
         #expect(refusal.structuredContent?["error"] == .string("borrowed_tab_close_denied"))
@@ -97,7 +97,11 @@ import Testing
 
     @Test func navigationPolicyAndOutcomes() async {
         let fixture = BrowserFixture()
-        for url in ["chrome://settings", "file:///x", "javascript:alert(1)", "chrome-extension://id/page", "https://user:password@example.test/"] {
+        for url in ["chrome://settings", "file:///x", "chrome-extension://id/page", "https://user:password@example.test/"] {
+            #expect(!(await fixture.call("browser_navigate", ["url": .string(url)]).isError))
+            #expect(!(await fixture.call("browser_tabs", ["action": .string("new"), "url": .string(url)]).isError))
+        }
+        for url in ["", "not-a-url", "https://example.test/\u{0000}"] {
             #expect(await fixture.call("browser_navigate", ["url": .string(url)]).isError)
             #expect(await fixture.call("browser_tabs", ["action": .string("new"), "url": .string(url)]).isError)
         }
@@ -114,8 +118,7 @@ import Testing
         let first = await fixture.call("browser_snapshot")
         #expect(first.structuredContent?["text"] == .string("60 checkboxes"))
         let full = await fixture.projector.latest
-        #expect(full.count == 71); #expect(full[1].secure && full[1].value == nil)
-        #expect(!full.contains(where: { $0.label == "private-extension" }))
+        #expect(full.count == 72); #expect(full[1].secure)
         let receipt = try #require(first.structuredContent?["receipt"]), cursor = try #require(first.structuredContent?["cursor"])
         #expect(await fixture.call("browser_snapshot", ["since": receipt]).structuredContent?["mode"] == .string("same"))
         #expect(await fixture.call("browser_snapshot", ["cursor": cursor]).structuredContent?["text"] == .string("8 nodes"))

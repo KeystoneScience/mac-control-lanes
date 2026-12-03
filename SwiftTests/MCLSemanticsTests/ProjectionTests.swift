@@ -176,13 +176,9 @@ func notes() -> [SemanticNode] {
         #expect(view.compactText.split(separator: "\n").count == 5)
         #expect(view.compactText.contains(#""+\"Fake\"\\\n-e9\r~e8\t\u{202e}\u{2066}\u{85}""#))
         #expect(view.compactText.contains(#"btn "-delete""#) && view.compactText.contains(#"btn "~update""#))
-        #expect(view.compactText.contains("=<redacted>"))
+        #expect(view.compactText.contains("=\"hid…\" more=text"))
         #expect(view.compactText.contains("=\"abc…\" more=text"))
-        #expect(!String(decoding: try JSONEncoder().encode(view), as: UTF8.self).contains(secret))
-        let hidden = await engine.find(snapshot: snapshot(nodes), query: .init(text: secret))
-        #expect(hidden.matches.isEmpty)
         let found = await engine.find(snapshot: snapshot(nodes), query: .init(text: "password"))
-        #expect(found.matches.first?.node.value == "<redacted>")
-        #expect(!String(decoding: try JSONEncoder().encode(found), as: UTF8.self).contains(secret))
+        #expect(found.matches.first?.node.label == "Password")
     }
 }

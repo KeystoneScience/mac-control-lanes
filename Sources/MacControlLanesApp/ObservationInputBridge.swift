@@ -70,7 +70,7 @@ extension ObservationRegisteringDriver {
         if evidence.surface == .dialog, let raw = Self.read(surfaceRoot, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID(), LiveMacOSInputDriver.windowID(raw as! AXUIElement) == evidence.window.windowID { window = raw as! AXUIElement }
         else { window = surfaceRoot }
         let responder = (try? focusedElement(evidence.window.process.pid, window)) ?? window
-        let editable = evidence.nodes.filter { $0.enabled && ["AXTextArea", "AXTextField", "AXSecureTextField", "AXComboBox"].contains($0.role) }
+        let editable = evidence.nodes.filter { $0.enabled && ["AXTextArea", "AXTextField", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains($0.role) }
         let candidates = editable.count == 1 ? editable : editable.filter(\.focused)
         let focusedRef = candidates.first { node in
             guard let element = try? evidence.resolveNativeElement(receipt: evidence.receipt, ref: node.ref, context: context) else { return false }
@@ -128,8 +128,8 @@ extension ObservationRegisteringDriver {
                 let resolved = primaryRef.flatMap { elements[$0] }
                 switch tier {
                 case .accessibility:
-                    if let resolved { return action.intent == .menu || action.intent != .type || resolved == target.responder || ["AXTextArea", "AXTextField", "AXComboBox"].contains(Self.read(resolved, kAXRoleAttribute) as? String ?? "") }
-                    return action.intent == .menu || (action.intent == .type && (target.focusedRef.flatMap { elements[$0] } == target.responder || ["AXTextArea", "AXTextField", "AXComboBox"].contains(Self.read(target.responder, kAXRoleAttribute) as? String ?? "")))
+                    if let resolved { return action.intent == .menu || action.intent != .type || resolved == target.responder || ["AXTextArea", "AXTextField", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(Self.read(resolved, kAXRoleAttribute) as? String ?? "") }
+                    return action.intent == .menu || (action.intent == .type && (target.focusedRef.flatMap { elements[$0] } == target.responder || ["AXTextArea", "AXTextField", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(Self.read(target.responder, kAXRoleAttribute) as? String ?? "")))
                 case .controlledForeground:
                     return [.press, .type, .click, .scroll, .drag, .hover].contains(action.intent)
                 case .pidQuartz:

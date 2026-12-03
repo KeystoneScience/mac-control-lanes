@@ -101,7 +101,7 @@ extension MCLDesktopObserveTests {
         #expect(CGImageDestinationFinalize(destination) && png.length > MCLConstants.maxInlineImageBytes)
         let payload = try WindowCapturer().encode(frame, bounds: RectValue(x: 0, y: 0, width: 1600, height: 1200), crop: nil, maxEdge: 9999)
         let bytes = try #require(payload.dataBase64.flatMap { Data(base64Encoded: $0) })
-        #expect(bytes.count <= 512 * 1024 && payload.width < frame.width && payload.height < frame.height)
+        #expect(bytes.count <= MCLConstants.maxInlineImageBytes && payload.width <= frame.width && payload.height <= frame.height)
         #expect(abs(Double(payload.width) / Double(payload.height) - 4.0 / 3.0) < 0.01)
         #expect(payload.mimeType == "image/jpeg")
     }

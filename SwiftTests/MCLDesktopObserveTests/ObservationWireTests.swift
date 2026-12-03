@@ -25,6 +25,6 @@ import Testing
         let observedBytes = try encoder.encode(observed).count, withheldBytes = try encoder.encode(withheld).count
         #expect(observedBytes == 344)
         #expect(withheldBytes == 396)
-        #expect(try encoder.encode(hostStatusEnvelope).count == 355)
+        #expect(try encoder.encode(hostStatusEnvelope).count == 357)
     }
 }

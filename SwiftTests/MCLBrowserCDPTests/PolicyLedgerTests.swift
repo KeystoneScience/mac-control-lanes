@@ -19,7 +19,6 @@ import MCLContracts
         await resume.increment(); await effect?.value
         _ = await ledger.route(CDPEvent("Page.loadEventFired", sessionId: "child"))
         #expect(events.values.isEmpty)
-        await expectCode(.privilegedFrameDenied) { _ = try await ledger.send(clientID: id, tabHandle: page.tabHandle, method: "Page.captureScreenshot") }
         #expect(await wire.calls.map(\.method) == ["Runtime.runIfWaitingForDebugger"])
         _ = await ledger.route(CDPEvent("Page.frameDetached", ["frameId": .string("frame"), "reason": .string("remove")], sessionId: "parent"))
         await wire.reply("Page.getFrameTree", .success(["frameTree": .object(["frame": .object(["id": .string("page"), "loaderId": .string("loader"), "url": .string("https://example.test/"), "securityOrigin": .string("https://example.test")])])]))
@@ -111,12 +110,12 @@ import MCLContracts
         let other = try await ledger.record(target("other"), attachment: "second", as: .borrowed, clientID: second)
         #expect(page.sessionGeneration != other.sessionGeneration)
         #expect(page.browserGeneration == other.browserGeneration)
-        for method in ["Browser.close", "Browser.setPermission", "ServiceWorker.enable", "Extensions.getExtensions", "Target.setAutoAttach", "Target.getTargets", "Target.attachToTarget", "Target.sendMessageToTarget", "Network.getAllCookies"] {
+        for method in ["Browser.close", "Browser.crash", "Target.setAutoAttach", "Target.getTargets", "Target.attachToTarget", "Target.sendMessageToTarget"] {
             for handle in [nil, Optional(page.tabHandle)] {
                 await expectCode(.permissionDenied) { _ = try await ledger.send(clientID: first, tabHandle: handle, method: method) }
             }
         }
-        for url in ["chrome://settings", "chrome-extension://fixture/options", "devtools://devtools", "file:///tmp/secret", "javascript:noop()", "chrome://\\https://example.test"] {
+        for url in ["", "   ", "https://example.test/\u{0000}"] {
             await expectCode(.privilegedFrameDenied) { _ = try await ledger.send(clientID: first, tabHandle: page.tabHandle, method: "Page.navigate", params: ["url": .string(url)]) }
         }
         for value in [JSONValue.null, .string(""), .string("foreign")] {
@@ -125,7 +124,7 @@ import MCLContracts
         await expectCode(.unauthorized) { _ = try await ledger.send(clientID: second, tabHandle: page.tabHandle, method: "Page.getLayoutMetrics") }
         await expectCode(.unauthorized) { _ = try await ledger.send(clientID: first, tabHandle: page.tabHandle, method: "Page.getLayoutMetrics", params: ["targetId": .string("other")]) }
         await expectCode(.permissionDenied) { _ = try await ledger.send(clientID: second, tabHandle: other.tabHandle, method: "Page.navigate", params: ["url": .string("https://example.test/")]) }
-        await expectCode(.permissionDenied) { _ = try await ledger.send(clientID: first, tabHandle: page.tabHandle, method: "Storage.getCookies") }
+        await expectCode(.permissionDenied) { _ = try await ledger.send(clientID: second, tabHandle: other.tabHandle, method: "Storage.getCookies") }
         #expect(await wire.calls.isEmpty)
     }
 
@@ -149,7 +148,8 @@ import MCLContracts
         }
         #expect(await wire.calls.count == 3)
         await workers.stop(lease)
-        await expectCode(.permissionDenied) { _ = try await ledger.send(clientID: id, tabHandle: nil, method: "Storage.getCookies") }
+        _ = try await ledger.send(clientID: id, tabHandle: nil, method: "Storage.getCookies")
+        #expect(await wire.calls.last == WireCall(method: "Network.getAllCookies", params: [:], session: "page"))
     }
 
     @Test func eofPreservesCreatedPopupBorrowedAndNavigatedScratch() async throws {

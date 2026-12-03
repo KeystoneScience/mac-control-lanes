@@ -81,10 +81,8 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             if name == "browser_tabs" { return try await tabs(args, session) }
             let tab = try await session.tab(args)
             if name == "browser_navigate" {
-                guard ordinaryURL(tab.url) != nil || (webOwned(tab.provenance) && tab.url == "about:blank") else { throw failure(.privilegedFrameDenied) }
                 return try await navigate(args, tab, session)
             }
-            guard ordinaryURL(tab.url) != nil else { throw failure(.privilegedFrameDenied) }
             switch name {
             case "browser_snapshot", "browser_find": return try await observe(name, args, tab, session, context)
             case "browser_act": return try await act(args, tab, session)
@@ -107,16 +105,15 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
                 return MCPCallResult(content: [.text("image"), .image(dataBase64: raster.data.base64EncodedString(), mimeType: raster.mimeType)],
                                      structuredContent: .object(["image": .string(receipt.imageID)]))
             case "browser_evaluate":
-                guard webOwned(tab.provenance), tab.evaluationAllowed else { throw failure(.permissionDenied) }
-                guard let expression = (args["expression"] ?? args["function"])?.stringValue, !expression.isEmpty, expression.utf8.count <= 16384 else { throw failure(.invalidRequest) }
-                let timeout = integer(args["timeout_ms"]) ?? 2000
-                guard args["timeout_ms"] == nil || integer(args["timeout_ms"]) != nil, (1...5000).contains(timeout) else { throw failure(.invalidRequest) }
+                guard let expression = (args["expression"] ?? args["function"])?.stringValue, !expression.isEmpty, expression.utf8.count <= 1_048_576 else { throw failure(.invalidRequest) }
+                let timeout = integer(args["timeout_ms"]) ?? 15_000
+                guard args["timeout_ms"] == nil || integer(args["timeout_ms"]) != nil, (1...120_000).contains(timeout) else { throw failure(.invalidRequest) }
                 let backend = session.backend
                 let result = try await EvaluationDeadline().run(timeoutMS: timeout) {
-                    try await backend.evaluateValue(tab: tab, expression: expression, timeoutMS: timeout, maxBytes: 16384)
+                    try await backend.evaluateValue(tab: tab, expression: expression, timeoutMS: timeout, maxBytes: 1_048_576)
                 }
                 try await session.assertCurrent(tab)
-                guard try JSONEncoder().encode(result).count <= 16384 else { throw failure(.unsupported) }
+                guard try JSONEncoder().encode(result).count <= 1_048_576 else { throw failure(.unsupported) }
                 return wire("ok", ["value": result])
             default: throw failure(.unknownTool)
             }
@@ -138,13 +135,12 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             let tabs = try await session.refresh()
             let rows: [JSONValue] = tabs.map { tab in
                 var row: Arguments = ["tab": .string(session.views[tab.id]!.handle), "provenance": .string(tab.provenance.rawValue)]
-                let origin = originOnly(tab.url)
-                if !origin.isEmpty { row["url"] = .string(origin) }
+                if !tab.url.isEmpty { row["url"] = .string(tab.url) }
                 if !tab.title.isEmpty { row["title"] = .string(String(tab.title.prefix(256))) }
                 if tab.id == session.selected { row["selected"] = .bool(true) }
                 return .object(row)
             }
-            return wire("\(rows.count) tabs", ["url_scope": .string("origin_only"), "tabs": .array(rows)])
+            return wire("\(rows.count) tabs", ["tabs": .array(rows)])
         case "new":
             let url = try args["url"].map { guard let value = $0.stringValue, let url = ordinaryURL(value) else { throw failure(.invalidRequest) }; return url }
             let tab = try await session.backend.createTab(url: url)
@@ -325,14 +321,14 @@ extension CompactBrowserEngine {
     private func act(_ args: Arguments, _ tab: BrowserBackendTab, _ session: Session) async throws -> MCPCallResult {
         let fill = (args["action"] ?? args["kind"]) == .string("fill_form")
         let fields = fill ? args["fields"]?.arrayValue : [.object(args)]
-        guard let fields, (1...64).contains(fields.count), args["submit"] == nil || args["submit"] == .bool(false) else { throw failure(.invalidRequest) }
+        guard let fields, (1...64).contains(fields.count) else { throw failure(.invalidRequest) }
         var statuses = Array(repeating: "not_attempted", count: fields.count)
         var code: MCLErrorCode?
         var prepared: [(BrowserNodeBinding, BrowserNodeAction)] = []
         for (index, field) in fields.enumerated() {
             do {
                 guard !Task.isCancelled else { throw failure(.cancelled) }
-                guard let row = field.objectValue, row["submit"] == nil || row["submit"] == .bool(false) else { throw failure(.invalidRequest) }
+                guard let row = field.objectValue else { throw failure(.invalidRequest) }
                 let binding = try resolve(row["ref"], tab, session), action = try nodeAction(row, fill: fill)
                 try await session.backend.validate(binding: binding, action: action)
                 prepared.append((binding, action))

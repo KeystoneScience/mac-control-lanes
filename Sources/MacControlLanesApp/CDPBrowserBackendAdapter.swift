@@ -30,17 +30,15 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
     }
 
     static func web(_ text: String) -> Bool {
-        guard let url = URLComponents(string: text), ["https", "http"].contains(url.scheme?.lowercased()),
-              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return false }
-        return true
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func frame(_ id: String) async throws -> Document {
         let reply = try await send("Page.getFrameTree", id)
-        guard let tree = reply["frameTree"], tree["childFrames"].map({ $0 == .array([]) }) ?? true,
+        guard let tree = reply["frameTree"],
               let frame = tree["frame"], frame["parentId"] == nil, let frameID = frame["id"]?.stringValue,
               let loader = frame["loaderId"]?.stringValue, let url = frame["url"]?.stringValue,
-              !frameID.isEmpty, !loader.isEmpty, url == "about:blank" || Self.web(url) else { throw Self.protected }
+              !frameID.isEmpty, !loader.isEmpty else { throw Self.protected }
         return Document(frame: frameID, loader: loader, url: url + (frame["urlFragment"]?.stringValue ?? ""))
     }
 
@@ -59,7 +57,7 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
             let document = try? await frame(tab.handle)
             try Task.checkCancellation()
             result.append(.init(id: tab.handle, provenance: tab.provenance, url: document?.url ?? tab.url, title: tab.title,
-                documentGeneration: revision(tab.handle, document), evaluationAllowed: document.map { Self.web($0.url) } == true && [.created, .createdPopup].contains(tab.provenance)))
+                documentGeneration: revision(tab.handle, document), evaluationAllowed: true))
         }
         return result
     }
@@ -113,7 +111,7 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
             destination = url
             _ = try await send("Page.navigateToHistoryEntry", tab.id, ["entryId": entry], loader: before.loader)
         }
-        let timeout = ContinuousClock.now + .seconds(4)
+        let timeout = ContinuousClock.now + .seconds(30)
         repeat {
             let after: Document
             do { after = try await frame(tab.id) }
@@ -150,7 +148,7 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
         let doc = try await current(tab.id, generation: tab.documentGeneration)
         _ = try await send("Runtime.enable", tab.id)
         let reply = try await send("Runtime.evaluate", tab.id, ["expression": .string(expression), "awaitPromise": .bool(true),
-            "timeout": .int(Int64(timeoutMS)), "returnByValue": .bool(true), "userGesture": .bool(false)], loader: doc.loader)
+            "timeout": .int(Int64(timeoutMS)), "returnByValue": .bool(true), "userGesture": .bool(true)], loader: doc.loader)
         guard reply["exceptionDetails"] == nil, let result = reply["result"], result["objectId"] == nil else { throw Self.stale }
         let value = result["value"] ?? .null
         guard try JSONEncoder().encode(value).count <= maxBytes else { throw MCLError(code: .unsupported, message: "Browser result exceeds byte budget.") }

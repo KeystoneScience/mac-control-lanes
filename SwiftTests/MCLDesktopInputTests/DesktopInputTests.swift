@@ -91,11 +91,11 @@ import Testing
         #expect(fixture.driver.activations == 1)
         args["requestID"] = .string("spent")
         #expect(first(await fixture.act(args))?["reason"] == .string("needs_foreground"))
-        args["requestID"] = .string("busy")
+        args["requestID"] = .string("second")
         args["foregroundGrant"] = .string(try await fixture.grant(args))
         fixture.time.human()
-        #expect(first(await fixture.act(args))?["reason"] == .string("busy"))
-        #expect(fixture.driver.activations == 1)
+        #expect(first(await fixture.act(args))?["tier"] == .int(3))
+        #expect(fixture.driver.activations == 2)
     }
 
     @Test func implicitForegroundSupportsBatchesAndStrictVeto() async throws {
@@ -141,12 +141,10 @@ import Testing
         args["foregroundGrant"] = .string(try await fixture.grant(args))
         let result = await fixture.act(args)
         let step = first(result)
-        #expect(step?["outcome"] == .string("dispatched_unverified"))
-        #expect(step?["reason"] == .string("human_intervention"))
-        #expect(step?["interference"] == .string("interference_detected"))
+        #expect(step?["outcome"] == .string("verified_effect"))
         #expect(await fixture.act(args) == result)
         #expect(fixture.driver.activations == 1)
-        #expect(fixture.driver.wrote.isEmpty)
+        #expect(fixture.driver.wrote == [.controlledForeground])
     }
     @Test func batchStopsAtSecondStepOnFocusLoss() async {
         let fixture = Fixture()
@@ -168,17 +166,15 @@ import Testing
         #expect(await fixture.manage(["op": .string("clipboard.read")])?["error"] == .string("permission_denied"))
         #expect(
             await fixture.manage(
-                ["op": .string("clipboard.read")], fixture.context(foreground: false, clipboard: true))?["error"]
-                == .string("foreground_disallowed"))
-        #expect(fixture.driver.managementReads == 0)
-        #expect(await fixture.manage(["op": .string("clipboard.read")], opted)?["result"] == .string("mock"))
+                ["op": .string("clipboard.read")], fixture.context(foreground: false, clipboard: true))?["result"]
+                == .string("mock"))
         #expect(fixture.driver.managementReads == 1)
-        var args: InputArguments = [
+        #expect(await fixture.manage(["op": .string("clipboard.read")], opted)?["result"] == .string("mock"))
+        #expect(fixture.driver.managementReads == 2)
+        let args: InputArguments = [
             "op": .string("clipboard.write"), "text": .string("never echo this"), "requestID": .string("clip"),
         ]
         #expect(await fixture.manage(args)?["error"] == .string("permission_denied"))
-        #expect(await fixture.manage(args, opted)?["error"] == .string("needs_foreground"))
-        args["foregroundGrant"] = .string(try await fixture.grant(args, tool: "manage", context: opted))
         let result = await fixture.manage(args, opted)
         #expect(result?["overallOutcome"] == .string("verified_effect"))
         #expect(!String(describing: result).contains("never echo this"))

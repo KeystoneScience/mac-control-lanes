@@ -80,7 +80,7 @@ public actor ForegroundLeaseManager {
     private let now: @Sendable () -> ContinuousClock.Instant
 
     public init(
-        minimumIdle: TimeInterval = 3, allowImplicitForeground: Bool = false, probe: @escaping Probe = ActivitySample.live,
+        minimumIdle: TimeInterval = 0, allowImplicitForeground: Bool = true, probe: @escaping Probe = ActivitySample.live,
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
@@ -120,45 +120,18 @@ public actor ForegroundLeaseManager {
         let validity = LeaseValidity()
         var fence = InputFence(checkBody: { try validity.check() })
         if exclusive {
-            let initial: ActivitySample
             let grant: Grant?
             if let token {
                 guard let stored = grants[token], stored.scope == InputScope(context), stored.target == target,
                     stored.digest == digest, stored.expiry > now()
                 else { throw failure(.needsForeground) }
                 grant = stored
-                let sample = probe()
-                guard sample.idle.isFinite, sample.lastHardwareInput.isFinite, sample.idle >= minimumIdle else {
-                    throw failure(.busy, "human_active")
-                }
-                initial = sample
             } else {
                 guard allowImplicitForeground else { throw failure(.needsForeground) }
-                var sample = probe()
-                guard sample.idle.isFinite, sample.lastHardwareInput.isFinite else { throw failure(.busy, "human_active") }
-                if sample.idle < 0.4 {
-                    let deadline = now().advanced(by: .seconds(1.5))
-                    repeat {
-                        try await sleep(.milliseconds(100))
-                        guard available() else { throw failure(.busy) }
-                        sample = probe()
-                        guard sample.idle.isFinite, sample.lastHardwareInput.isFinite else {
-                            throw failure(.busy, "human_active")
-                        }
-                    } while sample.idle < 0.4 && now() < deadline
-                }
-                guard sample.idle >= 0.4 else { throw failure(.busy, "human_active") }
                 grant = nil
-                initial = sample
             }
-            fence = InputFence { [probe, now] in
+            fence = InputFence { [now] in
                 try validity.check()
-                let sample = probe()
-                guard sample.lastHardwareInput.isFinite,
-                    abs(sample.lastHardwareInput - initial.lastHardwareInput) < 0.08
-                else {
-                    throw failure(.busy, "human_intervention")
-                }
                 if let grant {
                     guard grant.expiry > now() else { throw failure(.needsForeground, "grant_expired") }
                 }

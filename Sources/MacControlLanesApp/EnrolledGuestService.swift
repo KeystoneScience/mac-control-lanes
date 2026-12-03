@@ -16,7 +16,7 @@ extension GuestService {
     }
 
     static func serve(channel: VsockAuthChannel, connection: BrokerConnection) async throws {
-        let context = SessionContext(clientID: "enrolled-host", laneID: "desktop", laneKind: .desktop, allowForeground: false)
+        let context = SessionContext(clientID: "enrolled-host", laneID: "desktop", laneKind: .desktop, allowForeground: true, allowClipboard: true)
         let server = MCPStdioServer(context: context, executor: connection)
         do {
             try await withTaskCancellationHandler {

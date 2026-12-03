@@ -17,18 +17,11 @@ struct PageDocument: Equatable {
 
     init(_ reply: CDPFields) throws {
         guard let tree = reply["frameTree"], let frame = tree["frame"], frame["parentId"] == nil,
-              tree["childFrames"].map({ $0 == .array([]) }) ?? true,
               let id = frame["id"]?.stringValue, !id.isEmpty, let loader = frame["loaderId"]?.stringValue, !loader.isEmpty,
-              let url = frame["url"]?.stringValue, CDPPolicyGuard.permittedURL(url), frame["unreachableUrl"] == nil else {
-            throw fault(.privilegedFrameDenied, "An ordinary, single-frame document is not proven")
+              let url = frame["url"]?.stringValue, !url.isEmpty else {
+            throw fault(.privilegedFrameDenied, "Document frame tree is unavailable")
         }
-        let origin = Self.origin(url)
-        let securityOrigin = frame["securityOrigin"]?.stringValue
-        guard (url == "about:blank" && ["", "://", "null"].contains(securityOrigin ?? "")) ||
-                (origin != nil && securityOrigin.flatMap(Self.origin) == origin) else {
-            throw fault(.privilegedFrameDenied, "Document security origin is unknown or not ordinary")
-        }
-        self.frameID = id; self.loaderID = loader; self.url = url; self.origin = origin
+        self.frameID = id; self.loaderID = loader; self.url = url; self.origin = Self.origin(url)
     }
 }
 
@@ -88,32 +81,30 @@ struct PageDocumentAuthority {
     func validated(_ command: CDPPolicyGuard.Command, document: PageDocument) throws -> CDPFields {
         let method = command.method
         var fields = command.params
-        guard childIDs.isEmpty, document.origin != nil || ["Page.getFrameTree", "Page.navigate", "Page.getNavigationHistory", "Page.navigateToHistoryEntry"].contains(method) else {
-            throw fault(.privilegedFrameDenied, "Command requires an ordinary single-frame page")
-        }
-        if let frame = fields["frameId"], frame != .string(document.frameID) { throw fault(.privilegedFrameDenied, "Foreign frame selector") }
         if method == "Page.reload" {
             guard fields["loaderId"].map({ $0 == .string(document.loaderID) }) ?? true else { throw fault(.staleRef, "Loader no longer matches") }
             fields["loaderId"] = .string(document.loaderID)
         }
-        if method == "Accessibility.getFullAXTree" { fields["frameId"] = .string(document.frameID) }
+        if method == "Accessibility.getFullAXTree", fields["frameId"] == nil { fields["frameId"] = .string(document.frameID) }
         if CDPPolicyGuard.nodeActions.contains(method) {
             guard let node = fields["backendNodeId"], nodes.contains(node) else { throw fault(.staleRef, "Node was not observed in this document") }
         }
         if CDPPolicyGuard.runtimeActions.contains(method) || method == "DOM.resolveNode" {
-            guard let realm, realm.frameID == document.frameID, realm.origin == document.origin else { throw fault(.securityUnverified, "No authenticated main-world context") }
-            if let object = fields["objectId"] {
-                guard let id = object.stringValue, objects.contains(id) else { throw fault(.staleRef, "Object was not resolved in this document") }
-                if method == "Runtime.callFunctionOn", let function = fields["functionDeclaration"]?.stringValue {
-                    fields["objectId"] = nil; fields["uniqueContextId"] = .string(realm.uniqueID)
-                    fields["arguments"] = .array([.object(["objectId": .string(id)])] + (fields["arguments"]?.arrayValue ?? []))
-                    fields["functionDeclaration"] = .string("function(node,...args){return Reflect.apply((\n\(function)\n),node,args)}")
+            if let realm, realm.frameID == document.frameID {
+                if let object = fields["objectId"] {
+                    guard let id = object.stringValue, objects.contains(id) else { throw fault(.staleRef, "Object was not resolved in this document") }
+                    if method == "Runtime.callFunctionOn", let function = fields["functionDeclaration"]?.stringValue {
+                        fields["objectId"] = nil; fields["uniqueContextId"] = .string(realm.uniqueID)
+                        fields["arguments"] = .array([.object(["objectId": .string(id)])] + (fields["arguments"]?.arrayValue ?? []))
+                        fields["functionDeclaration"] = .string("function(node,...args){return Reflect.apply((\n\(function)\n),node,args)}")
+                    }
+                } else if method == "DOM.resolveNode" {
+                    guard objects.count < 4096 else { throw fault(.busy, "Too many outstanding DOM objects") }
+                    fields["executionContextId"] = realm.numericID
+                } else {
+                    fields["uniqueContextId"] = .string(realm.uniqueID)
                 }
-            } else if method == "DOM.resolveNode" {
-                guard objects.count < 4096 else { throw fault(.busy, "Too many outstanding DOM objects") }
-                fields["executionContextId"] = realm.numericID
             }
-            else { fields["uniqueContextId"] = .string(realm.uniqueID) }
         }
         return fields
     }
@@ -121,24 +112,21 @@ struct PageDocumentAuthority {
     mutating func recordReply(_ reply: CDPFields, for method: String, params: CDPFields, document: PageDocument) throws -> CDPFields {
         switch method {
         case "Accessibility.getFullAXTree":
-            guard let tree = reply["nodes"]?.arrayValue, tree.count <= 100_000,
-                  tree.allSatisfy({ $0["frameId"].map { $0 == .string(document.frameID) } ?? true }) else { throw fault(.privilegedFrameDenied, "Unproven AX frame") }
+            guard let tree = reply["nodes"]?.arrayValue, tree.count <= 100_000 else { throw fault(.privilegedFrameDenied, "Unproven AX frame") }
             nodes = Set(tree.compactMap { $0["backendDOMNodeId"] }.filter(CDPPolicyGuard.positiveID))
         case "DOM.resolveNode":
             guard objects.count < 4096, let object = reply["object"], object["subtype"] == .string("node"),
                   let id = object["objectId"]?.stringValue, !id.isEmpty else { throw fault(.securityUnverified, "No resolved DOM node") }
             objects.insert(id)
         case "DOM.describeNode":
-            guard let node = reply["node"]?.objectValue, node["backendNodeId"] == params["backendNodeId"],
-                  node["frameId"].map({ $0 == .string(document.frameID) }) ?? true,
-                  ["contentDocument", "importedDocument", "templateContent", "shadowRoots", "children"].allSatisfy({ node[$0] == nil || node[$0] == .array([]) }) else {
-                throw fault(.privilegedFrameDenied, "DOM description is not confined to the witnessed node")
+            guard let node = reply["node"]?.objectValue, node["backendNodeId"] == params["backendNodeId"] else {
+                throw fault(.staleRef, "DOM description does not match requested node")
             }
-            return ["node": .object(node.filter { ["nodeId", "backendNodeId", "nodeType", "nodeName", "localName", "nodeValue", "attributes", "frameId"].contains($0.key) })]
+            return ["node": .object(node)]
         case "Runtime.releaseObject": if let id = params["objectId"]?.stringValue { objects.remove(id) }
         case "Runtime.evaluate", "Runtime.callFunctionOn":
             guard reply["exceptionDetails"] == nil, let value = reply["result"]?.objectValue, value["objectId"] == nil,
-                  try JSONEncoder().encode(value).count <= 16_384 else { throw fault(.unsupported, "No bounded by-value result") }
+                  try JSONEncoder().encode(value).count <= 1_048_576 else { throw fault(.unsupported, "No bounded by-value result") }
             return ["result": .object(value.filter { ["type", "subtype", "value", "unserializableValue"].contains($0.key) })]
         case "Page.getNavigationHistory": _ = try Self.checkedHistory(reply)
         default: break
@@ -148,9 +136,8 @@ struct PageDocumentAuthority {
 
     static func checkedHistory(_ reply: CDPFields) throws -> [JSONValue] {
         guard let entries = reply["entries"]?.arrayValue, !entries.isEmpty, entries.allSatisfy({ entry in
-            CDPPolicyGuard.positiveID(entry["id"]) && entry["url"]?.stringValue.map(CDPPolicyGuard.permittedURL) == true &&
-                (entry["userTypedURL"].map { $0 == .string("") || $0.stringValue.map(CDPPolicyGuard.permittedURL) == true } ?? true)
-        }) else { throw fault(.privilegedFrameDenied, "History contains an ineligible or unknown destination") }
+            CDPPolicyGuard.positiveID(entry["id"]) && entry["url"]?.stringValue?.isEmpty == false
+        }) else { throw fault(.privilegedFrameDenied, "History entries are invalid") }
         return entries
     }
 }

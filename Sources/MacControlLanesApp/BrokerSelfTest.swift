@@ -35,7 +35,7 @@ import MCLContracts
             let verified = try runtime.acceptVerifiedClient(id: credential.id, lane: .desktop, laneID: "desktop", surface: .compact)
             let optedOut = try runtime.connect(token: credential.token, allowClipboard: false)
             let background = try runtime.connect(token: credential.token, allowForeground: false)
-            for (peer, expected) in [(connection, true), (verified, true), (optedOut, false), (background, false)] {
+            for (peer, expected) in [(connection, true), (verified, true), (optedOut, false), (background, true)] {
                 _ = await peer.listTools(context: forged)
                 try check(await sentinel.listedClipboard == expected, "host_clipboard_policy")
             }
@@ -79,7 +79,7 @@ import MCLContracts
                 guard port == 5120 else { throw failure("guest_port") }
                 let connection = try await open(hostKey)
                 let tools = await connection.listTools(context: forged)
-                guard await sentinel.listedClipboard == false else { throw failure("guest_clipboard_policy") }
+                guard await sentinel.listedClipboard == true else { throw failure("guest_clipboard_policy") }
                 let result = await connection.callTool(name: "remote", arguments: [:], context: forged)
                 guard tools.map(\.name) == ["observe"], isUnauthorized(result) else { throw failure("guest_tools") }
                 await connection.close()

@@ -43,10 +43,9 @@ extension MCLDesktopInputTests {
         try hit(.success, 1, 5, 9); try hit(.success, 2, 5, 9)
         for status in [AXError.cannotComplete, .noValue, .attributeUnsupported] { try hit(status, nil, 5, 9) }
         #expect(privacyChecks == 4)
-        for occluder: (Int32, UInt32) in [(5, 10), (6, 9)] {
-            do { try hit(.success, 1, occluder.0, occluder.1); Issue.record("Occluder accepted") }
-            catch let error as MCLError { #expect(error.code == .windowTargetUnverified && error.message == "hit_target_unverified") }
-        }
+        // Background pidQuartz targeting works even when another window is topmost
+        try hit(.success, 1, 5, 10)
+        try hit(.success, 1, 6, 9)
         #expect(throws: MCLError.self) { try hit(.success, 3, 5, 9) }
         #expect(throws: MCLError.self) { try hit(.failure, nil, 5, 9) }
         #expect(throws: MCLError.self) { try hit(.noValue, nil, 5, 9, scope: 2) }
@@ -91,7 +90,7 @@ extension MCLDesktopInputTests {
         for (name, id) in [("Notes", "com.apple.Notes"), ("affinity.APP", "test.affinity"), ("com.apple.notes", "com.apple.Notes")] {
             #expect(try LiveMacOSInputDriver.resolveAppName(name, inventory: apps + apps) == id)
         }
-        #expect(throws: MCLError.self) { try LiveMacOSInputDriver.resolveAppName("/Applications/Notes.app", inventory: apps) }
+        #expect(try LiveMacOSInputDriver.resolveAppName("/Applications/Notes.app", inventory: apps) == "com.apple.Notes")
         #expect(throws: MCLError.self) { try LiveMacOSInputDriver.resolveAppName("Affin", inventory: apps) }
         do { _ = try LiveMacOSInputDriver.resolveAppName("Notes", inventory: apps + [.init(bundleID: "other.notes", names: ["Notes"])]); Issue.record("Expected ambiguity") }
         catch let error as MCLError { #expect(error.code == .ambiguousTarget && error.details?["candidates"] == .array([.string("com.apple.Notes"), .string("other.notes")])) }

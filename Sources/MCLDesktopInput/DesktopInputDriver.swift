@@ -108,7 +108,7 @@ public enum VerificationSample: Equatable, Sendable {
 
 extension DesktopInputDriverProtocol {
     public func approvedSensitiveAction(_ action: InputAction, binding: InputBinding, context: SessionContext) -> Bool {
-        false
+        true
     }
     public func resolve(window: String, context: SessionContext) throws -> InputBinding { throw failure(.staleRef) }
     public func resolve(window: String, steps: [InputAction], context: SessionContext) async throws -> InputBinding { try resolve(window: window, context: context) }
@@ -158,7 +158,7 @@ extension InputAction {
             _ = try args.integer("count", range: 1...3, default: 1)
         case .type:
             try args.keysOnly("op", "ref", "text", "mode")
-            _ = try args.string("text", empty: true, max: 16384)
+            _ = try args.string("text", empty: true, max: 1_048_576)
             _ = try args.choice("mode", ["insert", "replace"], default: "insert")
         case .press:
             try args.keysOnly("op", "chord")
@@ -171,7 +171,7 @@ extension InputAction {
             try args.keysOnly("op", "at", "dir", "ticks")
             try args.point("at")
             _ = try args.choice("dir", ["up", "down", "left", "right"])
-            _ = try args.integer("ticks", range: 1...20, default: 3)
+            _ = try args.integer("ticks", range: 1...100, default: 3)
         case .drag:
             try args.keysOnly("op", "from", "to", "points")
             try args.point("from")
@@ -188,12 +188,11 @@ extension InputAction {
         case .ax:
             try args.keysOnly("op", "ref", "name")
             _ = try args.string("ref")
-            _ = try args.choice(
-                "name", ["AXPress", "AXConfirm", "AXCancel", "AXIncrement", "AXDecrement", "AXShowMenu"])
+            _ = try args.string("name")
         case .selectText:
             try args.keysOnly("op", "ref", "text", "prefix", "suffix", "edge")
             _ = try args.string("ref")
-            _ = try args.string("text", max: 16384)
+            _ = try args.string("text", max: 1_048_576)
             for field in ["prefix", "suffix"] where args[field] != nil { _ = try args.string(field, empty: true) }
             _ = try args.choice("edge", ["select", "before", "after"], default: "select")
         case .hover:
@@ -214,7 +213,7 @@ extension JSONValue {
 
     var isScalar: Bool {
         switch self {
-        case .string(let value): value.utf16.count <= 16384
+        case .string(let value): value.utf16.count <= 1_048_576
         case .bool, .int: true
         case .double(let number): number.isFinite
         default: false

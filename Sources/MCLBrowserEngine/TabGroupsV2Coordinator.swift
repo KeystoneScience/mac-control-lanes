@@ -103,7 +103,7 @@ public actor TabGroupsV2Coordinator {
     private func verifiedShare(_ share: Share, _ evidence: TabGroupEvidence) -> Bool {
         guard valid(evidence), groups[share.key] == share.group, owned[share.tab] == nil,
               let tab = one(evidence.tabs.filter { $0.id == share.tab }), tab.groupCapable, tab.groupID == share.group,
-              tab.windowID == share.key.windowID, tab.url == share.url, ordinaryURL(tab.url) != nil,
+              tab.windowID == share.key.windowID, tab.url == share.url, !tab.url.isEmpty,
               one(evidence.tabs.filter { $0.url == share.url })?.id == share.tab,
               let match = one(evidence.targets.filter { $0.url == tab.url }), match.id == share.target,
               match.windowID == tab.windowID, match.owner == nil else { return false }
@@ -157,7 +157,7 @@ public actor TabGroupsV2Coordinator {
                   !groups.contains(where: { $0.key != intent.key && $0.value == groupID }),
                   let tab = one(evidence.tabs.filter { $0.id == tabID }), tab.groupCapable, tab.groupID == groupID, tab.windowID == window,
                   let target = one(evidence.targets.filter { $0.id == intent.target }), target.owner == alias, target.windowID == window,
-                  target.url == tab.url, ordinaryURL(target.url) != nil else { owned.removeValue(forKey: intent.tab); return .none }
+                  target.url == tab.url, !target.url.isEmpty else { owned.removeValue(forKey: intent.tab); return .none }
             groups[intent.key] = groupID; confirmed.insert(intent.tab)
         case "nack":
             if let op = message["opId"]?.stringValue, let intent = intents.removeValue(forKey: op) { owned.removeValue(forKey: intent.tab) }
@@ -193,7 +193,7 @@ public actor TabGroupsV2Coordinator {
               let parentTarget = one(evidence.targets.filter { $0.id == opener }), parentTarget.owner == sessionAlias, parentTarget.windowID == proof.key.windowID,
               let parent = one(evidence.tabs.filter { $0.id == proof.tab }), parent.windowID == proof.key.windowID, parent.groupID == groups[proof.key],
               parentTarget.url == parent.url, parent.groupCapable,
-              (0...5).contains(clock().timeIntervalSince(target.born)), ordinaryURL(target.url) != nil else { return .none }
+              (0...5).contains(clock().timeIntervalSince(target.born)), !target.url.isEmpty else { return .none }
         func compatible(_ tab: TabGroupEvidence.Tab, _ page: TabGroupEvidence.Target) -> Bool {
             tab.opener == proof.tab && page.opener == opener && tab.windowID == page.windowID && abs(tab.born.timeIntervalSince(page.born)) <= 2
         }

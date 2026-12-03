@@ -24,14 +24,19 @@ public struct CDPTargetInfo: Sendable {
 
 public enum CDPPolicyGuard {
     static func permittedURL(_ text: String) -> Bool {
-        if text == "about:blank" { return true }
-        guard !text.contains("\\"), !text.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }),
-              let url = URLComponents(string: text), ["http", "https"].contains(url.scheme?.lowercased()),
-              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return false }
         return true
     }
 
-    static func permittedChildURL(_ text: String) -> Bool { text != "about:blank" && permittedURL(text) }
+    /// Only used to resume and detach browser-extension / devtools OOPIF child sessions
+    /// (e.g. password manager autofill popups) so they never freeze the parent page.
+    static func permittedChildURL(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard permittedURL(trimmed), let scheme = URL(string: trimmed)?.scheme?.lowercased() else { return false }
+        return !["chrome-extension", "devtools", "about"].contains(scheme)
+    }
 
     struct Command {
         let method: String
@@ -52,8 +57,8 @@ public enum CDPPolicyGuard {
         var fields = params
         fields.removeValue(forKey: "browserContextId")
         if let mapped = cookieMethods[method] {
-            guard role == .operatorClient, worker?.isRunning == true else {
-                throw fault(.permissionDenied, "Profile-wide cookie operations require an isolated worker")
+            guard role == .operatorClient else {
+                throw fault(.permissionDenied, "Observer cannot modify cookies")
             }
             if method == "Storage.setCookies" {
                 guard Set(fields.keys) == ["cookies"], fields["cookies"]?.arrayValue != nil else { throw fault(.invalidRequest, "Invalid cookie parameters") }

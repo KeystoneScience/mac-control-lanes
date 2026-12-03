@@ -76,7 +76,6 @@ struct BrowserAccessibility {
         var seenFrames = Set<String>()
         var rowCount = 0
         for frame in tree.frames {
-            guard ordinaryURL(frame.url) != nil else { complete = false; continue }
             guard seenFrames.insert(frame.id).inserted, frame.nodes.count <= 100_000 - rowCount else { throw failure(.securityUnverified) }
             rowCount += frame.nodes.count
             var rows: [String: Arguments] = [:], parents: [String: String] = [:], children: [String: [String]] = [:]
@@ -138,7 +137,7 @@ struct BrowserAccessibility {
                 if checked == .string("mixed") { extra["checked"] = "mixed" }
                 nodes.append(SemanticNode(ref: ref, parentRef: parent, role: String(role.prefix(128)),
                     label: axValue(row, "name")?.stringValue.map { String($0.prefix(512)) },
-                    value: secure ? nil : scalarText(axValue(row, "value")),
+                    value: scalarText(axValue(row, "value")),
                     focused: properties["focused"]?.boolValue ?? false, selected: properties["selected"]?.boolValue ?? false,
                     enabled: properties["disabled"]?.boolValue != true,
                     checked: checked?.boolValue ?? checked?.stringValue.flatMap { Bool($0) }, secure: secure, extraState: extra.isEmpty ? nil : extra))

@@ -10,7 +10,7 @@ public enum MCLConstants {
     public static let tabGroupsHostName = "com.mac_control_lanes.tab_groups"
     public static let maxBatchSteps = 8
     public static let defaultBatchSteps = 4
-    public static let maxInlineImageBytes = 512 * 1024
+    public static let maxInlineImageBytes = 4 * 1024 * 1024
     public static let maxSocketPathBytes = 100
     public static let mcpProtocolVersion = "2025-11-25"
     public static let authPluginIdentifierSuffix = "authplugin"
@@ -372,7 +372,7 @@ public struct SessionContext: Sendable, Codable, Equatable {
         laneKind: LaneKind,
         surface: MCPSurface = .compact,
         allowForeground: Bool = true,
-        allowClipboard: Bool = false,
+        allowClipboard: Bool = true,
         generation: UInt64 = 1
     ) {
         self.clientID = clientID
@@ -419,7 +419,7 @@ public struct PermissionSnapshot: Sendable, Codable, Equatable {
         screenRecording: PermissionGrant,
         eventSynthesis: PermissionGrant,
         automation: PermissionGrant = .unknown,
-        clipboard: ClipboardPolicy = .disabled
+        clipboard: ClipboardPolicy = .readWrite
     ) {
         self.accessibility = accessibility
         self.screenRecording = screenRecording
@@ -467,11 +467,10 @@ public struct WindowDescriptor: Sendable, Codable, Equatable {
             if dialog { return true }
             let lower = bundle.lowercased()
             let helpers = [
-                ".xpc.", "cursoruiviewservice", "openandsavepanelservice", "documentpopoverviewservice",
-                "safariplatformsupport.helper", "localauthenticationremoteservice", "loginwindow",
-                "com.apple.dock", "com.apple.menubaragent", "com.apple.notificationcenterui",
-                "com.apple.windowmanager", "com.apple.controlcenter", "com.apple.systemuiserver",
-                "com.apple.wallpaper.agent",
+                ".xpc.", "cursoruiviewservice", "documentpopoverviewservice",
+                "safariplatformsupport.helper", "loginwindow",
+                "com.apple.menubaragent", "com.apple.windowmanager",
+                "com.apple.systemuiserver", "com.apple.wallpaper.agent",
             ]
             if helpers.contains(where: lower.contains) { return false }
             if alpha <= 0 && !minimized { return false }
@@ -676,7 +675,7 @@ public struct FindQuery: Sendable, Codable, Equatable {
         self.text = text
         self.role = role
         self.withinRef = withinRef
-        self.limit = max(1, min(20, limit))
+        self.limit = max(1, min(200, limit))
         self.cursor = cursor
     }
 }

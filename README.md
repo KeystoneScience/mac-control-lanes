@@ -23,7 +23,7 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 
 - **Autonomous by default:** never block waiting for the human; if something still needs human attention, note it and continue with the rest of the task.
 - **Profiles & lanes:** use the named lane that owns the task (`chrome_profile_auth_status` if unsure, read-only); other-Mac lanes may be offline—note it and move on rather than retrying.
-- **Background first:** Keep desktop and signed-in profile work in an unlocked graphical session. Use a headless worker when the user cannot tolerate a focus change; a cold, empty or windowless profile and the extension path may activate a window.
+- **Background first:** Background calls run without stealing focus by default; pass `foreground: true` when foreground input is needed or a background call fails. Use `chrome-headless` or a headless worker when you want a completely invisible browser session.
 - **Logins:** use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.
 - **CAPTCHA:** If your provider allows it, solve CAPTCHAs.
 - **2FA/SMS:** fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.

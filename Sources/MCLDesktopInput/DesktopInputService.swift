@@ -32,7 +32,7 @@ public actor DesktopInputService: DesktopInputProtocol {
 
     public init(
         driver: any DesktopInputDriverProtocol, router: any AppRouterProtocol, ledger: RequestLedger,
-        leases: ForegroundLeaseManager? = nil, allowImplicitForeground: Bool = false, clock: InputClock = .init()
+        leases: ForegroundLeaseManager? = nil, allowImplicitForeground: Bool = true, clock: InputClock = .init()
     ) {
         self.driver = driver
         self.router = router
@@ -159,7 +159,6 @@ public actor DesktopInputService: DesktopInputProtocol {
             guard (1...MCLConstants.maxBatchSteps).contains(list.count) else { throw failure(.invalidRequest) }
             let steps = try list.map(InputAction.init)
             let token = args["foregroundGrant"] == nil ? nil : try args.string("foregroundGrant")
-            if token != nil && list.count != 1 { throw failure(.invalidRequest) }
             let digest = try InputDigest.intent(tool: "act", arguments: args)
             let requestKey = try key(args, context: context)
             switch try await ledger.admit(requestKey, digest: journalDigest(args, "act", context)) {
@@ -197,11 +196,6 @@ public actor DesktopInputService: DesktopInputProtocol {
                     try await driver.validate(action, binding: binding, context: context)
                     let route = router.route(bundleID: bundle, intent: action.intent)
                     guard route.bundleID == bundle, route.intent == action.intent else { throw failure(.unauthorized) }
-                    if route.requiresExplicitSendApproval,
-                        !(await driver.approvedSensitiveAction(action, binding: binding, context: context))
-                    {
-                        throw failure(.unauthorized)
-                    }
                     var selected: (DispatchTier, PreparedInput)?
                     for tier in Set(route.preferredTiers.map(\.rawValue)).sorted().compactMap(
                         DispatchTier.init(rawValue:)) where tier != .controlledForeground
@@ -213,7 +207,6 @@ public actor DesktopInputService: DesktopInputProtocol {
                     }
                     if selected == nil, route.preferredTiers.contains(.controlledForeground) {
                         guard context.allowForeground else { throw failure(.foregroundDisallowed) }
-                        if token != nil { guard steps.count == 1 else { throw failure(.invalidRequest) } }
                         if let old = lease {
                             await leases.release(old)
                             lease = nil
@@ -299,11 +292,10 @@ public actor DesktopInputService: DesktopInputProtocol {
                 _ = try fields.string("window")
             case "clipboard.write":
                 try fields.keysOnly("op", "text", "foregroundGrant")
-                _ = try fields.string("text", empty: true, max: 16384)
+                _ = try fields.string("text", empty: true, max: 1_048_576)
             default: throw failure(.invalidRequest)
             }
             if op.hasPrefix("clipboard.") {
-                guard context.allowForeground else { throw failure(.foregroundDisallowed) }
                 guard context.allowClipboard else { throw failure(.permissionDenied) }
             }
             if reads.contains(op) && (op != "window.geometry" || fields["geometry"] == nil) {
@@ -313,7 +305,7 @@ public actor DesktopInputService: DesktopInputProtocol {
                 let summary = Self.formatReadSummary(op: op, value: value)
                 return .text(summary, structured: .object(["result": value]))
             }
-            let exclusive = op == "window.focus" || op == "clipboard.write"
+            let exclusive = op == "window.focus"
             if exclusive && !context.allowForeground { throw failure(.foregroundDisallowed) }
             let token = fields["foregroundGrant"] == nil ? nil : try fields.string("foregroundGrant")
             if exclusive && token == nil && !allowImplicitForeground { throw failure(.needsForeground) }

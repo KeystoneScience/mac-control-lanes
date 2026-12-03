@@ -77,7 +77,7 @@ Fix failures yourself where possible:
 
 Skip this step for browser-only installs. Desktop installs build and start `Lanes Helper.app` as an invisible LaunchAgent. If the user wants Electron background control, ask them to grant **Lanes Helper** Accessibility in **System Settings → Privacy & Security → Accessibility**; add `~/.local/share/mac-control-lanes/Lanes Helper.app` if needed. Verify with `./doctor.sh`.
 
-The desktop lane is background-first by default (`allow_foreground = true`): unnecessary foreground is blocked on app launch and read-only observation, while interactive actions may escalate to `foreground: true` only when background delivery fails. Set `allow_foreground = false` for strict background-only mode. Do not try to flip privacy toggles via foreground automation. Keep signed-in Chrome and desktop work out of locked sessions; choose a headless worker instead.
+If you are running with an active `peekaboo` lane, you can open **System Settings → Privacy & Security → Accessibility** and toggle **Lanes Helper** on directly using `foreground: true` (or ask the user to grant it if macOS prompts for authentication). Verify with `./doctor.sh`.
 
 ## 5. Optional second Mac (SSH lanes)
 

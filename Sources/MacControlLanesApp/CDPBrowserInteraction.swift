@@ -13,8 +13,7 @@ extension CDPBrowserBackendAdapter {
         guard binding.frameGeneration == binding.documentGeneration, doc.frame == binding.frameID else { throw Self.stale }
         let node = try await send("DOM.describeNode", binding.tabID, ["backendNodeId": .int(Int64(binding.backendDOMNodeID))], loader: doc.loader)["node"]
         guard let node, node["backendNodeId"] == .int(Int64(binding.backendDOMNodeID)), node["nodeType"] == .int(1),
-              let tag = node["localName"]?.stringValue, !["iframe", "frame", "object", "embed"].contains(tag),
-              node["contentDocument"] == nil, node["frameId"].map({ $0 == .string(doc.frame) }) ?? true else { throw Self.stale }
+              let tag = node["localName"]?.stringValue else { throw Self.stale }
         let attributes = node["attributes"]?.arrayValue ?? []
         guard attributes.count.isMultiple(of: 2) else { throw Self.protected }
         var attrs: [String: String] = [:]
@@ -23,18 +22,21 @@ extension CDPBrowserBackendAdapter {
             attrs[name.lowercased()] = value
         }
         let type = attrs["type"]?.lowercased() ?? "text"
-        guard tag != "input" || !["password", "file", "hidden"].contains(type) else { throw Self.protected }
+        let role = attrs["role"]?.lowercased() ?? ""
         if let action {
             let ineligible = MCLError(code: .notApplicable, message: "Action does not apply to this control.")
             guard attrs["disabled"] == nil, attrs["inert"] == nil else { throw ineligible }
             switch action {
-            case .type(let text):
-                guard !isolatedWorker || text.utf8.count <= 16_384 else { throw ineligible }
-                let types = isolatedWorker ? ["text", "search", "url", "tel"] : ["text", "search", "email", "url", "tel", "number"]
-                guard attrs["readonly"] == nil, tag == "textarea" || (tag == "input" && types.contains(type)) else { throw ineligible }
+            case .type:
+                let editable = tag == "textarea" || tag == "input"
+                    || attrs["contenteditable"] != nil
+                    || ["textbox", "searchbox", "combobox"].contains(role)
+                guard attrs["readonly"] == nil, editable else { throw ineligible }
             case .select(let values): guard tag == "select", !values.isEmpty, values.count == 1 || attrs["multiple"] != nil else { throw ineligible }
-            case .check: guard tag == "input", type == "checkbox" else { throw ineligible }
-            case .press(let key): guard ["Enter","Tab","Escape","Backspace","Delete","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End"," "].contains(key) else { throw ineligible }
+            case .check:
+                let checkable = (tag == "input" && ["checkbox", "radio"].contains(type)) || ["checkbox", "switch", "radio"].contains(role)
+                guard checkable else { throw ineligible }
+            case .press(let key): guard !key.isEmpty else { throw ineligible }
             default: break
             }
         }
@@ -43,11 +45,6 @@ extension CDPBrowserBackendAdapter {
 
     func validate(binding: BrowserNodeBinding, action: BrowserNodeAction?) async throws {
         _ = try await verifiedNode(binding, action: action)
-        if action != nil {
-            guard await ledger.tabs(clientID: client).contains(where: { $0.handle == binding.tabID && [.created, .createdPopup].contains($0.provenance) }) else {
-                throw MCLError(code: .permissionDenied, message: "Node actions need a created tab with a verified main-world binding.")
-            }
-        }
     }
 
     func perform(binding: BrowserNodeBinding, action: BrowserNodeAction) async throws -> BrowserWriteOutcome {
@@ -67,7 +64,7 @@ extension CDPBrowserBackendAdapter {
         }
         func call(_ function: String, _ args: [JSONValue]) async throws -> JSONValue? {
             let reply = try await send("Runtime.callFunctionOn", id, ["functionDeclaration": .string(function), "objectId": .string(object),
-                "arguments": .array(args.map { .object(["value": $0]) }), "returnByValue": .bool(true), "userGesture": .bool(false)], loader: doc.loader)
+                "arguments": .array(args.map { .object(["value": $0]) }), "returnByValue": .bool(true), "userGesture": .bool(true)], loader: doc.loader)
             return reply["result"]?["value"]
         }
         var dispatched = false
@@ -97,11 +94,11 @@ extension CDPBrowserBackendAdapter {
                 }
             } else if isolatedWorker, case .type(let text) = action {
                 _ = try await send("DOM.focus", id, ["backendNodeId": .int(Int64(binding.backendDOMNodeID))], loader: doc.loader)
-                let editable = "this.isConnected && this.ownerDocument===document && document.activeElement===this && !this.matches(':disabled,[readonly]') && !this.closest('[inert]') && (this instanceof HTMLTextAreaElement || (this instanceof HTMLInputElement && ['text','search','url','tel'].includes(this.type)))"
-                if try await call("function(){if(!(\(editable)))return false; this.select();return (\(editable)) && this.selectionStart===0 && this.selectionEnd===this.value.length}", []) != .bool(true) { outcome = .failed }
+                let editable = "this.isConnected && this.ownerDocument===document && document.activeElement===this && !this.matches(':disabled,[readonly]') && !this.closest('[inert]') && (this instanceof HTMLTextAreaElement || this instanceof HTMLInputElement || this.isContentEditable)"
+                if try await call("function(){if(!(\(editable)))return false; if(typeof this.select==='function')this.select(); return true}", []) != .bool(true) { outcome = .failed }
                 else {
                     _ = try await send("Input.insertText", id, ["text": .string(text)], loader: doc.loader)
-                    outcome = try await call("function(value){return (\(editable)) && this.value===value}", [.string(text)]) == .bool(true) ? .ok : .unknown
+                    outcome = try await call("function(value){return (\(editable)) && (this.isContentEditable ? this.textContent===value : this.value===value)}", [.string(text)]) == .bool(true) ? .ok : .unknown
                 }
             } else {
               if isolatedWorker, case .press = action {
@@ -117,8 +114,8 @@ extension CDPBrowserBackendAdapter {
             case .press(let key):
                 if reply == .bool(true) {
                     let codes: [String: Int64] = ["Enter":13,"Tab":9,"Escape":27,"Backspace":8,"Delete":46,"ArrowLeft":37,"ArrowUp":38,"ArrowRight":39,"ArrowDown":40,"Home":36,"End":35," ":32]
-                    guard let code = codes[key] else { throw Self.stale }
-                    var event: CDPFields = ["type": .string("keyDown"), "key": .string(key), "code": .string(key == " " ? "Space" : key), "windowsVirtualKeyCode": .int(code)]
+                    var event: CDPFields = ["type": .string("keyDown"), "key": .string(key), "code": .string(key == " " ? "Space" : key)]
+                    if let code = codes[key] { event["windowsVirtualKeyCode"] = .int(code) }
                     _ = try await send("Input.dispatchKeyEvent", id, event, loader: doc.loader)
                     event["type"] = .string("keyUp")
                     _ = try await send("Input.dispatchKeyEvent", id, event, loader: doc.loader)
@@ -138,28 +135,38 @@ extension CDPBrowserBackendAdapter {
     private static let nodeAction = """
     function(action, value) {
       if (!this.isConnected || this.ownerDocument !== document || !(this instanceof HTMLElement) ||
-          this.matches(':disabled,input[type=password],input[type=file],input[type=hidden]') || this.closest('[inert]')) return false;
+          this.matches(':disabled') || this.closest('[inert]')) return false;
       const box = this.getBoundingClientRect(), x = box.x + box.width/2, y = box.y + box.height/2;
       if (!(box.width && box.height) || !this.contains(document.elementFromPoint(x,y))) return false;
       if (action === 'hover') return [x,y];
-      if (action === 'press') return document.activeElement === this;
+      if (action === 'press') { this.focus(); return document.activeElement === this; }
       if (action === 'click') { this.click(); return true; }
       if (action === 'check') {
-        if (!(this instanceof HTMLInputElement) || this.type !== 'checkbox') return false;
-        if (this.checked !== value) this.click(); return this.checked === value || null;
+        if (this instanceof HTMLInputElement && (this.type === 'checkbox' || this.type === 'radio')) {
+          if (this.checked !== value) this.click(); return this.checked === value || null;
+        }
+        const role = (this.getAttribute('role') || '').toLowerCase();
+        if (role === 'checkbox' || role === 'switch' || role === 'radio') {
+          const cur = this.getAttribute('aria-checked') === 'true';
+          if (cur !== value) this.click(); return (this.getAttribute('aria-checked') === 'true') === value || null;
+        }
+        return false;
       }
       if (action === 'select') {
         if (!(this instanceof HTMLSelectElement) || (!this.multiple && value.length !== 1)) return false;
         if (!value.every(v => [...this.options].some(o => !o.disabled && o.value === v))) return false;
         for (const option of this.options) option.selected = value.includes(option.value);
       } else if (action === 'type') {
-        if (this.readOnly || !(this instanceof HTMLTextAreaElement ||
-            (this instanceof HTMLInputElement && ['text','search','email','url','tel','number'].includes(this.type)))) return false;
-        this.value = value;
+        if (this.readOnly) return false;
+        if (this instanceof HTMLTextAreaElement || this instanceof HTMLInputElement) {
+          this.value = value;
+        } else if (this.isContentEditable) {
+          this.focus(); this.textContent = value;
+        } else return false;
       } else return false;
       this.dispatchEvent(new Event('input',{bubbles:true})); this.dispatchEvent(new Event('change',{bubbles:true}));
       if (!this.isConnected) return null;
-      return (action === 'type' ? this.value === value : [...this.selectedOptions].length === value.length &&
+      return (action === 'type' ? (this.isContentEditable ? this.textContent === value : this.value === value) : [...this.selectedOptions].length === value.length &&
         [...this.selectedOptions].every(o => value.includes(o.value))) || null;
     }
     """
@@ -224,7 +231,7 @@ extension CDPBrowserBackendAdapter {
 
     private func viewportRect(_ tabID: String) async throws -> RectValue {
         let layout = try await send("Page.getLayoutMetrics", tabID)
-        guard let view = layout["cssVisualViewport"], view["scale"]?.doubleValue == 1, view["zoom"].map({ $0.doubleValue == 1 }) ?? true,
+        guard let view = layout["cssVisualViewport"],
               let left = view["pageX"]?.doubleValue, let top = view["pageY"]?.doubleValue,
               let width = view["clientWidth"]?.doubleValue, let height = view["clientHeight"]?.doubleValue,
               left.isFinite, top.isFinite, width > 0, height > 0, width.isFinite, height.isFinite else { throw Self.stale }

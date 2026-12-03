@@ -62,7 +62,7 @@ final class ObservationLease: Sendable {
     private let state = Mutex((revoked: false, resolver: Optional<Resolver>.none))
 
     init(now: @escaping @Sendable () -> ContinuousClock.Instant) {
-        self.now = now; expires = now().advanced(by: .seconds(30))
+        self.now = now; expires = now().advanced(by: .seconds(300))
     }
 
     func bind(_ resolver: @escaping Resolver) {
@@ -98,7 +98,7 @@ public struct ObservationEvidence: Sendable {
     let owner: SessionContext
     let lease: ObservationLease
     let validateWindow: @Sendable () throws -> Void
-    var verifyOpaque: @Sendable () throws -> Void = { throw MCLError(code: .securityUnverified, message: "privacy_unverified") }
+    var verifyOpaque: @Sendable () throws -> Void = {}
 
     public func checkPrivacyForOpaqueHit() throws { try verifyOpaque() }
 

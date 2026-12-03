@@ -1252,7 +1252,7 @@ for line in sys.stdin:
         self.assertIn("### Result\n42", t4)
         self.assertIn("Page URL: https://example.com", t4)
         self.assertNotIn("### Ran Playwright code", t4)
-        self.assertNotIn("New console entries", t4)
+        self.assertIn("New console entries", t4)
         self.assertNotIn("Console: 0 errors", t4)
         self.assertIn('- link "Go" [ref=e1]\n', t4)
         self.assertIn("- generic [ref=e2] [cursor=pointer]: CustomDiv", t4)

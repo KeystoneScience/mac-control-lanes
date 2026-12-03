@@ -192,7 +192,7 @@ public actor ChromeConsentCoordinator {
         var waiters: [UUID: Waiter] = [:]
     }
     private var flights: [DirectoryIdentity: Flight] = [:]
-    private var denied: [DirectoryIdentity: URL] = [:]
+    private var denied: [DirectoryIdentity: (url: URL, until: Date)] = [:]
     private var ready: [DirectoryIdentity: (ChromeEndpoint, Transport)] = [:]
     private let connect: Connector
     private let sleep: CDPSleep
@@ -206,7 +206,9 @@ public actor ChromeConsentCoordinator {
         try Task.checkCancellation()
         let root = endpoint.identity
         try verify(endpoint)
-        guard denied[root] != endpoint.webSocketURL else { throw fault(.permissionDenied, "Chrome previously declined this connection") }
+        if let record = denied[root], record.url == endpoint.webSocketURL, Date() < record.until {
+            throw fault(.permissionDenied, "Chrome previously declined this connection")
+        }
         denied[root] = nil
         if let current = ready[root] {
             if current.0 == endpoint { return current.1 }
@@ -263,7 +265,7 @@ public actor ChromeConsentCoordinator {
         flight.expiry.cancel()
         switch result {
         case .success(let transport): ready[root] = (flight.endpoint, transport)
-        case .failure(let error) where (error as? MCLError)?.code == .permissionDenied: denied[root] = flight.endpoint.webSocketURL
+        case .failure(let error) where (error as? MCLError)?.code == .permissionDenied: denied[root] = (flight.endpoint.webSocketURL, Date().addingTimeInterval(15))
         default: break
         }
         for waiter in flight.waiters.values { waiter.timer.cancel(); waiter.continuation.resume(with: result) }
@@ -274,7 +276,7 @@ public actor ChromeConsentCoordinator {
         active.attempt.cancel(); _ = settle(root, active.nonce, .failure(error))
     }
     public func resetRefusalAfterUserConsent(for endpoint: ChromeEndpoint) {
-        if denied[endpoint.identity] == endpoint.webSocketURL, (try? verify(endpoint)) != nil { denied[endpoint.identity] = nil }
+        if denied[endpoint.identity]?.url == endpoint.webSocketURL, (try? verify(endpoint)) != nil { denied[endpoint.identity] = nil }
     }
     private func verify(_ endpoint: ChromeEndpoint) throws {
         guard try ChromeEndpoint(directory: TrustedDirectory(endpoint.root)) == endpoint else { throw fault(.staleRef, "Chrome endpoint has been replaced") }

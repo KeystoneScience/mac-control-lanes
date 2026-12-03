@@ -99,7 +99,7 @@ final class EventRecorder: Sendable {
                 RecordedCommand(method: "Page.getLayoutMetrics", parameters: [:], session: "parent-session"),
             ], "Incorrect resume/detach order or wrong target: \(commands)")
         case "service-worker":
-            for method in ["ServiceWorker.enable", "ServiceWorker.stopAllWorkers"] {
+            for method in ["Browser.close", "Target.attachToTarget"] {
                 try await expect(.permissionDenied) {
                     _ = try await ledger.send(clientID: owner, tabHandle: key.tabHandle, method: method)
                 }

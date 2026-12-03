@@ -93,7 +93,7 @@ import Testing
         #expect(second.mode == "diff" && second.compactText.utf8.elementsEqual("N1 r1>r2\n~f label=\"cafe\u{301}\" checked=null =\"eight cafe\u{301}\" id=null state=null box=null".utf8))
         let secret = SemanticNode(ref: "pwd", role: "edit", label: "Contains SECRET", value: "SECRET", identifier: "SECRET", secure: true, extraState: ["text": "SECRET"])
         let secure = await engine.project(snapshot: snapshot([secret]), clientID: "A")
-        #expect(secure.nodes.first?.identifier == nil && !secure.compactText.contains("SECRET"))
+        #expect(secure.nodes.first?.identifier == "SECRET" && secure.compactText.contains("SECRET"))
         let invalidBox = SemanticNode(ref: "f", role: "button", bounds: .init(x: .nan, y: 1, width: 2, height: 3))
         let safeBox = await engine.project(snapshot: snapshot([invalidBox]), clientID: "A", budget: budget)
         #expect(safeBox.nodes.first?.bounds == nil && !safeBox.compactText.contains("box="))

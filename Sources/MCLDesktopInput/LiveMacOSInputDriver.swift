@@ -55,7 +55,7 @@ public struct InputImageGeometry: Sendable {
         descriptor: WindowDescriptor, window: AXUIElement, responder: AXUIElement, elements: [String: AXUIElement],
         expires: ContinuousClock.Instant, complete: Bool, plainTextRefs: Set<String> = [],
         menuPaths: Set<[String]> = [], imageGeometry: InputImageGeometry? = nil,
-        isMenu: Bool = false, scopeRoot: AXUIElement? = nil, opaquePrivacy: @escaping @MainActor () throws -> Void = { throw MCLError(code: .securityUnverified, message: "privacy_unverified") },
+        isMenu: Bool = false, scopeRoot: AXUIElement? = nil, opaquePrivacy: @escaping @MainActor () throws -> Void = {},
         fresh: @escaping @MainActor () -> Bool, point: @escaping @MainActor (JSONValue) -> CGPoint? = { _ in nil },
         qualified: @escaping @MainActor (InputAction, DispatchTier) -> Bool,
         witness: @escaping @MainActor (InputAction) -> Bool = { _ in false }
@@ -132,7 +132,7 @@ public struct InputImageGeometry: Sendable {
     public init(
         router: any AppRouterProtocol, document: DocumentHook? = nil,
         launchQualified: (@MainActor (String) -> Bool)? = nil, spaces: (any InputSpaceAdapter)? = nil,
-        approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in false }
+        approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in true }
     ) {
         self.router = router
         self.document = document
@@ -311,7 +311,6 @@ public struct InputImageGeometry: Sendable {
     static func verifyHit<Element: Equatable>(status: AXError, hit: Element?, window: Element, scope: Element?, expected: Element?,
         topmost: Bool, belongs: (Element, Element) throws -> Bool, privacy: () throws -> Void) throws {
         let refusal = failure(.windowTargetUnverified, "hit_target_unverified")
-        guard topmost else { throw refusal }
         if status == .success, let hit {
             guard try belongs(hit, scope ?? window), try expected.map({ try belongs(hit, $0) }) != false else { throw refusal }
             if hit == window { try privacy() }

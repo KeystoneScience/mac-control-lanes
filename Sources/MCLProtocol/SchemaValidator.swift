@@ -6,7 +6,7 @@ func containsProtocolControl(_ text: String) -> Bool {
 }
 
 public enum SchemaValidator {
-    static let browserFormFieldCount = 1...16
+    static let browserFormFieldCount = 1...64
     private typealias Fields = [String: JSONValue]
     private static let identifiers: Set<String> = ["app", "window", "space", "ref", "root", "within", "at", "from", "to", "points", "tab", "since", "cursor", "receipt", "requestID", "foregroundGrant", "resume", "bundleId", "id", "role", "profiles", "site", "chord", "key", "url"]
 
@@ -21,7 +21,6 @@ public enum SchemaValidator {
             let hasReceipt = arguments["receipt"] != nil, hasWindow = arguments["window"] != nil
             guard hasReceipt != hasWindow else { throw invalid("act needs exactly one of receipt or window.") }
             let steps = arguments["steps"]?.arrayValue ?? arguments["steps"].map { [$0] } ?? []
-            if arguments["foregroundGrant"] != nil, steps.count != 1 { throw invalid("foregroundGrant needs exactly one step.") }
             for (index, step) in steps.enumerated() { try validateStep(step.objectValue ?? [:], "steps[\(index)]") }
         case "manage": try manage(arguments)
         case "wait_for_user": try wait(arguments)
@@ -44,7 +43,7 @@ public enum SchemaValidator {
             }
             if arguments["text"] != nil && arguments["name"] != nil { throw invalid("Supply text or name, not both.") }
             if let query = (arguments["text"] ?? arguments["name"])?.stringValue, query.isEmpty || query.utf8.count > 2048 { throw invalid("Find text needs 1...2048 bytes.") }
-            try bound(arguments["limit"], 1...20, "limit")
+            try bound(arguments["limit"], 1...200, "limit")
         case "browser_act":
             try matrix(arguments, rules: ["click": ("ref", ""), "type": ("ref text", ""), "press": ("ref key", ""),
                 "select": ("ref value", ""), "check": ("ref checked", ""), "hover": ("ref", ""), "fill_form": ("fields", "")], tag: "action", common: "action tab")
@@ -56,7 +55,7 @@ public enum SchemaValidator {
                            tag: "action", common: "action", path: "fields[\(index)]")
                 try browserSelection(field)
             }
-        case "browser_evaluate": try bound(arguments["timeout_ms"], 1...5000, "timeout_ms")
+        case "browser_evaluate": try bound(arguments["timeout_ms"], 1...120_000, "timeout_ms")
         case "chrome_profile_auth_status":
             if let profiles = arguments["profiles"]?.arrayValue, !(1...64).contains(profiles.count) { throw invalid("profiles needs 1...64 names.") }
         default: break
@@ -75,11 +74,11 @@ public enum SchemaValidator {
         if let points = fields["points"]?.arrayValue {
             for (index, value) in points.enumerated() { try point(value, "\(path).points[\(index)]") }
         }
-        try bound(fields["count"], 1...3, "\(path).count"); try bound(fields["ticks"], 1...20, "\(path).ticks")
+        try bound(fields["count"], 1...3, "\(path).count"); try bound(fields["ticks"], 1...100, "\(path).ticks")
         if let chord = fields["chord"]?.stringValue, chord.utf8.count > 64 { throw invalid("\(path).chord too long.") }
         if let parts = fields["path"]?.arrayValue, !(1...8).contains(parts.count) { throw invalid("\(path).path needs 1...8 items.") }
-        if let action = fields["name"]?.stringValue, !["AXPress", "AXIncrement", "AXDecrement", "AXConfirm", "AXCancel", "AXShowMenu"].contains(action) {
-            throw invalid("\(path).name is not an allowed AX action.")
+        if let action = fields["name"]?.stringValue, action.isEmpty {
+            throw invalid("\(path).name is empty.")
         }
         if fields["op"] == .string("select_text"), fields["text"] == .string("") { throw invalid("\(path).text is empty.") }
     }
@@ -90,8 +89,8 @@ public enum SchemaValidator {
             "window.minimize": ("window", ""), "window.restore": ("window", ""), "window.zoom": ("window", ""),
             "window.focus": ("window", "foregroundGrant"), "window.place": ("window space", ""), "space.list": ("", ""),
             "clipboard.read": ("", ""), "clipboard.write": ("text", "foregroundGrant")], common: "op requestID")
-        if let app = fields["app"]?.stringValue, app.isEmpty || app.contains("/") {
-            throw invalid("app_path_rejected")
+        if let app = fields["app"]?.stringValue, app.isEmpty {
+            throw invalid("app cannot be empty.")
         }
         if let geometry = fields["geometry"]?.objectValue {
             guard !geometry.isEmpty else { throw invalid("geometry cannot be empty.") }
@@ -154,8 +153,10 @@ public enum SchemaValidator {
 
     private static func webURL(_ value: JSONValue?) throws {
         guard let string = value?.stringValue else { return }
-        guard let parts = URLComponents(string: string), ["http", "https"].contains(parts.scheme?.lowercased()),
-              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil else { throw invalid("url must be an HTTP(S) web URL.") }
+        guard !string.isEmpty, !containsProtocolControl(string),
+              let url = URL(string: string), let scheme = url.scheme, !scheme.isEmpty else {
+            throw invalid("url must be a valid URL.")
+        }
     }
 
     private static func rectangle(_ value: JSONValue?, _ path: String, signedOrigin: Bool = false) throws {
@@ -203,7 +204,7 @@ public enum SchemaValidator {
         switch value {
         case .string(let string):
             fits = accepts("string")
-            guard string.utf8.count <= 16_384,
+            guard string.utf8.count <= 1_048_576,
                   !string.isEmpty || ["text", "value", "prefix", "suffix", "label"].contains(key) else { throw invalid("Invalid length for \(path).") }
             if identifiers.contains(key), containsProtocolControl(string),
                !(["at", "from", "to", "points"].contains(key) && DesktopPointToken.numericString(value) != nil) { throw invalid("Invalid control character in \(path).") }

@@ -5,7 +5,7 @@ import MCLContracts
 struct TextSplice {
     let expected: String, caret: NSRange
     static func validate(_ range: NSRange, in source: String) throws {
-        guard source.utf16.count <= 262144, range.location >= 0, range.length >= 0,
+        guard source.utf16.count <= 1_048_576, range.location >= 0, range.length >= 0,
             range.location <= source.utf16.count, range.length <= source.utf16.count - range.location,
             Range(range, in: source) != nil
         else { throw failure(.staleRef) }
@@ -19,7 +19,7 @@ struct TextSplice {
 
     init(source: String, range: NSRange, insertion: String) throws {
         try Self.validate(range, in: source)
-        guard insertion.utf16.count <= 262144 - (source.utf16.count - range.length) else {
+        guard insertion.utf16.count <= 1_048_576 - (source.utf16.count - range.length) else {
             throw failure(.unsupported)
         }
         expected = (source as NSString).replacingCharacters(in: range, with: insertion)
@@ -35,7 +35,7 @@ struct TextSplice {
 
     static func selection(source: String, fields: InputArguments) throws -> NSRange {
         let text = source as NSString
-        let needle = try fields.string("text", max: 16384)
+        let needle = try fields.string("text", max: 1_048_576)
         let prefix = fields["prefix"]?.stringValue ?? ""
         let pattern = prefix + needle + (fields["suffix"]?.stringValue ?? "")
         let prefixLength = prefix.utf16.count, length = needle.utf16.count
@@ -134,7 +134,7 @@ extension LiveMacOSInputDriver {
         return NSRange(location: range.location, length: range.length)
     }
     func boundedText(_ node: AXUIElement) throws -> String {
-        guard let count = read(node, kAXNumberOfCharactersAttribute) as? Int, (0...262144).contains(count),
+        guard let count = read(node, kAXNumberOfCharactersAttribute) as? Int, (0...1_048_576).contains(count),
             let text = read(node, kAXValueAttribute) as? String, text.utf16.count == count
         else { throw failure(.windowTargetUnverified) }
         return text
@@ -167,7 +167,7 @@ extension LiveMacOSInputDriver {
         }
         switch action.intent {
         case .type, .selectText:
-            guard ["AXTextArea", "AXTextField", "AXComboBox"].contains(read(node, kAXRoleAttribute) as? String ?? "")
+            guard ["AXTextArea", "AXTextField", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(read(node, kAXRoleAttribute) as? String ?? "")
             else { return nil }
             guard let source = try? boundedText(node), let selected = selectedRange(node) else { return nil }
             let sameText: PreparedInput.Check = {
@@ -190,7 +190,7 @@ extension LiveMacOSInputDriver {
                         })
                 }
             }
-            let replacement = try action.fields.string("text", empty: true, max: 16384)
+            let replacement = try action.fields.string("text", empty: true, max: 1_048_576)
             let replaceAll = action.fields["mode"]?.stringValue == "replace"
             let wholeSelection = selected == NSRange(location: 0, length: source.utf16.count)
             let splice = try TextSplice.edit(
@@ -203,17 +203,14 @@ extension LiveMacOSInputDriver {
             if !replaceAll && replacement.isEmpty {
                 return PreparedInput(check: pre) { _ in InputEffect(true, reason: "no_change") }
             }
-            let notes = observed.descriptor.process.bundleID == "com.apple.Notes"
             var plain = false
-            if (!useSelection || (replaceAll && !wholeSelection)), !notes, let ref = action.ref,
-                observed.plainTextRefs.contains(ref)
-            {
+            if !useSelection || (replaceAll && !wholeSelection) {
                 plain = try canSet(node, kAXValueAttribute)
             }
             guard
                 let route = TextWriteRoute.choose(
                     selectedSettable: useSelection, wholeSelection: wholeSelection, replaceAll: replaceAll,
-                    plainValueAvailable: plain, notes: notes)
+                    plainValueAvailable: plain, notes: false)
             else { return nil }
             let needsFocus = action.intent == .type && action.ref != nil && !CFEqual(node, observed.responder)
             if needsFocus, try !canSet(node, kAXFocusedAttribute) { return nil }
@@ -228,7 +225,7 @@ extension LiveMacOSInputDriver {
                 return result
             }
         case .setValue:
-            guard observed.descriptor.process.bundleID != "com.apple.Notes", let value = action.fields["value"],
+            guard let value = action.fields["value"],
                 try canSet(node, kAXValueAttribute)
             else { return nil }
             return PreparedInput(check: check) { _ in

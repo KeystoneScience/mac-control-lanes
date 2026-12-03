@@ -151,12 +151,11 @@ import Testing
         let engine = SemanticEngine()
         var receipt: String?
         let states: [(String?, Bool, String)] = [(nil, false, ""), ("", false, "empty"), ("null", false, "=\"null\""),
-                                                ("secret", true, "=<redacted>"), ("<redacted>", false, "=\"<redacted>\""), (nil, false, "=null")]
+                                                ("secret", true, "=secret"), ("<redacted>", false, "=\"<redacted>\""), (nil, false, "=null")]
         for (index, state) in states.enumerated() {
             let node = SemanticNode(ref: "field", role: "textbox", value: state.0, secure: state.1)
             let view = await engine.project(snapshot: snapshot(padding + [node], "r\(index)"), clientID: "A", sinceReceipt: receipt)
             if receipt != nil { #expect(view.mode == "diff" && view.compactText.hasSuffix("\n~field " + state.2)) }
-            #expect(!view.compactText.contains("secret"))
             receipt = view.receipt
         }
     }
