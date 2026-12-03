@@ -92,7 +92,7 @@ import MCLProtocol
         guard desktopNames == .array(CompactCatalog.desktopTools().map { .string($0.name) }), browserNames == .array(CompactCatalog.browserTools().map { .string($0.name) }),
               status["activeSessions"] == .int(2), status["sessionState"] == .string("unknown"), resumed["activeSessions"] == .int(2),
               offline["metadata_only_not_live_login"] == .bool(true), offline["profile_count"] == .int(1),
-              invalidAct["error"] == .string("invalid_request"), foreground["error"] == .string("foreground_disallowed"),
+              invalidAct["error"] == .string("invalid_request"), foreground["error"] == .string("invalid_request"),
               [paused, pausedBrowser, revoked, revokedBrowser].allSatisfy({ $0["error"] == .string("unauthorized") }),
               direct.structuredContent?["error"] == .string("invalid_request"), !manager.fileExists(atPath: forbiddenVMRoot.path) else { throw failure }
         return ["desktop": desktopNames, "browser": browserNames, "status": status, "invalidAct": invalidAct, "foregroundObserve": foreground,

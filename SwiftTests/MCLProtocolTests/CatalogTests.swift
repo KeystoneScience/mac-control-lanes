@@ -39,10 +39,10 @@ import Testing
         #expect(throws: MCLError.self) { try SchemaValidator.validate(name: "status", arguments: [:], lane: .chrome) }
     }
 
-    @Test func foregroundVetoPrecedesNormalValidation() {
+    @Test func unknownArgumentsAreRejectedBySchema() {
         for (name, base): (String, Fields) in [("observe", [:]), ("manage", ["op": .string("app.launch")]), ("launch", [:])] {
             for alias: Fields in [["foreground": .bool(true)], ["background": .bool(false)], ["foregroundGrant": .string("not-a-grant")]] {
-                Self.reject(name, base.merging(alias) { $1 }, code: .foregroundDisallowed)
+                Self.reject(name, base.merging(alias) { $1 }, code: .invalidRequest)
             }
         }
     }

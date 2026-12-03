@@ -16,7 +16,7 @@ import Testing
         #expect(report["offlineProfileCount"] == .int(1))
         #expect(report["localCLIPairRotateRevoke"] == .bool(true))
         #expect(report["invalidAct"]?["error"] == .string("invalid_request"))
-        #expect(report["foregroundObserve"]?["error"] == .string("foreground_disallowed"))
+        #expect(report["foregroundObserve"]?["error"] == .string("invalid_request"))
         for key in ["pausedAct", "revokedAct", "pausedBrowser", "revokedBrowser"] { #expect(report[key]?["error"] == .string("unauthorized")) }
     }
     #endif

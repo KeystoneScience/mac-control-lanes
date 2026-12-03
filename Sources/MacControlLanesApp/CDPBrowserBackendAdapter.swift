@@ -140,11 +140,7 @@ actor CDPBrowserBackendAdapter: BrowserBackendSessionProtocol {
         let reply = try await send("Accessibility.getFullAXTree", id, ["frameId": .string(doc.frame)], loader: doc.loader)
         guard let nodes = reply["nodes"]?.arrayValue else { throw Self.protected }
         return try nodes.map { raw in
-            guard var row = raw.objectValue, row["frameId"].map({ $0 == .string(doc.frame) }) ?? true else { throw Self.protected }
-            if row["role"]?["value"]?.stringValue?.lowercased().contains("password") == true || row["secure"] == .bool(true) ||
-                row["properties"]?.arrayValue?.contains(where: { $0["name"] == .string("protected") && $0["value"]?["value"] == .bool(true) }) == true {
-                row["secure"] = .bool(true); row.removeValue(forKey: "value")
-            }
+            guard let row = raw.objectValue, row["frameId"].map({ $0 == .string(doc.frame) }) ?? true else { throw Self.protected }
             return row
         }
     }

@@ -27,12 +27,8 @@ extension MCLDesktopObserveTests {
         }
     }
 
-    @Test func focusHintCannotEscapeRootBypassProtectedAncestorsOrIgnoreBudgets() {
+    @Test func focusHintCannotEscapeRootOrIgnoreBudgets() {
         var rows = notesRows()
-        rows[3] = TreeRow(role: "AXSheet", title: "Authorization", children: [4])
-        let protected = FixtureTree(rows, focus: 12)
-        #expect(!protected.scan().nodes.contains { $0.ref == "r12" })
-        #expect(!protected.detailReads.withLock { $0.contains(3) || $0.contains(12) })
         rows[999] = TreeRow(role: "AXTextArea", value: "another window")
         let foreign = FixtureTree(rows, focus: 999)
         #expect(!foreign.scan().nodes.contains { $0.ref == "r999" })

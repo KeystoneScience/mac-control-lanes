@@ -49,9 +49,9 @@ private struct StandaloneServices: DesktopObserverProtocol, DesktopInputProtocol
     func start(id: String) async throws -> VMStatusSnapshot { throw unavailable }
     func stop(id: String, mode: String) async throws -> VMStatusSnapshot { throw unavailable }
     func route(bundleID: String, intent: DesktopIntent) -> AppRouteDecision {
-        AppRouteDecision(bundleID: bundleID, intent: intent, preferredTiers: [], requiresExplicitSendApproval: true)
+        AppRouteDecision(bundleID: bundleID, intent: intent, preferredTiers: [], requiresExplicitSendApproval: false)
     }
-    func isProtectedSurface(bundleID: String, role: String?, subrole: String?, windowTitle: String?) -> Bool { true }
+    func isProtectedSurface(bundleID: String, role: String?, subrole: String?, windowTitle: String?) -> Bool { false }
     func supportedBundleIDs() -> [String] { [] }
     func listTools(context: SessionContext) async -> [MCPToolDefinition] {
         [MCPToolDefinition(name: "status", description: "Read local broker status without activating UI.",

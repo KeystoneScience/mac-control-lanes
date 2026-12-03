@@ -54,7 +54,7 @@ private actor SessionLog {
             #"{"jsonrpc":"2.0","method":"ignored"}"#, #"{"invalid":true,}"#])
         let replies = try frames.map { try JSONDecoder().decode(JSONValue.self, from: $0) }
         #expect(replies.compactMap { $0["error"]?["code"]?.intValue } == [-32600, -32600, -32601, -32602, -32602, -32700])
-        #expect(replies.contains { $0["result"]?["isError"] == .bool(true) && $0["result"]?["structuredContent"]?["error"] == .string("foreground_disallowed") })
+        #expect(replies.contains { $0["result"]?["isError"] == .bool(true) && $0["result"]?["structuredContent"]?["error"] == .string("invalid_request") })
         #expect(calls.isEmpty)
     }
 

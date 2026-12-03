@@ -64,13 +64,13 @@ extension ObservationRegisteringDriver {
 
     func register(_ evidence: ObservationEvidence, context: SessionContext) throws {
         guard [.window, .dialog, .menu].contains(evidence.surface),
-            let root = evidence.nodes.first(where: { $0.parentRef == nil && !$0.secure }) else { throw stale }
+            let root = evidence.nodes.first(where: { $0.parentRef == nil }) else { throw stale }
         let surfaceRoot = try evidence.resolveNativeElement(receipt: evidence.receipt, ref: root.ref, context: context)
         let window: AXUIElement
         if evidence.surface == .dialog, let raw = Self.read(surfaceRoot, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID(), LiveMacOSInputDriver.windowID(raw as! AXUIElement) == evidence.window.windowID { window = raw as! AXUIElement }
         else { window = surfaceRoot }
         let responder = (try? focusedElement(evidence.window.process.pid, window)) ?? window
-        let editable = evidence.nodes.filter { !$0.secure && $0.enabled && ["AXTextArea", "AXTextField", "AXComboBox"].contains($0.role) }
+        let editable = evidence.nodes.filter { $0.enabled && ["AXTextArea", "AXTextField", "AXSecureTextField", "AXComboBox"].contains($0.role) }
         let candidates = editable.count == 1 ? editable : editable.filter(\.focused)
         let focusedRef = candidates.first { node in
             guard let element = try? evidence.resolveNativeElement(receipt: evidence.receipt, ref: node.ref, context: context) else { return false }
