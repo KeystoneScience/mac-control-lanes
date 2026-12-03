@@ -135,9 +135,8 @@ struct PermissionsOnboardingView: View {
             Image(nsImage: NSApp.applicationIconImage ?? NSImage())
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 56, height: 56)
-                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
+                .frame(width: 62, height: 62)
+                .shadow(color: .black.opacity(0.14), radius: 3, y: 1.5)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("Mac Control Lanes")
