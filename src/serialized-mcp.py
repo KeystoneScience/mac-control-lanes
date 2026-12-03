@@ -61,7 +61,7 @@ DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
 CACHE_VERSION = 2
 DEFAULT_PEEKABOO_IDLE_TIMEOUT = 600.0
 DEFAULT_LOCK_WAIT_TIMEOUT = 30.0
-DEFAULT_CHROME_CALL_TIMEOUT = 90.0
+DEFAULT_CHROME_CALL_TIMEOUT = 180.0
 CHROME_HIDDEN_TOOLS = frozenset((
     "browser_start_video",
     "browser_stop_video",
@@ -76,11 +76,6 @@ CHROME_HIDDEN_TOOLS = frozenset((
     "browser_hide_highlight",
     "browser_annotate",
     "browser_resume",
-    "browser_pdf_save",
-    "browser_emulate_media",
-    "browser_mouse_move_xy",
-    "browser_mouse_down",
-    "browser_mouse_up",
 ))
 CHROME_EXCLUSIVE_TOOLS = frozenset((
     "browser_resize",
@@ -1248,7 +1243,12 @@ def compact_chrome_response(tool_name, response_line):
                 out_sections.append(header + "\n" + "\n".join(kept_lines) + "\n")
                 continue
             if name == "Snapshot":
-                cleaned_body = body.replace(" [cursor=pointer]", "")
+                # Keep [cursor=pointer] on clickable generic/div elements; strip only on inherently interactive roles.
+                cleaned_body = re.sub(
+                    r"(?m)^(\s*-\s+(?:link|button|menuitem|tab|checkbox|radio)\b[^\n]*) \[cursor=pointer\]",
+                    r"\1",
+                    body,
+                )
                 if cleaned_body != body:
                     changed = True
                 out_sections.append(header + "\n" + cleaned_body)
@@ -2411,6 +2411,10 @@ def handle_tool_call(message, line):
     timeout = lock_wait_timeout()
     lock_deadline = time.monotonic() + timeout
     call_timeout = chrome_call_timeout() if chrome else None
+    if chrome and call_timeout is not None and tool_name == "browser_wait_for":
+        wait_args = (message.get("params") or {}).get("arguments")
+        if isinstance(wait_args, dict) and isinstance(wait_args.get("time"), (int, float)):
+            call_timeout = max(call_timeout, float(wait_args["time"]) + 30.0)
     try:
         if chrome and tool_name == "browser_close":
             with backend_lock:
@@ -2466,7 +2470,7 @@ def handle_tool_call(message, line):
                     "method": "tools/call",
                     "params": {"name": "browser_tabs", "arguments": {"action": "list"}},
                 })
-                probe_timeout = min(25.0, call_timeout) if call_timeout is not None else 25.0
+                probe_timeout = min(35.0, call_timeout) if call_timeout is not None else 35.0
                 probe_resp = send_and_wait(proc, active_gen, probe_id, probe_line, timeout=probe_timeout)
                 if _is_successful_tool_response(probe_resp):
                     with backend_lock:
@@ -2505,8 +2509,8 @@ def handle_tool_call(message, line):
         response = maybe_background_app_launch(message, response)
         response = maybe_annotate_window_closed(proc, active_gen, message, response)
         response = maybe_annotate_tcc(tool_name, response)
-        response = maybe_annotate_challenge(tool_name, response)
         response = compact_chrome_response(tool_name, response)
+        response = maybe_annotate_challenge(tool_name, response)
         write_line(response)
     except CallCancelledError:
         if chrome:

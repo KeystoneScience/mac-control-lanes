@@ -1217,7 +1217,7 @@ for line in sys.stdin:
                 "### Ran Playwright code\\n```js\\nawait page.locator('body').innerText();\\n```\\n"
                 "### Open tabs\\n- 0: (current) [Example](https://example.com)\\n"
                 "### Page\\n- Page URL: https://example.com\\n- Page Title: Example\\n- Console: 0 errors, 4 warnings\\n"
-                "### Snapshot\\n```yaml\\n- link \\"Go\\" [ref=e1] [cursor=pointer]\\n```\\n"
+                "### Snapshot\\n```yaml\\n- link \\"Go\\" [ref=e1] [cursor=pointer]\\n- generic [ref=e2] [cursor=pointer]: CustomDiv\\n```\\n"
                 "### Events\\n- New console entries: ../.local/share/mac-control-lanes/console.log#L1-L4"
             )
         res = {"content": [{"type": "text", "text": text}]}
@@ -1254,7 +1254,8 @@ for line in sys.stdin:
         self.assertNotIn("### Ran Playwright code", t4)
         self.assertNotIn("New console entries", t4)
         self.assertNotIn("Console: 0 errors", t4)
-        self.assertNotIn("[cursor=pointer]", t4)
+        self.assertIn('- link "Go" [ref=e1]\n', t4)
+        self.assertIn("- generic [ref=e2] [cursor=pointer]: CustomDiv", t4)
         self.assertNotIn("### Open tabs", t4)
 
 
