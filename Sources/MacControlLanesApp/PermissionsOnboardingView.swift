@@ -127,7 +127,7 @@ struct PermissionsOnboardingView: View {
             footer
         }
         .frame(width: 560, height: 620)
-        .background(.regularMaterial)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var header: some View {
@@ -436,8 +436,25 @@ struct PermissionsOnboardingView: View {
     }
 }
 
+private final class PermissionsOnboardingWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) {
+        close()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
+            close()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 @MainActor
 final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
+    static let contentSize = NSSize(width: 560, height: 620)
+
     private let model = PermissionsOnboardingModel()
     private var refreshTask: Task<Void, Never>?
     private var tabGroupsTask: Task<Void, Never>?
@@ -445,22 +462,26 @@ final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
     var windowIfLoaded: NSWindow? { window }
 
     init() {
-        let panel = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
+        let panel = PermissionsOnboardingWindow(
+            contentRect: NSRect(origin: .zero, size: Self.contentSize),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false)
-        panel.title = "Mac Control Lanes"
+        panel.title = "Setup & Permissions"
         panel.isReleasedWhenClosed = false
-        panel.titlebarAppearsTransparent = true
-        panel.titleVisibility = .hidden
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
+        panel.titlebarAppearsTransparent = false
+        panel.titleVisibility = .visible
+        panel.isOpaque = true
+        panel.backgroundColor = .windowBackgroundColor
+        panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.moveToActiveSpace]
         super.init(window: panel)
         panel.delegate = self
-        model.onDone = { [weak self] in self?.window?.performClose(nil) }
-        panel.contentViewController = NSHostingController(rootView: PermissionsOnboardingView(model: model))
+        model.onDone = { [weak self] in self?.closeWindow() }
+        let hosting = NSHostingController(rootView: PermissionsOnboardingView(model: model))
+        hosting.view.frame = NSRect(origin: .zero, size: Self.contentSize)
+        panel.contentViewController = hosting
+        panel.setContentSize(Self.contentSize)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -469,6 +490,7 @@ final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
         model.onPairCLI = onPairCLI
         model.update(permissions: permissions, localCLIPaired: localCLIPaired)
         guard let panel = window else { return }
+        panel.setContentSize(Self.contentSize)
         let pointer = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main ?? NSScreen.screens.first
         if let frame = screen?.visibleFrame {
@@ -482,6 +504,10 @@ final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
         startPolling()
     }
 
+    func closeWindow() {
+        window?.close()
+    }
+
     func update(_ permissions: PermissionSnapshot, localCLIPaired: Bool) {
         model.update(permissions: permissions, localCLIPaired: localCLIPaired)
     }
@@ -491,6 +517,10 @@ final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         tabGroupsTask?.cancel()
         tabGroupsTask = Task { [model] in await model.refreshTabGroups() }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        true
     }
 
     func windowWillClose(_ notification: Notification) {

@@ -10,6 +10,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let menu = NSMenu(title: "Mac Control Lanes")
     private let advancedMenu = NSMenu(title: "Advanced")
     private let login: SMAppService
+    private let loginPlistAvailable: Bool
     private let onboarding: PermissionsWindowController
 
     private let summary = NSMenuItem()
@@ -33,6 +34,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.runtime = runtime
         self.onboarding = PermissionsWindowController()
         login = SMAppService.agent(plistName: "\(bundleID).login.plist")
+        loginPlistAvailable = FileManager.default.isReadableFile(atPath: Self.loginPlistURL(bundleID: bundleID).path)
         super.init()
         menu.autoenablesItems = false
         menu.delegate = self
@@ -208,11 +210,39 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    static func loginPlistURL(bundleURL: URL = Bundle.main.bundleURL, bundleID: String) -> URL {
+        bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/\(bundleID).login.plist")
+    }
+
+    static func isLoginItemAvailable(status: SMAppService.Status, plistExists: Bool) -> Bool {
+        switch status {
+        case .enabled, .requiresApproval, .notRegistered:
+            return true
+        case .notFound:
+            // macOS returns .notFound before a LaunchAgent has ever been registered in BTM;
+            // enable the menu item whenever the bundled LaunchAgents plist is present.
+            return plistExists
+        @unknown default:
+            return plistExists
+        }
+    }
+
+    static func shouldRegisterLoginItem(for status: SMAppService.Status) -> Bool {
+        switch status {
+        case .enabled, .requiresApproval:
+            return false
+        case .notRegistered, .notFound:
+            return true
+        @unknown default:
+            return true
+        }
+    }
+
     private func refreshLogin() {
         let status = login.status
         loginItem.state = status == .enabled ? .on : status == .requiresApproval ? .mixed : .off
         loginItem.title = status == .requiresApproval ? "Start at Login (Approval Required)" : "Start at Login"
-        loginItem.isEnabled = !loginPending && status != .notFound
+        loginItem.isEnabled = !loginPending && Self.isLoginItemAvailable(status: status, plistExists: loginPlistAvailable)
         refreshCursorToggle()
     }
 
@@ -304,17 +334,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         Task {
             defer { loginPending = false; refreshLogin() }
             do {
-                switch login.status {
-                case .enabled, .requiresApproval: try await login.unregister()
-                case .notRegistered:
+                if Self.shouldRegisterLoginItem(for: login.status) {
                     try login.register()
                     if login.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-                default: break
+                } else {
+                    try await login.unregister()
                 }
             } catch {
                 let alert = NSAlert()
                 alert.messageText = "Start at Login could not be changed"
-                alert.informativeText = "Check the installed app and its entry in System Settings → General → Login Items."
+                alert.informativeText = "Check the installed app and its entry in System Settings → General → Login Items.\n\n\(error.localizedDescription)"
                 alert.runModal()
             }
         }
