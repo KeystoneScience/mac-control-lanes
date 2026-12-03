@@ -776,6 +776,8 @@ const assert = require('assert/strict');
   process.env.AGENT_CHROME_USER_DATA_DIR = {json.dumps(str(dir_b))};
   const pathB = getBrokerStatePath();
   assert.equal(getBrokerStatePath({json.dumps(str(dir_a))}), pathA);
+  delete process.env.AGENT_CHROME_TRANSPORT;
+  assert.equal(client.getTransportMode(), 'extension');  // CDP only when a lane opts in
   process.env.AGENT_CHROME_TRANSPORT = 'auto';
   const rAuto = await createBrokerBrowser({{
     playwright: {{}},
