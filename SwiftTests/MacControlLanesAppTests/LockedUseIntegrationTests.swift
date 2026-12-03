@@ -69,8 +69,8 @@ import Testing
         let catalogCount = try count(catalog)
         let catalogWithInstructionsCount = try count(catalog + "\n" + CompactCatalog.instructions)
         print("desktop catalog: \(catalogCount) o200k_base tokens; with instructions: \(catalogWithInstructionsCount)")
-        #expect(catalogCount <= 1_000, "desktop catalog is \(catalogCount) o200k_base tokens")
-        #expect(catalogWithInstructionsCount <= 1_200, "desktop catalog plus instructions is \(catalogWithInstructionsCount) o200k_base tokens")
+        #expect(catalogCount <= 999, "desktop catalog is \(catalogCount) o200k_base tokens")
+        #expect(catalogWithInstructionsCount <= 1_199, "desktop catalog plus instructions is \(catalogWithInstructionsCount) o200k_base tokens")
     }
 }
 

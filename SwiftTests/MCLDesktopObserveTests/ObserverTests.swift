@@ -43,7 +43,7 @@ import Testing
     @Test func handlesAreClientAndGenerationBound() async throws {
         let backend = FixtureBackend(), service = backend.service()
         let token = try #require(try await service.listWindows(appBundleID: "com.apple.Notes").first?.handle)
-        #expect(token.hasPrefix("win_") && token.count == 36 && token.dropFirst(4).allSatisfy(\.isHexDigit))
+        #expect(CompactHandle.isValid(token, prefix: "w"))
         for context in [SessionContext(clientID: "other", laneID: "mac", laneKind: .desktop),
                         SessionContext(clientID: "owner", laneID: "mac", laneKind: .desktop, generation: 2)] {
             await expectCode(.staleRef) { _ = try await service.observeWindow(windowHandle: token, context: context) }
@@ -66,6 +66,34 @@ import Testing
         #expect(try await service.listWindows(appBundleID: nil).first?.handle == token)
     }
 
+    @Test func defaultWindowFilteringHidesGhostsButRetainsUsableWindowsAndAllShowsEverything() async throws {
+        func row(_ id: UInt32, bundle: String, title: String, onScreen: Bool, minimized: Bool = false,
+                 shelved: Bool = false, width: Double = 200, height: Double = 100, axRole: String? = nil) -> WindowDescriptor {
+            WindowDescriptor(handle: "", windowID: id,
+                process: ProcessIdentity(pid: Int32(id), startTimeMicros: UInt64(id), bundleID: bundle), title: title,
+                bounds: RectValue(x: 10, y: 20, width: width, height: height), isMinimized: minimized,
+                isOnScreen: onScreen, isShelved: shelved, discovery: .init(regularApp: bundle == "com.example.Editor", axWindow: axRole != nil, role: axRole, subrole: nil))
+        }
+        let backend = FixtureBackend()
+        backend.state.withLock { $0.rows = [
+            row(1, bundle: "com.example.Editor", title: "Document", onScreen: true),
+            row(2, bundle: "com.example.Editor", title: "Save", onScreen: false),
+            row(3, bundle: "com.example.Editor", title: "Palette", onScreen: true, width: 90, height: 24),
+            row(4, bundle: "com.example.Editor", title: "Minimized", onScreen: false, minimized: true),
+            row(5, bundle: "com.apple.CursorUIViewService", title: "Ghost", onScreen: false),
+            row(6, bundle: "com.example.worker.xpc.service", title: "Ghost", onScreen: false),
+            row(7, bundle: "com.example.Editor", title: "Shelved", onScreen: false, shelved: true),
+            row(8, bundle: "com.apple.openAndSavePanelService", title: "", onScreen: false, axRole: "AXSheet"),
+            row(9, bundle: "com.example.accessory", title: "", onScreen: false)
+        ] }
+        let service = backend.service()
+        let full = try await service.listWindows(appBundleID: nil, all: true)
+        let filtered = try await service.listWindows(appBundleID: nil)
+        #expect(Set(filtered.map(\.windowID)) == Set([1, 2, 3, 4, 7, 8]))
+        let relisted = try await service.listWindows(appBundleID: nil, all: true)
+        #expect(full.count == 9 && relisted.map(\.handle) == full.map(\.handle))
+    }
+
     @Test func pidReuseWindowGenerationAndDisappearanceRevokeHandles() async throws {
         for replacement in [[fixtureWindow(start: 9_007_199_254_740_993)], [fixtureWindow(generation: 2)], []] {
             let backend = FixtureBackend(), service = backend.service()
@@ -81,7 +109,8 @@ import Testing
         let token = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
         let crop = RectValue(x: 10, y: 10, width: 30, height: 20)
         let result = try await service.observeWindow(windowHandle: token, includeImage: true, crop: crop, maxEdge: 30, context: fixtureContext)
-        #expect(!result.isError && result.content.count == 2 && result.content.first == .text("Save"))
+        guard case let .text(text) = result.content.first else { Issue.record("Missing observation text"); return }
+        #expect(!result.isError && result.content.count == 2 && text.hasSuffix("\nSave"))
         #expect(result.structuredContent?["coverage"] == .string("exact_ax"))
         #expect(result.structuredContent?["image"]?["width"] == .int(30))
         #expect(result.structuredContent?["image"]?["height"] == .int(20))
@@ -89,7 +118,7 @@ import Testing
         guard case let .image(bytes, mimeType) = result.content.last else { Issue.record("Missing fresh image block"); return }
         #expect(!bytes.isEmpty && mimeType.hasPrefix("image/"))
         #expect(result.structuredContent?["image"]?["mimeType"] == nil && result.structuredContent?["image"]?["sameImage"] == nil)
-        let next = try await service.observeWindow(windowHandle: token, sinceReceipt: "receipt", includeImage: true, crop: crop, maxEdge: 30, context: fixtureContext)
+        let next = try await service.observeWindow(windowHandle: token, sinceReceipt: result.structuredContent?["receipt"]?.stringValue, includeImage: true, crop: crop, maxEdge: 30, context: fixtureContext)
         #expect(next.content.count == 1 && next.structuredContent?["image"]?["sameImage"] == .bool(true))
         #expect(next.structuredContent?["image"]?["mimeType"] == .string(mimeType))
         for field in ["imageID", "sha256", "width", "height", "scale", "cropOrigin"] {
@@ -99,7 +128,7 @@ import Testing
         #expect(next.structuredContent?["mode"] == .string("same"))
         for scope in [DesktopSurface.dialog, .menu] {
             let hits = try await service.observeWindow(windowHandle: token, surface: scope.rawValue, find: FindQuery(text: "Save"), includeImage: true, context: fixtureContext)
-            #expect(hits.structuredContent?["receipt"] == .string("found"))
+            #expect(hits.structuredContent?["receipt"]?.stringValue.map { CompactHandle.isValid($0, prefix: "r") } == true)
             #expect(hits.structuredContent?["imageOmission"] == .string("no_exact_surface_pixels"))
         }
         #expect(backend.state.withLock { $0.surfaces } == [.window, .window, .window, .window, .dialog, .menu])
@@ -115,7 +144,8 @@ import Testing
         await expectCode(.windowTargetUnverified) { _ = try await service.observeWindow(windowHandle: token, surface: "dialog", context: fixtureContext) }
         backend.state.withLock { $0.mapped = true; $0.grants = PermissionSnapshot(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) }
         let ax = try await service.observeWindow(windowHandle: token, context: fixtureContext)
-        #expect(ax.content == [.text("Save")])
+        guard case let .text(text) = ax.content.first else { Issue.record("Missing observation text"); return }
+        #expect(text.hasSuffix("\nSave"))
         #expect(backend.state.withLock { $0.captureCalls } == 0)
         backend.state.withLock { $0.grants = PermissionSnapshot(accessibility: .denied, screenRecording: .denied, eventSynthesis: .denied) }
         await expectCode(.permissionDenied) { _ = try await service.observeWindow(windowHandle: token, includeImage: true, context: fixtureContext) }

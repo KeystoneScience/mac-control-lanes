@@ -102,14 +102,20 @@ public actor DesktopInputService: DesktopInputProtocol {
             recommendedNext: outcome == .verifiedEffect ? "none" : "observe")
     }
 
-    static func formatReadSummary(op: String, value: JSONValue) -> String {
+    public static func formatReadSummary(op: String, value: JSONValue) -> String {
+        func quoted(_ value: String?) -> String {
+            guard let value, !value.isEmpty, let data = try? JSONEncoder().encode(value) else { return "" }
+            return " " + String(decoding: data, as: UTF8.self)
+        }
         switch op {
         case "app.list":
             guard let items = value.arrayValue else { return op }
             if items.isEmpty { return "(no apps)" }
+            let counts = Dictionary(items.compactMap { $0["bundleId"]?.stringValue }.map { ($0, 1) }, uniquingKeysWith: +)
             return items.compactMap { item in
                 guard let app = item["app"]?.stringValue, let bundle = item["bundleId"]?.stringValue else { return nil }
-                return "\(app) \(bundle)"
+                let name = quoted(item["name"]?.stringValue)
+                return (item["instances"]?.intValue ?? counts[bundle]) == 1 ? "\(bundle)\(name)" : "\(app) \(bundle)\(name)"
             }.joined(separator: "\n")
         case "window.list":
             guard let items = value.arrayValue else { return op }
@@ -117,9 +123,20 @@ public actor DesktopInputService: DesktopInputProtocol {
             return items.compactMap { item in
                 guard let win = item["window"]?.stringValue, let bundle = item["bundleId"]?.stringValue else { return nil }
                 let state = item["minimized"]?.boolValue == true ? "min" : (item["onScreen"]?.boolValue == true ? "on" : "off")
-                let title = item["title"]?.stringValue.flatMap { $0.isEmpty ? nil : " \"\($0)\"" } ?? ""
-                return "\(win) \(bundle) \(state)\(title)"
+                let bounds = item["bounds"]?.arrayValue?.compactMap(\.intValue) ?? []
+                let box = bounds.count == 4 ? " (\(bounds[0]),\(bounds[1]),\(bounds[2]),\(bounds[3]))" : ""
+                let title = quoted(item["title"]?.stringValue)
+                return "\(win) \(bundle) \(state)\(box)\(title)"
             }.joined(separator: "\n")
+        case "space.list":
+            guard let items = value.arrayValue else { return op }
+            let grouped = Dictionary(grouping: items.compactMap { item -> (Int, String, Bool)? in
+                guard let space = item["space"]?.stringValue else { return nil }
+                return (item["display"]?.intValue ?? 0, space, item["current"]?.boolValue == true)
+            }, by: { $0.0 })
+            return grouped.keys.sorted().map { display in
+                grouped[display, default: []].map { $0.2 ? "\($0.1)*" : $0.1 }.joined(separator: " ")
+            }.joined(separator: " | ")
         case "clipboard.read":
             return value.stringValue ?? "(empty)"
         default:
@@ -132,6 +149,7 @@ public actor DesktopInputService: DesktopInputProtocol {
 
     public func executeAct(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
         do {
+            let args = try DesktopArgumentNormalizer.normalize(tool: "act", arguments: args)
             try args.keysOnly("requestID", "receipt", "window", "steps", "foregroundGrant")
             let requestedReceipt = try args["receipt"].map { _ in try args.string("receipt") }
             let requestedWindow = try args["window"].map { _ in try args.string("window") }
@@ -243,13 +261,16 @@ public actor DesktopInputService: DesktopInputProtocol {
 
     public func executeManage(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
         do {
+            let args = try DesktopArgumentNormalizer.normalize(tool: "manage", arguments: args)
+            if let all = args["all"], all.boolValue == nil { throw failure(.invalidRequest) }
             let op = try args.string("op")
             let reads = ["app.list", "window.list", "window.geometry", "space.list", "clipboard.read"]
             let fields = args.filter { $0.key != "requestID" }
             switch op {
-            case "app.list", "space.list", "clipboard.read": try fields.keysOnly("op")
+            case "app.list": try fields.keysOnly("op", "all")
+            case "space.list", "clipboard.read": try fields.keysOnly("op")
             case "window.list":
-                try fields.keysOnly("op", "app")
+                try fields.keysOnly("op", "app", "all")
                 if fields["app"] != nil { _ = try fields.string("app") }
             case "app.launch", "app.quit":
                 try fields.keysOnly("op", "app")

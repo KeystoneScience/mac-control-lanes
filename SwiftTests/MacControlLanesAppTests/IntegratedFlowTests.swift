@@ -3,6 +3,7 @@ import Foundation
 import MCLContracts
 import MCLRouting
 import MCLSemantics
+import Synchronization
 import Testing
 @testable import MCLDesktopInput
 @testable import MCLDesktopObserve
@@ -29,7 +30,7 @@ import Testing
             let observation = try await sessions.observe(args, context: context)
             #expect(observation.structuredContent?["inputReceipt"] == .bool(true))
             let receipt = try #require(observation.structuredContent?["receipt"])
-            let step: JSONValue = .array([.object(["op": .string("type"), "text": .string(find ? "second" : "first")])])
+            let step: JSONValue = .array([.object(["op": .string("type"), "ref": .string("e2"), "text": .string(find ? "second" : "first")])])
             if let previous {
                 let retained = await sessions.executeAct(arguments: ["receipt": previous, "steps": step], context: context)
                 #expect(!retained.isError)
@@ -42,6 +43,52 @@ import Testing
             previous = receipt
         }
         #expect(fixture.writes == ["first", "second", "second"])
+    }
+
+    @MainActor @Test func shortElementRefsSurviveSinceDiffActAndVerify() async throws {
+        let fixture = DesktopFixtureState()
+        let editorValue = Mutex("old")
+        let context = SessionContext(clientID: "paired", laneID: "desktop", laneKind: .desktop, generation: 46)
+        let sessions = IntegratedDesktopSessions(projector: SemanticEngine(), router: AppRoutingRegistry(), journal: RequestLedger(),
+            oracle: SessionOracle { .init(locked: false, onConsole: true, loginDone: true) },
+            permissions: PermissionProbe { .init(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied) },
+            leases: ForegroundLeaseManager(), makeBackend: { DesktopFixtureObserver(value: { editorValue.withLock { $0 } }) }, makeBridge: {
+                ObservationInputBridge(makeDriver: { DesktopFixtureDriver(fixture) }, focusedElement: { _, _ in DesktopFixtureObserver.editor })
+            })
+        let listed = await sessions.executeManage(arguments: ["op": .string("window.list")], context: context)
+        let window = try #require(listed.structuredContent?["result"]?.arrayValue?.first?["window"])
+        let first = try await sessions.observe(["window": window], context: context)
+        let firstReceipt = try #require(first.structuredContent?["receipt"])
+        guard case let .text(body)? = first.content.first else { Issue.record("Missing desktop header"); return }
+        #expect(body.hasPrefix("r=\(firstReceipt.stringValue!) w=\(window.stringValue!) rect=(0,0,200,100)\ne1 win"))
+        let scoped = try await sessions.observe(["window": window, "since": firstReceipt,
+            "find": .object(["within": .string("e1"), "role": .string("AXTextArea")])], context: context)
+        guard case let .text(found)? = scoped.content.first else { Issue.record("Missing find output"); return }
+        #expect(found.contains("find total=1") && found.contains("e2 edit"))
+        let scopedReceipt = try #require(scoped.structuredContent?["receipt"])
+        let hidden = await sessions.executeAct(arguments: ["receipt": scopedReceipt, "steps": .object([
+            "op": .string("type"), "ref": .string("e3"), "text": .string("wrong")
+        ])], context: context)
+        #expect(hidden.isError && fixture.writes.isEmpty)
+        editorValue.withLock { $0 = "changed" }
+        let second = try await sessions.observe(["window": window, "since": firstReceipt], context: context)
+        #expect(second.structuredContent?["mode"] == .string("diff"))
+        guard case let .text(delta)? = second.content.first else { Issue.record("Missing diff"); return }
+        #expect(delta.contains("\n~e2 ") && delta.contains("changed"))
+        let secondReceipt = try #require(second.structuredContent?["receipt"])
+        let foreign = SessionContext(clientID: "other", laneID: "desktop", laneKind: .desktop, generation: 46)
+        let refused = await sessions.executeAct(arguments: ["receipt": secondReceipt, "steps": .object([
+            "op": .string("type"), "ref": .string("e2"), "text": .string("wrong")
+        ])], context: foreign)
+        #expect(refused.isError && fixture.writes.isEmpty)
+        let act = await sessions.executeAct(arguments: ["receipt": secondReceipt, "steps": .object([
+            "op": .string("type"), "ref": .string("e2"), "text": .string("diff-safe")
+        ])], context: context)
+        #expect(!act.isError)
+        let verified = await sessions.executeVerifyState(arguments: ["window": window, "expect": .object([
+            "elements": .array([.object(["match": .object(["id": .string("editor")]), "value": .string("diff-safe")])])
+        ]), "timeoutMs": .int(1200)], context: context)
+        #expect(verified.structuredContent?["state"] == .string("satisfied"))
     }
 
     @MainActor @Test func windowListAcceptsBundleIDsRegistersHandlesAndReturnsState() async throws {
@@ -112,6 +159,7 @@ import Testing
 
 private struct DesktopFixtureObserver: BoundAXScanning {
     var includePalette = false
+    var value: @Sendable () -> String? = { nil }
     @MainActor static let root = AXUIElementCreateApplication(2_100_001), editor = AXUIElementCreateApplication(2_100_002)
     func inventory(bundleID: String?, windowID: UInt32?, accessibility: Bool) throws -> [WindowDescriptor] {
         (includePalette ? [UInt32(9), 10] : [UInt32(9)]).filter { windowID == nil || $0 == windowID }.map { id in
@@ -121,9 +169,11 @@ private struct DesktopFixtureObserver: BoundAXScanning {
     }
     func boundScan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> BoundAXScan? {
         if surface == .dialog { return nil }
-        let snapshot = SemanticSnapshot(laneAlias: lane, targetHandle: window.handle, revision: "rev", generation: window.generation,
-            nodes: [.init(ref: "root", role: "AXWindow"), .init(ref: "editor", parentRef: "root", role: "AXTextArea", identifier: "editor")])
-        return BoundAXScan(snapshot: snapshot) { node in node.ref == "root" ? Self.root : Self.editor }
+        let text = value()
+        let snapshot = SemanticSnapshot(laneAlias: lane, targetHandle: window.handle, revision: text ?? "rev", generation: window.generation,
+            nodes: [.init(ref: "e1", role: "AXWindow"), .init(ref: "e2", parentRef: "e1", role: "AXTextArea", value: text, identifier: "editor"),
+                    .init(ref: "e3", parentRef: "e1", role: "AXButton", label: "Done")])
+        return BoundAXScan(snapshot: snapshot) { node in node.ref == "e1" ? Self.root : Self.editor }
     }
     func scan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> SemanticSnapshot? { throw fixtureError }
     func capture(window: WindowDescriptor, crop: RectValue?, maxEdge: Int?, preflight: @Sendable () throws -> Void) async throws -> ImagePayload { throw fixtureError }
@@ -133,6 +183,9 @@ private var fixtureError: MCLError { .init(code: .staleRef, message: "Fixture re
 @MainActor private final class DesktopFixtureState { var writes: [String] = [] }
 
 @MainActor private final class DesktopFixtureDriver: ObservationRegisteringDriver {
+    func scopedAppProcess(_ app: String, context: SessionContext) throws -> ProcessIdentity? {
+        app == "app_textedit" ? ProcessIdentity(pid: 2_100_001, startTimeMicros: 1, bundleID: "com.apple.TextEdit") : nil
+    }
     let state: DesktopFixtureState
     let expectedResponder: AXUIElement
     var registered: [String: NativeInputObservation] = [:]
@@ -157,7 +210,7 @@ private var fixtureError: MCLError { .init(code: .staleRef, message: "Fixture re
     }
     func validate(_ action: InputAction, binding: InputBinding, context: SessionContext) throws {
         guard try resolve(receipt: binding.receipt, context: context).target == binding.target,
-              registered[binding.receipt]?.elements["editor"] == DesktopFixtureObserver.editor else { throw fixtureError }
+              registered[binding.receipt]?.elements["e2"] == DesktopFixtureObserver.editor else { throw fixtureError }
     }
     func prepare(_ action: InputAction, tier: DispatchTier, binding: InputBinding, context: SessionContext) throws -> PreparedInput? {
         guard let observation = registered[binding.receipt], observation.qualified(action, tier), let text = action.fields["text"]?.stringValue else { return nil }

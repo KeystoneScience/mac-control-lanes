@@ -61,24 +61,24 @@ public enum CompactCatalog {
         let batch = array(reference("#/properties/steps/oneOf/0"), 1...MCLConstants.maxBatchSteps)
         let schema = object(["receipt": text, "window": text, "requestID": text, "foregroundGrant": text,
             "steps": .object(["oneOf": .array([step, batch])])], "steps")
-        return .init(name: "act", description: "Input", inputSchema: schema)
+        return .init(name: "act", description: "Act", inputSchema: schema)
     }()
 
     private static let desktop: [MCPToolDefinition] = [
-        tool("observe", "Inspect window", ["window": text, "surface": choices("window dialog menu"),
+        tool("observe", "Inspect", ["window": text, "surface": choices("window dialog menu"),
             "since": text, "limit": integer, "find": object(["text": text, "role": text, "within": text]),
             "image": object(["crop": array(integer), "maxEdge": integer])], "window"),
         act,
-        tool("manage", "Manage desktop", [
+        tool("manage", "Manage", [
             "op": choices("app.list app.launch app.quit window.list window.geometry window.close window.minimize window.restore window.zoom window.focus window.place space.list clipboard.read clipboard.write"),
-            "app": text, "window": text, "space": text, "text": text, "requestID": text, "foregroundGrant": text,
+            "app": text, "window": text, "space": text, "text": text, "all": flag, "requestID": text, "foregroundGrant": text,
             "geometry": object(["x": integer, "y": integer, "width": integer, "height": integer])], "op"),
-        tool("status", "Readiness", [:]),
-        tool("verify_state", "Verify state", ["window": text, "timeoutMs": integer,
+        tool("status", "Ready", [:]),
+        tool("verify_state", "Verify", ["window": text, "timeoutMs": integer,
             "expect": object(["windowExists": flag, "bounds": array(integer), "elements": array(object([
                 "match": object(["id": text, "role": text, "label": text]), "exists": flag, "enabled": flag,
                 "selected": flag, "value": scalar], "match"))])], "window expect"),
-        tool("wait_for_user", "Wait/resume", ["resume": text, "timeoutSec": integer,
+        tool("wait_for_user", "", ["resume": text, "timeoutSec": integer,
             "until": object(["kind": choices("idle window_closed app_frontmost permission_granted"), "window": text,
                 "idleSec": integer, "bundleId": text, "permission": choices("accessibility screenRecording eventSynthesis")], "kind")])
     ]

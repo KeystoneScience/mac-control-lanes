@@ -74,6 +74,34 @@ func notes() -> [SemanticNode] {
             """#)
     }
 
+    @Test func desktopDisplayProjectionStripsOnlySyntheticNoise() async {
+        let button = SemanticNode(ref: "e1", role: "AXButton", identifier: "_NS:42",
+                                  actions: ["AXPress", "AXShowMenu"])
+        let window = SemanticNode(ref: "e2", role: "AXWindow", subrole: "AXStandardWindow", identifier: "searchField",
+                                  actions: ["AXRaise", "AXZoomWindow"])
+        let row = SemanticNode(ref: "e3", role: "AXRow", subrole: "AXTableRow", identifier: "550e8400-e29b-41d4-a716-446655440000")
+        let scroll = SemanticNode(ref: "e4", role: "AXScrollArea", actions: [
+            "AXScrollDownByPage", "AXScrollLeftByPage", "AXShowMenu"
+        ])
+        let fields = CompactNotation.fields(button, more: false, desktop: true)
+        #expect(fields["id"] == nil && fields["kind"] == nil && fields["actions"] == "AXShowMenu")
+        let windowFields = CompactNotation.fields(window, more: false, desktop: true)
+        #expect(windowFields["id"] == "searchField" && windowFields["kind"] == nil && windowFields["actions"] == "AXZoomWindow")
+        let rowFields = CompactNotation.fields(row, more: false, desktop: true)
+        #expect(rowFields["id"] == nil && rowFields["kind"] == nil)
+        #expect(CompactNotation.fields(scroll, more: false, desktop: true)["actions"] == "AXShowMenu")
+
+        let engine = SemanticEngine()
+        var source = snapshot([button, window, row, scroll])
+        let browser = await engine.project(snapshot: source, clientID: "A")
+        #expect(browser.compactText.contains("_NS:42") && browser.compactText.contains("AXPress"))
+        source.desktopPresentation = true
+        let view = await engine.project(snapshot: source, clientID: "A")
+        #expect(!view.compactText.contains("_NS:42") && !view.compactText.contains("AXPress"))
+        #expect(view.nodes.first(where: { $0.ref == "e1" })?.identifier == "_NS:42")
+        #expect(view.nodes.first(where: { $0.ref == "e1" })?.actions == ["AXPress", "AXShowMenu"])
+    }
+
     @Test func rootRegionKeepsShownDenominatorAndUnknownTotalsWithinBudget() async {
         let nodes = (1...24).map { SemanticNode(ref: "r\($0)", role: "row", selected: $0 <= 10) }
         let engine = SemanticEngine(), full = await engine.project(snapshot: snapshot(nodes), clientID: "A")

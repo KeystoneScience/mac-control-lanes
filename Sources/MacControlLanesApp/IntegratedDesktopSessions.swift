@@ -4,6 +4,7 @@ import Foundation
 import MCLContracts
 import MCLDesktopInput
 import MCLDesktopObserve
+import MCLProtocol
 
 @MainActor final class IntegratedDesktopSessions: DesktopInputProtocol {
     private struct Session {
@@ -90,12 +91,7 @@ import MCLDesktopObserve
             context: context,
             action: .viewing,
             point: service.driver.cursorPointForWindow(capturedWindow, context: context)))
-        var content = result.content
-        if metadata["inputReceipt"] == .bool(true), let receipt = metadata["receipt"]?.stringValue,
-           case .text(let body)? = content.first {
-            content[0] = .text("receipt=\(receipt) window=\(capturedWindow)\n" + body)
-        }
-        return MCPCallResult(content: content, isError: result.isError, structuredContent: .object(metadata))
+        return MCPCallResult(content: result.content, isError: result.isError, structuredContent: .object(metadata))
     }
 
     func executeAct(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
@@ -105,36 +101,24 @@ import MCLDesktopObserve
     }
     func executeManage(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
         let service = session(context)
-        if arguments["op"] != .string("window.list") {
-            emitManagementEvent(arguments, context: context, bridge: service.driver)
-            return await service.input.executeManage(arguments: arguments, context: context)
-        }
         do {
-            let app = arguments["app"]?.stringValue
-            func bundle(for token: String) throws -> String {
-                if !token.hasPrefix("app_") { return try LiveMacOSInputDriver.resolveAppBundleID(token) }
-                let apps = try service.driver.readManagement(["op": .string("app.list")], context: context).arrayValue ?? []
-                guard let bundle = apps.first(where: { $0["app"] == .string(token) })?["bundleId"]?.stringValue,
-                      apps.filter({ $0["bundleId"] == .string(bundle) }).count == 1 else {
-                    throw MCLError(code: .staleRef, message: "App token has no unique current process.")
-                }
-                return bundle
+            let arguments = try DesktopArgumentNormalizer.normalize(tool: "manage", arguments: arguments)
+            if arguments["op"] != .string("window.list") {
+                emitManagementEvent(arguments, context: context, bridge: service.driver)
+                return await service.input.executeManage(arguments: arguments, context: context)
             }
-            let scope = try app.map(bundle(for:))
+            try SchemaValidator.validate(name: "manage", arguments: arguments, lane: context.laneKind)
+            let app = arguments["app"]?.stringValue
+            let process = try app.flatMap { try service.driver.scopedAppProcess($0, context: context) }
+            let scope = try process?.bundleID ?? app.map(LiveMacOSInputDriver.resolveAppBundleID)
             if let scope, router.isProtectedSurface(bundleID: scope, role: nil, subrole: nil, windowTitle: nil) { throw MCLError(code: .protectedSurface, message: "protected_surface") }
-            let rows = try await service.observer.listWindows(appBundleID: scope)
-            try service.driver.registerListedWindows(rows, context: context)
-            if let app, app.hasPrefix("app_"), try bundle(for: app) != scope {
+            let rows = try await service.observer.listWindows(appBundleID: scope, all: arguments["all"]?.boolValue == true)
+                .filter { process == nil || $0.process == process }
+            if let process, let app, try service.driver.scopedAppProcess(app, context: context) != process {
                 throw MCLError(code: .staleRef, message: "App identity changed.")
             }
-            let summary = rows.isEmpty ? "(no windows)" : rows.map { row in
-                let state = row.isMinimized ? "min" : (row.isOnScreen ? "on" : "off")
-                let b = row.bounds
-                let box = "(\(Int(b.x.rounded())),\(Int(b.y.rounded())),\(Int(b.width.rounded())),\(Int(b.height.rounded())))"
-                let title = row.title.isEmpty ? "" : " \"\(row.title)\""
-                return "\(row.handle) \(row.process.bundleID) \(state) \(box)\(title)"
-            }.joined(separator: "\n")
-            return .text(summary, structured: .object(["result": .array(rows.map { row in
+            try service.driver.registerListedWindows(rows, context: context)
+            let result = JSONValue.array(rows.map { row in
                 var fields: [String: JSONValue] = [
                     "window": .string(row.handle),
                     "bundleId": .string(row.process.bundleID),
@@ -147,7 +131,8 @@ import MCLDesktopObserve
                 if !row.title.isEmpty { fields["title"] = .string(row.title) }
                 if let app { fields["app"] = .string(app) }
                 return .object(fields)
-            })]))
+            })
+            return .text(DesktopInputService.formatReadSummary(op: "window.list", value: result), structured: .object(["result": result]))
         } catch let error as MCLError { return .error(error) }
         catch { return .error(MCLError(code: .windowTargetUnverified, message: "Could not verify windows.")) }
     }

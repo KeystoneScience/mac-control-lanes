@@ -16,6 +16,7 @@ protocol DialogLocating { func dialogTarget(_ window: WindowDescriptor) throws -
 public struct NativeDesktopObservationBackend: DesktopObservationBackend, BoundAXScanning, PrivacyScanning, DialogLocating {
     private typealias References = OSAllocatedUnfairLock<[AXUIElement: String]>
     private let references = OSAllocatedUnfairLock(uncheckedState: ObservationLRU<String, References>(capacity: 32))
+    private let sequence = OSAllocatedUnfairLock(initialState: 0)
     public init() {}
 
     public func inventory(bundleID: String?, windowID: UInt32?, accessibility: Bool) throws -> [WindowDescriptor] {
@@ -27,7 +28,16 @@ public struct NativeDesktopObservationBackend: DesktopObservationBackend, BoundA
     }
 
     func boundScan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> BoundAXScan? {
-        let key = window.handle + ":" + surface.rawValue
+        var exact: AXUIElement?
+        let (snapshot, elements) = try scanAliases(window: window.handle, surface: surface) { reference in
+            try AXScanner().native(window: window, surface: surface, lane: lane, exactWindow: { exact = $0 }, reference: reference)
+        }
+        guard let exact, let snapshot else { return nil }
+        return BoundAXScan.native(snapshot: snapshot, window: window, exact: exact, surface: surface, references: elements)
+    }
+
+    func scanAliases<Result>(window: String, surface: DesktopSurface, scan: ((AXUIElement) -> String) throws -> Result) rethrows -> (Result, [AXUIElement: String]) {
+        let key = window + ":" + surface.rawValue
         let table = references.withLockUnchecked { cache in
             if let table = cache.value(for: key) { return table }
             let table = References(uncheckedState: [:])
@@ -36,15 +46,18 @@ public struct NativeDesktopObservationBackend: DesktopObservationBackend, BoundA
         }
         return try table.withLockUnchecked { previous in
             var next: [AXUIElement: String] = [:]
-            var exact: AXUIElement?
-            let snapshot = try AXScanner().native(window: window, surface: surface, lane: lane, exactWindow: { exact = $0 }) { element in
-                let ref = previous[element] ?? "ax_" + UUID().uuidString
+            let result = try scan { element in
+                let ref: String
+                if let existing = next[element] ?? previous[element] {
+                    ref = existing
+                } else {
+                    ref = sequence.withLock { $0 += 1; return "e\($0)" }
+                }
                 next[element] = ref
                 return ref
             }
             previous = next
-            guard let exact, let snapshot else { return nil }
-            return BoundAXScan.native(snapshot: snapshot, window: window, exact: exact, surface: surface, references: next)
+            return (result, next)
         }
     }
 
@@ -153,10 +166,11 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         try Self.requireActive(state)
     }
 
-    public func listWindows(appBundleID: String?) async throws -> [WindowDescriptor] {
+    public func listWindows(appBundleID: String?, all: Bool = false) async throws -> [WindowDescriptor] {
         try await admitLockedSession()
         try gate()
-        let rows = try backend.inventory(bundleID: appBundleID, windowID: nil, accessibility: permissions.currentPermissions().accessibility == .granted)
+        let rows = try backend.inventory(bundleID: appBundleID, windowID: nil,
+                                         accessibility: permissions.currentPermissions().accessibility == .granted)
         try gate()
         let windows = try resolver.list(rows.filter { appBundleID == nil || $0.process.bundleID == appBundleID }, bundleID: appBundleID, context: owner)
         for receipt in evidenceOrder where evidences[receipt].map({ (try? resolver.windowID($0.window.handle, context: owner)) == nil }) == true {
@@ -164,7 +178,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
             published.removeValue(forKey: receipt)
             evidenceOrder.removeAll { $0 == receipt }
         }
-        return windows
+        return all ? windows : windows.filter(\.usefulForDiscovery)
     }
 
     private func resolve(_ token: String) throws -> WindowDescriptor {
@@ -317,20 +331,32 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                                              "coverage": .string(snapshot == nil ? "pixels_only" : "exact_ax"),
                                              "complete": .bool(snapshot?.complete ?? false)]
         let text: String
+        let receipt = CompactHandle.make("r")
+        metadata["receipt"] = .string(receipt)
+        var deliveredRefs = Set<String>()
         var projectionReceipt: String?
-        if let snapshot {
+        if var snapshot {
+            snapshot.desktopPresentation = true
             if let why = snapshot.truncatedBy { metadata["truncatedBy"] = .string(why) }
             if let find {
+                if let ref = find.withinRef, bound != nil {
+                    let prior = sinceReceipt.flatMap { evidences[$0] } ?? (sinceReceipt == nil ? evidenceOrder.reversed().compactMap { evidences[$0] }.first(where: {
+                        $0.window.handle == windowHandle && $0.surface == scope && $0.deliveredRefs.contains(ref) && $0.isCurrent(context: context)
+                    }) : nil)
+                    guard let prior, prior.window.handle == windowHandle, prior.surface == scope, prior.deliveredRefs.contains(ref) else { throw staleEvidence() }
+                    try prior.validate(receipt: prior.receipt, context: context)
+                }
                 let hits = await projector.find(snapshot: snapshot, query: find)
                 text = hits.compactText
-                metadata["receipt"] = .string(hits.receipt)
+                deliveredRefs = Set(hits.matches.map(\.node.ref))
+                deliveredRefs.formUnion(hits.matches.compactMap(\.ancestorRef))
                 metadata["findCoverage"] = .string(hits.coverage)
                 if let cursor = hits.cursor { metadata["cursor"] = .string(cursor) }
             } else {
                 let baseline = sinceReceipt.flatMap { deliveredViews.value(for: ViewKey(receipt: $0, target: windowHandle, surface: scope)) }
                 let view = await projector.project(snapshot: snapshot, clientID: context.clientID, sinceReceipt: baseline, budget: ProjectionBudget())
                 text = view.compactText
-                metadata["receipt"] = .string(view.receipt)
+                deliveredRefs = Set(view.nodes.map(\.ref))
                 projectionReceipt = view.receipt
                 if sinceReceipt != nil || view.mode != "full" { metadata["mode"] = .string(view.mode) }
                 metadata["complete"] = .bool(view.complete && snapshot.complete)
@@ -340,7 +366,8 @@ public actor DesktopObserverService: DesktopObserverProtocol {
             text = "pixels_only"
             metadata["truncatedBy"] = .string("exact_ax_unavailable")
         }
-        var content: [MCPContentBlock] = [.text(imageOmission == nil ? text : text + "\nno image")]
+        var content: [MCPContentBlock] = []
+        var imageBlock: MCPContentBlock?
         var imageGeometry: ObservationImageGeometry?
         if let why = imageOmission { metadata["imageOmission"] = .string(why) }
         if let image {
@@ -351,7 +378,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                                              "width": .int(Int64(payload.width)), "height": .int(Int64(payload.height)), "scale": .double(payload.scale)]
             if let origin = payload.cropOrigin { info["cropOrigin"] = .array([origin.x, origin.y, origin.width, origin.height].map(JSONValue.double)) }
             if let base64 = payload.dataBase64, !payload.sameImage {
-                content.append(.image(dataBase64: base64, mimeType: payload.mimeType))
+                imageBlock = .image(dataBase64: base64, mimeType: payload.mimeType)
             } else {
                 info["mimeType"] = .string(payload.mimeType)
                 info["sameImage"] = .bool(payload.sameImage)
@@ -368,15 +395,13 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         if let bound {
             guard bound.snapshot.targetHandle == window.handle, bound.snapshot.generation == window.generation,
                   bound.snapshot.laneAlias == context.laneID else { throw staleEvidence() }
-            let receipt = "obs_" + UUID().uuidString
-            metadata["receipt"] = .string(receipt)
             func superseded() -> Bool { published.contains { key, order in
                 order > observationSequence && evidences[key]?.window.handle == window.handle && evidences[key]?.surface == scope
             } }
             if imageOmission != "privacy_changed", !superseded() {
                 let hasImage = imageGeometry != nil
                 lease.bind(bound.element)
-                let evidence = ObservationEvidence(receipt: receipt, window: window, nodes: bound.snapshot.nodes, surface: scope,
+                let evidence = ObservationEvidence(receipt: receipt, window: window, nodes: bound.snapshot.nodes, deliveredRefs: deliveredRefs, surface: scope,
                     complete: metadata["complete"]?.boolValue == true, imageGeometry: imageGeometry,
                     owner: context, lease: lease, validateWindow: { [weak self] in
                         guard let self else { throw staleEvidence() }
@@ -399,7 +424,22 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                 } else { lease.revoke() }
             }
         }
-        if let projectionReceipt, let receipt = metadata["receipt"]?.stringValue {
+        if let snapshot { metadata["revision"] = .string(snapshot.revision) }
+        var header = "r=\(receipt) w=\(windowHandle) rect=(\(Int(window.bounds.x.rounded())),\(Int(window.bounds.y.rounded())),\(Int(window.bounds.width.rounded())),\(Int(window.bounds.height.rounded())))"
+        if imageBlock != nil, let payload = metadata["image"] {
+            if let width = payload["width"]?.intValue, let height = payload["height"]?.intValue { header += " img=\(width)x\(height)" }
+            if let crop = payload["cropOrigin"]?.arrayValue, crop.count == 4 {
+                let values = crop.compactMap(\.doubleValue).map { Int($0.rounded()) }
+                if values.count == 4 { header += " crop=(\(values[0]),\(values[1]),\(values[2]),\(values[3]))" }
+            }
+        }
+        if let reason = snapshot?.truncatedBy ?? (snapshot != nil && metadata["complete"] == .bool(false) ? "budget" : nil) {
+            header += " partial=\(reason)"
+        }
+        let displayed = header + (text.isEmpty || text.hasPrefix(" ") || text.hasPrefix("\n") ? text : "\n" + text)
+        content.append(.text(imageOmission == nil ? displayed : displayed + "\nno image"))
+        if let imageBlock { content.append(imageBlock) }
+        if let projectionReceipt {
             deliveredViews.insert(projectionReceipt, for: ViewKey(receipt: receipt, target: windowHandle, surface: scope))
         }
         return MCPCallResult(content: content, structuredContent: .object(metadata))

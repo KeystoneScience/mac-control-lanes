@@ -89,6 +89,7 @@ public struct ObservationEvidence: Sendable {
     public var generation: UInt64 { window.generation }
     public var documentID: String? { window.documentID }
     public let nodes: [SemanticNode]
+    public let deliveredRefs: Set<String>
     public let surface: DesktopSurface
     public let complete: Bool
     public let imageGeometry: ObservationImageGeometry?
@@ -114,6 +115,11 @@ public struct ObservationEvidence: Sendable {
     }
 
     @MainActor public func resolveLiveAXElement(receipt: String, ref: String, context: SessionContext) throws -> AXUIElement {
+        guard deliveredRefs.contains(ref) else { throw staleEvidence() }
+        return try resolveNativeElement(receipt: receipt, ref: ref, context: context)
+    }
+
+    @MainActor package func resolveNativeElement(receipt: String, ref: String, context: SessionContext) throws -> AXUIElement {
         try Task.checkCancellation()
         try validate(receipt: receipt, context: context)
         let matches = nodes.filter { $0.ref == ref }

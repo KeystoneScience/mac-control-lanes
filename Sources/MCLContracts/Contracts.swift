@@ -109,6 +109,68 @@ public enum JSONValue: Sendable, Hashable, Codable {
     }
 }
 
+public enum CompactHandle {
+    private static let alphabet = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+    public static func make(_ prefix: Character) -> String {
+        var random = SystemRandomNumberGenerator()
+        let bytes = withUnsafeBytes(of: (random.next(), random.next()) as (UInt64, UInt64)) { Data($0) }
+        let payload = bytes.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return String(prefix) + payload
+    }
+
+    public static func isValid(_ value: String, prefix: Character) -> Bool {
+        guard value.first == prefix, value.utf8.count == 23, let last = value.last, "AQgw".contains(last) else { return false }
+        return value.dropFirst().unicodeScalars.allSatisfy { alphabet.contains($0) }
+    }
+}
+
+public enum DesktopArgumentNormalizer {
+    public static func normalize(tool: String, arguments: [String: JSONValue]) throws -> [String: JSONValue] {
+        switch tool {
+        case "manage":
+            var result = arguments
+            if result["action"] != nil {
+                guard result["op"] == nil else { throw conflict("action", "op") }
+                result["op"] = result.removeValue(forKey: "action")
+            }
+            return result
+        case "act":
+            var result = arguments
+            guard let raw = result["steps"] else { return result }
+            if let list = raw.arrayValue {
+                result["steps"] = .array(try list.map(normalizeStep))
+            } else {
+                result["steps"] = try normalizeStep(raw)
+            }
+            return result
+        default:
+            return arguments
+        }
+    }
+
+    public static func normalizeStep(_ value: JSONValue) throws -> JSONValue {
+        guard var fields = value.objectValue else { return value }
+        let operation = fields["op"]?.stringValue
+        if operation == "press", fields["key"] != nil {
+            guard fields["chord"] == nil else { throw conflict("key", "chord") }
+            fields["chord"] = fields.removeValue(forKey: "key")
+        }
+        if ["click", "hover", "scroll"].contains(operation), fields["ref"] != nil {
+            guard fields["at"] == nil else { throw conflict("ref", "at") }
+            fields["at"] = fields.removeValue(forKey: "ref")
+        }
+        return .object(fields)
+    }
+
+    private static func conflict(_ first: String, _ second: String) -> MCLError {
+        MCLError(code: .invalidRequest, message: "Conflicting aliases: \(first) and \(second).")
+    }
+}
+
 public enum DesktopPointToken {
     public static func integerPair(_ value: JSONValue) -> (Int, Int)? {
         guard let pair = value.arrayValue, pair.count == 2,
@@ -394,6 +456,26 @@ public struct ProcessIdentity: Sendable, Codable, Hashable {
 }
 
 public struct WindowDescriptor: Sendable, Codable, Equatable {
+    public struct Discovery: Sendable, Codable, Equatable {
+        public let regularApp: Bool, axWindow: Bool, dialog: Bool
+        public init(regularApp: Bool, axWindow: Bool, role: String?, subrole: String?) {
+            self.regularApp = regularApp; self.axWindow = axWindow
+            dialog = role == "AXSheet" || ["AXDialog", "AXSystemDialog", "AXSheet", "AXFloatingWindow"].contains(subrole)
+        }
+
+        public func useful(bundle: String, title: String, onScreen: Bool, minimized: Bool, document: Bool = false) -> Bool {
+            if onScreen || minimized || dialog || document { return true }
+            let bundle = bundle.lowercased()
+            let helpers = [".xpc.", "cursoruiviewservice", "openandsavepanelservice", "documentpopoverviewservice", "safariplatformsupport.helper", "localauthenticationremoteservice", "loginwindow"]
+            return !helpers.contains(where: bundle.contains) && (regularApp || axWindow || !title.isEmpty)
+        }
+    }
+
+    public let discovery: Discovery?
+    public var usefulForDiscovery: Bool {
+        (discovery ?? Discovery(regularApp: false, axWindow: false, role: nil, subrole: nil))
+            .useful(bundle: process.bundleID, title: title, onScreen: isOnScreen, minimized: isMinimized, document: documentID != nil)
+    }
     public let handle: String
     public let windowID: UInt32
     public let process: ProcessIdentity
@@ -415,8 +497,10 @@ public struct WindowDescriptor: Sendable, Codable, Equatable {
         isOnScreen: Bool = true,
         isShelved: Bool = false,
         documentID: String? = nil,
-        generation: UInt64 = 1
+        generation: UInt64 = 1,
+        discovery: Discovery? = nil
     ) {
+        self.discovery = discovery
         self.handle = handle
         self.windowID = windowID
         self.process = process
@@ -491,6 +575,7 @@ public struct SemanticNode: Sendable, Codable, Equatable {
 }
 
 public struct SemanticSnapshot: Sendable, Codable, Equatable {
+    public var desktopPresentation: Bool?
     public let laneAlias: String
     public let targetHandle: String
     public let revision: String
@@ -587,11 +672,13 @@ public struct FindQuery: Sendable, Codable, Equatable {
 public struct FindMatch: Sendable, Codable, Equatable {
     public let node: SemanticNode
     public let ancestorContext: String?
+    public let ancestorRef: String?
     public let score: Int
 
-    public init(node: SemanticNode, ancestorContext: String? = nil, score: Int) {
+    public init(node: SemanticNode, ancestorContext: String? = nil, ancestorRef: String? = nil, score: Int) {
         self.node = node
         self.ancestorContext = ancestorContext
+        self.ancestorRef = ancestorRef
         self.score = score
     }
 }
@@ -951,7 +1038,7 @@ public protocol MCPToolExecutorProtocol: Sendable {
 
 public protocol DesktopObserverProtocol: Sendable {
     func currentStatus() async -> SystemStatusReport
-    func listWindows(appBundleID: String?) async throws -> [WindowDescriptor]
+    func listWindows(appBundleID: String?, all: Bool) async throws -> [WindowDescriptor]
     func observeWindow(
         windowHandle: String,
         surface: String,

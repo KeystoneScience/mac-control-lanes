@@ -152,12 +152,22 @@ extension LiveMacOSInputDriver {
         return candidates[0]
     }
 
-    func resolvedBundle(_ app: String, scope: InputScope) throws -> String {
-        if app.hasPrefix("app_") {
-            guard let process = apps[scope]?[app], identity(process.pid) == process else { throw failure(.staleRef, "app_handle_expired") }
-            return process.bundleID
+    public func scopedAppProcess(_ app: String, context: SessionContext) throws -> ProcessIdentity? {
+        try sessionCheck(context: context)
+        return try scopedAppProcess(app, scope: InputScope(context))
+    }
+
+    private func scopedAppProcess(_ app: String, scope: InputScope) throws -> ProcessIdentity? {
+        if let process = apps[scope]?[app] {
+            guard identity(process.pid) == process else { throw failure(.staleRef, "app_handle_expired") }
+            return process
         }
-        return try Self.resolveAppBundleID(app)
+        if CompactHandle.isValid(app, prefix: "a") || app.hasPrefix("app_") { throw failure(.staleRef) }
+        return nil
+    }
+
+    func resolvedBundle(_ app: String, scope: InputScope) throws -> String {
+        try scopedAppProcess(app, scope: scope)?.bundleID ?? Self.resolveAppBundleID(app)
     }
 
     func process(for app: String, scope: InputScope) throws -> ProcessIdentity? {
@@ -190,21 +200,42 @@ extension LiveMacOSInputDriver {
     }
     func appToken(_ process: ProcessIdentity, scope: InputScope) -> String {
         if let key = apps[scope]?.first(where: { $0.value == process })?.key { return key }
-        let key = "app_" + UUID().uuidString
+        let key = CompactHandle.make("a")
         apps[scope, default: [:]][key] = process
         return key
     }
-    func listWindows(_ scope: InputScope, process: ProcessIdentity?, generation: UInt64) throws -> JSONValue {
+    private func appDisplayName(_ app: NSRunningApplication, process: ProcessIdentity) -> String {
+        app.localizedName ?? app.bundleURL?.deletingPathExtension().lastPathComponent ?? process.bundleID
+    }
+
+    private func appHasUsefulWindow(_ process: ProcessIdentity, rows: [[String: Any]]) -> Bool {
+        rows.contains { row in
+            guard let id = row[kCGWindowNumber as String] as? UInt32, let box = bounds(row), !box.isEmpty else { return false }
+            if row[kCGWindowIsOnscreen as String] as? Bool == true { return true }
+            let ax = AXIsProcessTrusted() ? currentAXWindow(pid: process.pid, windowID: id) : nil
+            return usefulWindow(bundle: process.bundleID, regular: false, row: row, ax: ax,
+                                minimized: ax.flatMap { read($0, kAXMinimizedAttribute) as? Bool } == true)
+        }
+    }
+
+    private func usefulWindow(bundle: String, regular: Bool, row: [String: Any], ax: AXUIElement?, minimized: Bool) -> Bool {
+        if minimized || row[kCGWindowIsOnscreen as String] as? Bool == true { return true }
+        return WindowDescriptor.Discovery(regularApp: regular, axWindow: ax != nil,
+            role: ax.flatMap { read($0, kAXRoleAttribute) as? String }, subrole: ax.flatMap { read($0, kAXSubroleAttribute) as? String })
+            .useful(bundle: bundle, title: row[kCGWindowName as String] as? String ?? "", onScreen: false, minimized: false,
+                    document: ax.flatMap { read($0, kAXDocumentAttribute) } != nil)
+    }
+
+    func listWindows(_ scope: InputScope, process: ProcessIdentity?, generation: UInt64, all: Bool = false) throws -> JSONValue {
         guard AXIsProcessTrusted() else { throw failure(.permissionDenied) }
-        var results: [JSONValue] = []
+        var candidates: [JSONValue] = []
         for row in try rows() {
             guard let id = row[kCGWindowNumber as String] as? UInt32,
                 let pid = row[kCGWindowOwnerPID as String] as? pid_t,
-                row[kCGWindowLayer as String] as? Int == 0, process == nil || process?.pid == pid,
+                process == nil || process?.pid == pid,
                 let owner = identity(pid), process == nil || process == owner,
                 let rawBounds = row[kCGWindowBounds as String] as? [String: Any],
-                let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary),
-                bounds.width >= 50, bounds.height >= 50
+                let bounds = CGRect(dictionaryRepresentation: rawBounds as CFDictionary)
             else { continue }
             let ax = currentAXWindow(pid: pid, windowID: id)
             let minimized = ax.flatMap { read($0, kAXMinimizedAttribute) as? Bool } == true
@@ -213,37 +244,62 @@ extension LiveMacOSInputDriver {
             }
             let target =
                 prior?.target
-                ?? InputTarget(handle: "win_" + UUID().uuidString, generation: generation, process: owner, windowID: id)
+                ?? InputTarget(handle: CompactHandle.make("w"), generation: generation, process: owner, windowID: id)
             windows[scope, default: [:]][target.handle] = Window(target: target, ax: ax)
-            results.append(
-                .object([
+            guard all || usefulWindow(bundle: owner.bundleID, regular: NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular,
+                                      row: row, ax: ax, minimized: minimized) else { continue }
+            let item = JSONValue.object([
                     "window": .string(target.handle), "app": .string(appToken(owner, scope: scope)),
                     "bundleId": .string(owner.bundleID),
                     "onScreen": .bool(!minimized && row[kCGWindowIsOnscreen as String] as? Bool == true),
                     "minimized": .bool(minimized),
+                    "title": .string(row[kCGWindowName as String] as? String ?? ""),
                     "bounds": .array([bounds.minX, bounds.minY, bounds.width, bounds.height].map {
                         .int(Int64($0.rounded()))
                     }),
-                ]))
+                ])
+            candidates.append(item)
         }
-        return .array(results)
+        return .array(candidates)
     }
+    static func appList(_ apps: [(process: ProcessIdentity, name: String, regular: Bool)], all: Bool,
+                        useful: (ProcessIdentity) -> Bool, token: (ProcessIdentity) -> String) -> JSONValue {
+        let counts = Dictionary(grouping: apps, by: { $0.process.bundleID }).mapValues(\.count)
+        let visible = apps.filter { all || $0.regular || useful($0.process) }.sorted {
+            ($0.process.bundleID, $0.name, $0.process.pid) < ($1.process.bundleID, $1.name, $1.process.pid)
+        }
+        return .array(visible.map { app in
+            .object(["app": .string(token(app.process)), "bundleId": .string(app.process.bundleID), "name": .string(app.name),
+                     "instances": .int(Int64(counts[app.process.bundleID] ?? 1))])
+        })
+    }
+
     public func readManagement(_ args: InputArguments, context: SessionContext) throws -> JSONValue {
         try sessionCheck(context: context)
         let scope = InputScope(context)
         switch try args.string("op") {
         case "app.list":
-            return .array(
-                NSWorkspace.shared.runningApplications.compactMap { app in
-                    guard let proc = identity(app.processIdentifier) else { return nil }
-                    return .object(["app": .string(appToken(proc, scope: scope)), "bundleId": .string(proc.bundleID)])
-                })
+            let all = try args["all"].map { value in
+                guard let flag = value.boolValue else { throw failure(.invalidRequest) }
+                return flag
+            } ?? false
+            let windowRows = all ? [:] : Dictionary(grouping: (try? rows()) ?? [], by: { $0[kCGWindowOwnerPID as String] as? pid_t })
+            let processes = NSWorkspace.shared.runningApplications.compactMap { app -> (ProcessIdentity, String, Bool)? in
+                guard let proc = identity(app.processIdentifier) else { return nil }
+                return (proc, appDisplayName(app, process: proc), app.activationPolicy == .regular)
+            }
+            return Self.appList(processes, all: all, useful: { appHasUsefulWindow($0, rows: windowRows[$0.pid] ?? []) },
+                                token: { appToken($0, scope: scope) })
         case "window.list":
             let proc = try args["app"]?.stringValue.flatMap { try process(for: $0, scope: scope) }
             if args["app"] != nil, proc == nil || proc != proc.flatMap({ identity($0.pid) }) {
                 throw failure(.staleRef)
             }
-            return try listWindows(scope, process: proc, generation: context.generation)
+            let all = try args["all"].map { value in
+                guard let flag = value.boolValue else { throw failure(.invalidRequest) }
+                return flag
+            } ?? false
+            return try listWindows(scope, process: proc, generation: context.generation, all: all)
         case "window.geometry":
             let target = try manageTarget(args, context: context)
             guard let handle = args["window"]?.stringValue, let window = windows[scope]?[handle] else { throw failure(.staleRef) }

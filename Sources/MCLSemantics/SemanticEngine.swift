@@ -25,7 +25,7 @@ public actor SemanticEngine: SemanticProjectorProtocol {
             let prior = cache.lookup(sinceReceipt, for: key, now: time)
             switch prior.map({ SemanticDiff.compare($0, baseline, fullBytes: outline.byteCount) }) ?? .reset("unknown_receipt") {
             case .same:
-                let unchanged = CompactNotation.atom(snapshot.laneAlias) + " " + CompactNotation.atom(snapshot.revision) + " same"
+                let unchanged = snapshot.desktopPresentation == true ? " same" : CompactNotation.atom(snapshot.laneAlias) + " " + CompactNotation.atom(snapshot.revision) + " same"
                 if CompactNotation.estimate(unchanged) <= budget.maxEstimatedTokens { mode = "same"; text = unchanged }
             case .delta(let patch): mode = "diff"; text = patch
             case .reset(let reason):

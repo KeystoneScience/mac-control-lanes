@@ -27,3 +27,19 @@ import Foundation
     #expect(result.isError == true)
     #expect(result.structuredContent?["error"]?.stringValue == "foreground_disallowed")
 }
+
+@Test func compactHandlesAreOpaqueScopedAnd128Bit() throws {
+    for prefix in [Character("w"), Character("r"), Character("a"), Character("s")] {
+        let handles = Set((0..<64).map { _ in CompactHandle.make(prefix) })
+        #expect(handles.count == 64)
+        for handle in handles {
+            #expect(CompactHandle.isValid(handle, prefix: prefix))
+            var encoded = String(handle.dropFirst()).replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            encoded += String(repeating: "=", count: (4 - encoded.count % 4) % 4)
+            #expect(Data(base64Encoded: encoded)?.count == 16)
+        }
+    }
+    #expect(!CompactHandle.isValid("w0123456789abcdefghijkl", prefix: "r"))
+    #expect(!CompactHandle.isValid("win_0123456789abcdefghijkl", prefix: "w"))
+}

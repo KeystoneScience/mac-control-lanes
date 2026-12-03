@@ -15,7 +15,7 @@ public enum InputDigest {
             .object([
                 "tool": .string(tool),
                 "args": .object(
-                    arguments.filter {
+                    DesktopArgumentNormalizer.normalize(tool: tool, arguments: arguments).filter {
                         $0.key != "requestID" && $0.key != "foregroundGrant"
                     }),
             ]))

@@ -11,6 +11,7 @@ public enum SchemaValidator {
     private static let identifiers: Set<String> = ["app", "window", "space", "ref", "root", "within", "at", "from", "to", "points", "tab", "since", "cursor", "receipt", "requestID", "foregroundGrant", "resume", "bundleId", "id", "role", "profiles", "site", "chord", "key", "url"]
 
     public static func validate(name: String, arguments: [String: JSONValue], lane: LaneKind = .unified) throws {
+        let arguments = try DesktopArgumentNormalizer.normalize(tool: name, arguments: arguments)
         let launch = name == "launch" || (name == "manage" && ["app.launch", "launch"].contains(arguments["op"]?.stringValue))
         if (name == "observe" || launch) && (arguments["foreground"] != nil || arguments["background"] == .bool(false) || arguments["foregroundGrant"] != nil) {
             throw MCLError(code: .foregroundDisallowed, message: "Observation and launch never request foreground.")
@@ -88,8 +89,8 @@ public enum SchemaValidator {
     }
 
     private static func manage(_ fields: Fields) throws {
-        try matrix(fields, rules: ["app.list": ("", ""), "app.launch": ("app", ""), "app.quit": ("app", ""),
-            "window.list": ("", "app"), "window.geometry": ("window", "geometry"), "window.close": ("window", ""),
+        try matrix(fields, rules: ["app.list": ("", "all"), "app.launch": ("app", ""), "app.quit": ("app", ""),
+            "window.list": ("", "app all"), "window.geometry": ("window", "geometry"), "window.close": ("window", ""),
             "window.minimize": ("window", ""), "window.restore": ("window", ""), "window.zoom": ("window", ""),
             "window.focus": ("window", "foregroundGrant"), "window.place": ("window space", ""), "space.list": ("", ""),
             "clipboard.read": ("", ""), "clipboard.write": ("text", "foregroundGrant")], common: "op requestID")

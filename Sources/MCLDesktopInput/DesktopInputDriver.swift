@@ -145,7 +145,9 @@ extension Dictionary where Key == String, Value == JSONValue {
 
 extension InputAction {
     public init(_ value: JSONValue) throws {
-        guard let args = value.objectValue, let op = DesktopIntent(rawValue: try args.string("op")) else {
+        guard let raw = value.objectValue else { throw failure(.invalidRequest) }
+        let args = try DesktopArgumentNormalizer.normalizeStep(.object(raw)).objectValue ?? [:]
+        guard let op = DesktopIntent(rawValue: try args.string("op")) else {
             throw failure(.invalidRequest)
         }
         switch op {

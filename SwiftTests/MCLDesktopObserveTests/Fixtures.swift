@@ -124,7 +124,7 @@ actor FixtureProjector: SemanticProjectorProtocol {
     func project(snapshot: SemanticSnapshot, clientID: String, sinceReceipt: String?, budget: ProjectionBudget) -> ProjectedView {
         calls += 1
         return ProjectedView(receipt: "receipt", mode: sinceReceipt == "receipt" ? "same" : "full",
-                             compactText: snapshot.nodes.compactMap(\.label).joined(separator: " "), complete: snapshot.complete)
+                             compactText: snapshot.nodes.compactMap(\.label).joined(separator: " "), complete: snapshot.complete, nodes: snapshot.nodes)
     }
     func find(snapshot: SemanticSnapshot, query: FindQuery) -> FindResult {
         FindResult(receipt: "found", matches: [], coverage: "complete", compactText: query.text ?? "")

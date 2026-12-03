@@ -110,6 +110,28 @@ import Testing
         try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.geometry"), "window": window])
     }
 
+    @Test func desktopArgumentAliasesNormalizeBeforeValidation() throws {
+        try SchemaValidator.validate(name: "manage", arguments: ["action": .string("app.list")])
+        try SchemaValidator.validate(name: "act", arguments: [
+            "receipt": .string("r"), "steps": .object(["op": .string("press"), "key": .string("Tab")])
+        ])
+        for operation in ["click", "hover", "scroll"] {
+            var step: Fields = ["op": .string(operation), "ref": .string("e1")]
+            if operation == "scroll" { step["dir"] = .string("down") }
+            try SchemaValidator.validate(name: "act", arguments: ["receipt": .string("r"), "steps": .object(step)])
+        }
+        Self.reject("manage", ["action": .string("app.list"), "op": .string("app.list")])
+        Self.reject("act", ["receipt": .string("r"), "steps": .object([
+            "op": .string("press"), "key": .string("Tab"), "chord": .string("Enter")
+        ])])
+        Self.reject("act", ["receipt": .string("r"), "steps": .object([
+            "op": .string("click"), "ref": .string("e1"), "at": .string("e2")
+        ])])
+        Self.reject("act", ["receipt": .string("r"), "steps": .object([
+            "op": .string("press"), "text": .string("not-a-chord")
+        ])])
+    }
+
     @Test func identifiersGeometryAndBrowserLimits() throws {
         for suffix in ["\n", "\u{85}", "\u{2028}", "\u{202e}"] {
             let bad = JSONValue.string("ref" + suffix)

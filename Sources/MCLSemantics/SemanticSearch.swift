@@ -6,7 +6,8 @@ enum SemanticSearch {
     static func run(snapshot: SemanticSnapshot, query: FindQuery) -> FindResult {
         let text = query.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let role = query.role.flatMap { $0.isEmpty ? nil : CompactNotation.role($0) }
-        let header = CompactNotation.atom(snapshot.laneAlias) + " " + CompactNotation.atom(snapshot.revision) + " find"
+        let desktop = snapshot.desktopPresentation == true
+        let header = desktop ? " find" : CompactNotation.atom(snapshot.laneAlias) + " " + CompactNotation.atom(snapshot.revision) + " find"
         func invalid(_ reason: String) -> FindResult {
             FindResult(receipt: snapshot.revision, matches: [], coverage: "partial", compactText: header + " partial total=? reason=" + reason)
         }
@@ -61,7 +62,7 @@ enum SemanticSearch {
         guard start <= total else { return invalid("cursor") }
         typealias Ancestors = (nearest: Int?, labeled: Int?)
         var contexts: [Int: Ancestors] = [:], descriptions: [Int: String] = [:]
-        func context(for index: Int) -> String? {
+        func context(for index: Int) -> (ref: String, text: String)? {
             guard graph.nodes[index].ref != query.withinRef, let parent = graph.parents[index] else { return nil }
             var trail: [Int] = [], next: Int? = parent, found: Ancestors = (nil, nil)
             while let ancestor = next {
@@ -80,12 +81,12 @@ enum SemanticSearch {
                 contexts[ancestor] = found
             }
             guard let ancestor = found.labeled ?? found.nearest else { return nil }
-            if let known = descriptions[ancestor] { return known }
             let node = graph.nodes[ancestor]
+            if let known = descriptions[ancestor] { return (node.ref, known) }
             var description = CompactNotation.atom(node.ref) + " " + CompactNotation.atom(CompactNotation.role(node.role))
             if let label = node.label, !label.isEmpty { description += " " + CompactNotation.label(CompactNotation.excerpt(label, limit: 120).text) }
             descriptions[ancestor] = description
-            return description
+            return (node.ref, description)
         }
         var skip = start, matches: [FindMatch] = [], bodies: [String] = []
         for score in buckets.indices.reversed() where matches.count < limit {
@@ -94,9 +95,10 @@ enum SemanticSearch {
                 let source = graph.nodes[index]
                 let excerpt = source.value.map { CompactNotation.excerpt($0, limit: 120) }
                 let node = CompactNotation.node(source, parent: graph.parents[index].map { graph.nodes[$0].ref }, value: excerpt?.text, bounds: false, counts: graph.complete)
-                matches.append(FindMatch(node: node, ancestorContext: context(for: index), score: score))
+                let ancestor = context(for: index)
+                matches.append(FindMatch(node: node, ancestorContext: ancestor?.text, ancestorRef: desktop ? ancestor?.ref : nil, score: score))
                 let row = OutlineRecord(ref: node.ref, parent: node.parentRef, depth: 0,
-                                        fields: CompactNotation.fields(node, more: !node.secure && excerpt?.more == true))
+                                        fields: CompactNotation.fields(node, more: !node.secure && excerpt?.more == true, desktop: desktop))
                 bodies.append(row.body)
             }
             skip = 0

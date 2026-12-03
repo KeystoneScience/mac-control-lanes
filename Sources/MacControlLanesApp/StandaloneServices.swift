@@ -35,7 +35,7 @@ private struct StandaloneServices: DesktopObserverProtocol, DesktopInputProtocol
             eventSynthesis: CGPreflightPostEventAccess() ? .granted : .denied))
     }
 
-    func listWindows(appBundleID: String?) async throws -> [WindowDescriptor] { throw unavailable }
+    func listWindows(appBundleID: String?, all: Bool = false) async throws -> [WindowDescriptor] { throw unavailable }
     func observeWindow(windowHandle: String, surface: String, sinceReceipt: String?, find: FindQuery?, includeImage: Bool,
                        crop: RectValue?, maxEdge: Int?, context: SessionContext) async throws -> MCPCallResult { throw unavailable }
     func executeAct(arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult { .error(unavailable) }

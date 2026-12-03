@@ -6,11 +6,13 @@ import MCLDesktopInput
 import MCLDesktopObserve
 
 @MainActor protocol ObservationRegisteringDriver: DesktopInputDriverProtocol {
+    func scopedAppProcess(_ app: String, context: SessionContext) throws -> ProcessIdentity?
     func registerObservation(receipt: String, observation: NativeInputObservation, context: SessionContext) throws
     func registerListedWindows(_ descriptors: [WindowDescriptor], context: SessionContext) throws
 }
 extension LiveMacOSInputDriver: ObservationRegisteringDriver {}
 extension ObservationRegisteringDriver {
+    func scopedAppProcess(_ app: String, context: SessionContext) throws -> ProcessIdentity? { nil }
     func registerListedWindows(_ descriptors: [WindowDescriptor], context: SessionContext) throws {}
 }
 
@@ -63,7 +65,7 @@ extension ObservationRegisteringDriver {
     func register(_ evidence: ObservationEvidence, context: SessionContext) throws {
         guard [.window, .dialog, .menu].contains(evidence.surface),
             let root = evidence.nodes.first(where: { $0.parentRef == nil && !$0.secure }) else { throw stale }
-        let surfaceRoot = try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: root.ref, context: context)
+        let surfaceRoot = try evidence.resolveNativeElement(receipt: evidence.receipt, ref: root.ref, context: context)
         let window: AXUIElement
         if evidence.surface == .dialog, let raw = Self.read(surfaceRoot, kAXWindowAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID(), LiveMacOSInputDriver.windowID(raw as! AXUIElement) == evidence.window.windowID { window = raw as! AXUIElement }
         else { window = surfaceRoot }
@@ -71,7 +73,7 @@ extension ObservationRegisteringDriver {
         let editable = evidence.nodes.filter { !$0.secure && $0.enabled && ["AXTextArea", "AXTextField", "AXComboBox"].contains($0.role) }
         let candidates = editable.count == 1 ? editable : editable.filter(\.focused)
         let focusedRef = candidates.first { node in
-            guard let element = try? evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: node.ref, context: context) else { return false }
+            guard let element = try? evidence.resolveNativeElement(receipt: evidence.receipt, ref: node.ref, context: context) else { return false }
             return CFEqual(element, responder)
         }?.ref
         var bound = Target(evidence: evidence, window: window, responder: responder, focusedRef: focusedRef, observation: nil)
@@ -92,13 +94,13 @@ extension ObservationRegisteringDriver {
     private func install(_ target: Target, refs: [String], context: SessionContext, on driver: any ObservationRegisteringDriver) throws -> NativeInputObservation {
         let evidence = target.evidence
         let elements = try Dictionary(uniqueKeysWithValues: refs.map { ref in
-            (ref, try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: ref, context: context))
+            (ref, try evidence.resolveNativeElement(receipt: evidence.receipt, ref: ref, context: context))
         })
         let observation = NativeInputObservation(descriptor: evidence.window, window: target.window, responder: target.responder, elements: elements,
             expires: evidence.expires, complete: evidence.complete,
             imageGeometry: evidence.imageGeometry.map {
                 InputImageGeometry(width: $0.width, height: $0.height, crop: $0.cropOrigin, imageID: $0.imageID)
-            }, isMenu: evidence.surface == .menu, scopeRoot: evidence.surface == .dialog ? try evidence.nodes.first(where: { $0.parentRef == nil }).map { try evidence.resolveLiveAXElement(receipt: evidence.receipt, ref: $0.ref, context: context) } : nil,
+            }, isMenu: evidence.surface == .menu, scopeRoot: evidence.surface == .dialog ? try evidence.nodes.first(where: { $0.parentRef == nil }).map { try evidence.resolveNativeElement(receipt: evidence.receipt, ref: $0.ref, context: context) } : nil,
             opaquePrivacy: { try evidence.checkPrivacyForOpaqueHit() },
             fresh: { evidence.isCurrent(context: context) }, point: { token in
                 guard let ref = token.stringValue, let element = elements[ref] else { return nil }
@@ -145,7 +147,7 @@ extension ObservationRegisteringDriver {
         func point(_ token: JSONValue?) -> CGPoint? {
             guard let token else { return nil }
             if token.arrayValue != nil || token.objectValue != nil || DesktopPointToken.numericString(token) != nil { return target.observation?.point(for: token) }
-            guard let ref = token.stringValue,
+            guard let ref = token.stringValue, target.evidence.deliveredRefs.contains(ref),
                   let element = try? target.evidence.resolveLiveAXElement(receipt: target.evidence.receipt, ref: ref, context: context)
             else { return nil }
             return Self.center(of: element)
@@ -208,7 +210,9 @@ extension ObservationRegisteringDriver {
     private func driver(for action: InputAction, binding: InputBinding, context: SessionContext) throws -> any ObservationRegisteringDriver {
         guard let target = targets[binding.receipt] else { throw stale }
         try target.evidence.validate(receipt: binding.receipt, context: context)
-        let refs = Self.actionRefs(action) + (action.intent == .type ? [target.focusedRef].compactMap { $0 } : [])
+        let requested = Self.actionRefs(action)
+        guard requested.allSatisfy(target.evidence.deliveredRefs.contains) else { throw stale }
+        let refs = requested + (action.intent == .type ? [target.focusedRef].compactMap { $0 } : [])
         let refKey = Array(Set(refs)).sorted().joined(separator: "\u{1f}")
         guard !refKey.isEmpty else { return live }
         if let actionDriver = actionDrivers[binding.receipt], actionDriver.refs == refKey { return actionDriver.driver }
@@ -259,6 +263,7 @@ extension ObservationRegisteringDriver {
         try live.registerListedWindows(descriptors, context: context)
     }
     func readManagement(_ args: InputArguments, context: SessionContext) throws -> JSONValue { try live.readManagement(args, context: context) }
+    func scopedAppProcess(_ app: String, context: SessionContext) throws -> ProcessIdentity? { try live.scopedAppProcess(app, context: context) }
     func prepareManagement(_ args: InputArguments, target: InputTarget, context: SessionContext) throws -> PreparedInput {
         try live.prepareManagement(args, target: target, context: context)
     }

@@ -2,6 +2,7 @@ import Foundation
 import MCLContracts
 
 struct Baseline: Equatable {
+    let desktop: Bool
     let revision: String
     let generation: UInt64
     let lane: String
@@ -11,6 +12,7 @@ struct Baseline: Equatable {
     let rootSummary: String
 
     init(_ snapshot: SemanticSnapshot, budget: ProjectionBudget, outline: Outline) {
+        desktop = snapshot.desktopPresentation == true
         revision = snapshot.revision
         generation = snapshot.generation
         lane = snapshot.laneAlias
@@ -21,7 +23,7 @@ struct Baseline: Equatable {
     }
 
     static func == (left: Self, right: Self) -> Bool {
-        left.generation == right.generation && CompactNotation.equal(left.revision, right.revision) &&
+        left.desktop == right.desktop && left.generation == right.generation && CompactNotation.equal(left.revision, right.revision) &&
         CompactNotation.equal(left.lane, right.lane) && left.budget == right.budget && left.complete == right.complete &&
         left.rootSummary == right.rootSummary && left.records == right.records
     }
@@ -111,7 +113,7 @@ enum SemanticDiff {
 
     static func compare(_ old: Baseline, _ new: Baseline, fullBytes: Int) -> Result {
         guard old.generation == new.generation else { return .reset("generation") }
-        guard CompactNotation.equal(old.lane, new.lane), old.budget == new.budget else { return .reset("scope") }
+        guard old.desktop == new.desktop, CompactNotation.equal(old.lane, new.lane), old.budget == new.budget else { return .reset("scope") }
         guard old.complete && new.complete else { return .reset("partial") }
         guard old.rootSummary == new.rootSummary else { return .reset("region") }
         if old.records == new.records { return .same }
@@ -123,7 +125,7 @@ enum SemanticDiff {
             current.contains(row.ref) && row.parent.map { !current.contains($0) } == true
         }) { return .reset("subtree") }
 
-        var text = CompactNotation.atom(new.lane) + " " + CompactNotation.atom(old.revision) + ">" + CompactNotation.atom(new.revision)
+        var text = new.desktop ? "" : CompactNotation.atom(new.lane) + " " + CompactNotation.atom(old.revision) + ">" + CompactNotation.atom(new.revision)
         guard text.utf8.count + removed.count * 3 <= fullBytes else { return .reset("size") }
         func append(_ line: String) -> Bool {
             guard text.utf8.count + 1 + line.utf8.count <= fullBytes else { return false }

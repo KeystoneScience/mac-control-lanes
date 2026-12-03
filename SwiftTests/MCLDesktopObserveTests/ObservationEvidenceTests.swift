@@ -37,10 +37,20 @@ private final class BoundFixture: BoundAXScanning, PrivacyScanning, DialogLocati
     }
     func boundScan(window: WindowDescriptor, surface: DesktopSurface, lane: String) -> BoundAXScan? {
         scan(window: window, surface: surface, lane: lane).map { snapshot in
-            let handles = OSAllocatedUnfairLock(uncheckedState: Dictionary(uniqueKeysWithValues: snapshot.nodes.map {
+            let refs = Dictionary(uniqueKeysWithValues: snapshot.nodes.enumerated().map { ($1.ref, "e\($0 + 1)") })
+            let remapped = SemanticSnapshot(laneAlias: snapshot.laneAlias, targetHandle: snapshot.targetHandle,
+                revision: snapshot.revision, generation: snapshot.generation, complete: snapshot.complete,
+                truncatedBy: snapshot.truncatedBy, nodes: snapshot.nodes.map { node in
+                    SemanticNode(ref: refs[node.ref]!, parentRef: node.parentRef.flatMap { refs[$0] }, role: node.role,
+                                 subrole: node.subrole, label: node.label, value: node.value, identifier: node.identifier,
+                                 focused: node.focused, selected: node.selected, enabled: node.enabled, checked: node.checked,
+                                 secure: node.secure, visible: node.visible, actions: node.actions, bounds: node.bounds,
+                                 childCount: node.childCount, extraState: node.extraState)
+                })
+            let handles = OSAllocatedUnfairLock(uncheckedState: Dictionary(uniqueKeysWithValues: remapped.nodes.map {
                 ($0.ref, $0.parentRef == nil ? AXUIElementCreateSystemWide() : AXUIElementCreateApplication(window.process.pid))
             }))
-            return BoundAXScan(snapshot: snapshot) { node in
+            return BoundAXScan(snapshot: remapped) { node in
                 self.resolutions.withLock { $0.append(node.ref) }
                 return try handles.withLockUnchecked { try #require($0[node.ref]) }
             }
@@ -68,6 +78,19 @@ private func observe(_ service: DesktopObserverService, image: Bool = false) asy
 }
 
 extension MCLDesktopObserveTests {
+    @Test func nativeAliasesTrackAXIdentityAcrossReorderingAndNeverRecycleRetiredRefs() {
+        let backend = NativeDesktopObservationBackend()
+        let first = AXUIElementCreateApplication(1001), second = AXUIElementCreateApplication(1002)
+        func aliases(_ window: String, _ elements: [AXUIElement]) -> [String] {
+            backend.scanAliases(window: window, surface: .window) { reference in elements.map(reference) }.0
+        }
+        #expect(aliases("first", [first, second, first]) == ["e1", "e2", "e1"])
+        #expect(aliases("first", [second, first]) == ["e2", "e1"])
+        #expect(aliases("second", [second]) == ["e3"])
+        #expect(aliases("first", [first]) == ["e1"])
+        #expect(aliases("first", [first, second]) == ["e1", "e4"])
+    }
+
     @Test func standaloneDialogBindsAndCapturesItsOwnWindow() async throws {
         let backend = BoundFixture(), service = backend.service()
         let (receipt, main) = try await observe(service)
@@ -80,7 +103,7 @@ extension MCLDesktopObserveTests {
         }
         #expect(result.structuredContent?["inputReceipt"] == .bool(true) && result.content.count == 2)
         #expect(backend.capturedIDs.withLock { $0 } == [modal.windowID])
-        #expect(try await resolved(main, receipt, "r1"))
+        #expect(try await resolved(main, receipt, "e2"))
     }
 
     @Test func failedRegistrationsCannotEvictCanvasAuthority() async throws {
@@ -92,7 +115,7 @@ extension MCLDesktopObserveTests {
             let refused = try #require(result.structuredContent?["receipt"]?.stringValue)
             await expectCode(.staleRef) { _ = try await service.lastObservationEvidence(for: refused, context: fixtureContext) }
         }
-        #expect(try await resolved(canvas, receipt, "r1"))
+        #expect(try await resolved(canvas, receipt, "e2"))
     }
 
     @Test func privacyCoverageIsIndependentOfThe64NodeProjection() async throws {
@@ -124,7 +147,7 @@ extension MCLDesktopObserveTests {
         #expect(try await next(second).1 == "full")
         #expect(try await next(first).1 == "same")
         await expectCode(.staleRef) { _ = try await service.lastObservationEvidence(for: first, context: fixtureContext) }
-        await expectCode(.staleRef) { _ = try await resolved(oldEvidence, first, "r1") }
+        await expectCode(.staleRef) { _ = try await resolved(oldEvidence, first, "e2") }
     }
 
     @Test func evictingTheColdestReferenceTableAndRevokingALeaseReleaseBindings() {
@@ -152,14 +175,14 @@ extension MCLDesktopObserveTests {
         let backend = BoundFixture(), service = backend.service()
         let (receipt, evidence) = try await observe(service, image: true)
         #expect(evidence.receipt == receipt && evidence.generation == fixtureContext.generation && evidence.documentID == "note:42")
-        #expect(evidence.window.windowID == 81 && evidence.complete && evidence.nodes.map(\.ref) == ["r0", "r1"])
+        #expect(evidence.window.windowID == 81 && evidence.complete && evidence.nodes.map(\.ref) == ["e1", "e2"])
         #expect(evidence.imageGeometry?.width == 30 && evidence.imageGeometry?.height == 20)
         #expect(evidence.imageGeometry?.cropOrigin == RectValue(x: 10, y: 10, width: 30, height: 20))
         #expect(evidence.isCurrent(context: fixtureContext))
-        #expect(try await resolved(evidence, receipt, "r1"))
+        #expect(try await resolved(evidence, receipt, "e2"))
         await expectCode(.staleRef) { _ = try await resolved(evidence, receipt, "other") }
-        await expectCode(.staleRef) { _ = try await resolved(evidence, "other", "r1") }
-        #expect(backend.resolutions.withLock { $0 } == ["r1"])
+        await expectCode(.staleRef) { _ = try await resolved(evidence, "other", "e2") }
+        #expect(backend.resolutions.withLock { $0 } == ["e2"])
     }
 
     @Test func wrongClientOrGenerationCannotResolveAnObservedElement() async throws {
@@ -168,11 +191,11 @@ extension MCLDesktopObserveTests {
         for other in [SessionContext(clientID: "intruder", laneID: "mac", laneKind: .desktop),
                       SessionContext(clientID: "owner", laneID: "mac", laneKind: .desktop, generation: 2)] {
             await expectCode(.staleRef) { _ = try await service.lastObservationEvidence(for: receipt, context: other) }
-            await expectCode(.staleRef) { _ = try await resolved(evidence, receipt, "r1", context: other) }
+            await expectCode(.staleRef) { _ = try await resolved(evidence, receipt, "e2", context: other) }
             #expect(!evidence.isCurrent(context: other))
         }
         backend.base.state.withLock { $0.rows = [fixtureWindow(generation: 2)] }
-        await expectCode(.staleRef) { _ = try await resolved(evidence, receipt, "r1") }
+        await expectCode(.staleRef) { _ = try await resolved(evidence, receipt, "e2") }
         backend.base.state.withLock { $0.rows = [fixtureWindow()] }
         #expect(!evidence.isCurrent(context: fixtureContext))
         #expect(backend.resolutions.withLock { $0.isEmpty })
@@ -197,11 +220,11 @@ extension MCLDesktopObserveTests {
         let second = try #require(result.structuredContent?["receipt"]?.stringValue)
         #expect(second != first && result.structuredContent?["mode"] == .string("same"))
         #expect(try await service.lastObservationEvidence(for: first, context: fixtureContext).expires == old.expires)
-        await expectCode(.staleRef) { _ = try await resolved(old, second, "r1") }
+        await expectCode(.staleRef) { _ = try await resolved(old, second, "e2") }
         let current = try await service.lastObservationEvidence(for: second, context: fixtureContext)
         backend.time.withLock { $0 = current.expires }
-        await expectCode(.staleRef) { _ = try await resolved(current, second, "r1") }
-        await expectCode(.staleRef) { _ = try await resolved(old, first, "r1") }
+        await expectCode(.staleRef) { _ = try await resolved(current, second, "e2") }
+        await expectCode(.staleRef) { _ = try await resolved(old, first, "e2") }
         #expect(backend.resolutions.withLock { $0.isEmpty })
     }
 
@@ -209,7 +232,7 @@ extension MCLDesktopObserveTests {
         let backend = BoundFixture(), service = backend.service()
         let (receipt, old) = try await observe(service)
         backend.base.state.withLock { $0.rows = [fixtureWindow(document: "note:43")] }
-        await expectCode(.staleRef) { _ = try await resolved(old, receipt, "r1") }
+        await expectCode(.staleRef) { _ = try await resolved(old, receipt, "e2") }
         let (_, fresh) = try await observe(service)
         #expect(fresh.window.handle == old.window.handle && fresh.documentID == "note:43")
     }
@@ -220,7 +243,7 @@ extension MCLDesktopObserveTests {
         backend.base.state.withLock { $0.evidence = SessionEvidence(locked: true, onConsole: true, loginDone: true) }
         #expect(service.currentStatus().sessionState == .locked)
         backend.base.state.withLock { $0.evidence = activeEvidence; $0.secureAfterCapture = true }
-        await expectCode(.staleRef) { _ = try await resolved(old, first, "r1") }
+        await expectCode(.staleRef) { _ = try await resolved(old, first, "e2") }
         let window = try #require(try await service.listWindows(appBundleID: nil).first)
         let result = try await service.observeWindow(windowHandle: window.handle, includeImage: true, context: fixtureContext)
         let receipt = try #require(result.structuredContent?["receipt"]?.stringValue)
@@ -243,6 +266,6 @@ extension MCLDesktopObserveTests {
         let result = try await older
         let stale = try #require(result.structuredContent?["receipt"]?.stringValue)
         await expectCode(.staleRef) { _ = try await service.lastObservationEvidence(for: stale, context: fixtureContext) }
-        #expect(try await resolved(evidence, fresh, "r1"))
+        #expect(try await resolved(evidence, fresh, "e2"))
     }
 }

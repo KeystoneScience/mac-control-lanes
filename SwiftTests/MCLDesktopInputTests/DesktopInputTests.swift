@@ -304,7 +304,43 @@ import Testing
         #expect(original == (try spaces.project(displays: displays, scope: InputScope(fixture.context()))))
         #expect(original != (try spaces.project(displays: displays, scope: InputScope(fixture.context(lane: "other")))))
         #expect(original.arrayValue?.first?["current"] == .bool(true))
-        #expect(original.arrayValue?.first?["space"]?.stringValue?.hasPrefix("space_") == true)
+        #expect(original.arrayValue?.first?["space"]?.stringValue.map { CompactHandle.isValid($0, prefix: "s") } == true)
+    }
+
+    @Test func compactReadSummariesAvoidHandleNoise() {
+        let apps: JSONValue = .array([
+            .object(["app": .string("a1"), "bundleId": .string("com.example.Editor"), "name": .string("Editor")]),
+            .object(["app": .string("a2"), "bundleId": .string("com.example.Editor"), "name": .string("Editor 2")]),
+            .object(["app": .string("a3"), "bundleId": .string("com.example.Mail"), "name": .string("Mail")])
+        ])
+        #expect(DesktopInputService.formatReadSummary(op: "app.list", value: apps) ==
+            "a1 com.example.Editor \"Editor\"\na2 com.example.Editor \"Editor 2\"\ncom.example.Mail \"Mail\"")
+        let spaces: JSONValue = .array([
+            .object(["space": .string("s1"), "display": .int(0), "current": .bool(true)]),
+            .object(["space": .string("s2"), "display": .int(0), "current": .bool(false)]),
+            .object(["space": .string("s3"), "display": .int(1), "current": .bool(false)])
+        ])
+        #expect(DesktopInputService.formatReadSummary(op: "space.list", value: spaces) == "s1* s2 | s3")
+    }
+
+    @MainActor @Test func appDiscoveryFiltersBeforeRenderingButCountsHiddenInstances() {
+        let gui = ProcessIdentity(pid: 1, startTimeMicros: 1, bundleID: "com.example.Editor")
+        let twin = ProcessIdentity(pid: 2, startTimeMicros: 1, bundleID: gui.bundleID)
+        let palette = ProcessIdentity(pid: 3, startTimeMicros: 1, bundleID: "com.example.Palette")
+        let ghost = ProcessIdentity(pid: 4, startTimeMicros: 1, bundleID: "com.apple.CursorUIViewService")
+        let rows = [(gui, "Editor", true), (twin, "Helper", false), (palette, "Palette", false), (ghost, "Ghost", false)]
+        let filtered = LiveMacOSInputDriver.appList(rows, all: false, useful: { $0 == palette }, token: { "a\($0.pid)" })
+        #expect(filtered.arrayValue?.count == 2)
+        #expect(DesktopInputService.formatReadSummary(op: "app.list", value: filtered) == "a1 com.example.Editor \"Editor\"\ncom.example.Palette \"Palette\"")
+        let full = LiveMacOSInputDriver.appList(rows, all: true, useful: { _ in false }, token: { "a\($0.pid)" })
+        #expect(full.arrayValue?.count == 4 && DesktopInputService.formatReadSummary(op: "app.list", value: full).contains("CursorUIViewService"))
+    }
+
+    @Test func inputActionAcceptsPressKeyAlias() throws {
+        let action = try InputAction(.object(["op": .string("press"), "key": .string("Tab")]))
+        #expect(action.fields["chord"] == .string("Tab") && action.fields["key"] == nil)
+        let alias = try InputDigest.intent(tool: "act", arguments: ["steps": .object(["op": .string("press"), "key": .string("Tab")])])
+        #expect(try InputDigest.intent(tool: "act", arguments: ["steps": .object(action.fields)]) == alias)
     }
 
     @Test func explicitWaitSignalsAndUncertainSignalsNeverProveSuccess() async {

@@ -24,16 +24,17 @@ import MCLContracts
     func project(displays: [[String: Any]], scope: InputScope) throws -> JSONValue {
         var next: [UInt64: String] = [:]
         var entries: [JSONValue] = []
-        for display in displays {
+        for (displayIndex, display) in displays.enumerated() {
             guard let spaces = display["Spaces"] as? [[String: Any]] else { throw failure(.visibilityUnverified) }
             let current = (display["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? UInt64
             for space in spaces {
                 guard let id = space["ManagedSpaceID"] as? UInt64, id > 0 else { throw failure(.visibilityUnverified) }
                 if next[id] != nil { continue }
-                let handle = enrolled[scope]?[id] ?? "space_" + UUID().uuidString
+                let handle = enrolled[scope]?[id] ?? CompactHandle.make("s")
                 next[id] = handle
                 var entry: InputArguments = ["space": .string(handle)]
                 if let current { entry["current"] = .bool(current == id) }
+                if displays.count > 1 { entry["display"] = .int(Int64(displayIndex)) }
                 entries.append(.object(entry))
             }
         }

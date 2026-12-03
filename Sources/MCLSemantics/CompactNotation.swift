@@ -112,7 +112,7 @@ enum CompactNotation {
                      extraState: source.secure ? nil : source.extraState)
     }
 
-    static func fields(_ node: SemanticNode, more: Bool) -> [String: String] {
+    static func fields(_ node: SemanticNode, more: Bool, desktop: Bool = false) -> [String: String] {
         var fields = ["role": atom(role(node.role))]
         if let text = node.label, !text.isEmpty { fields["label"] = label(text) }
         if node.focused { fields["focused"] = "true" }
@@ -123,9 +123,10 @@ enum CompactNotation {
         if node.secure { fields["value"] = "<redacted>" }
         else if let value = node.value { fields["value"] = atom(value) }
         if more { fields["more"] = "text" }
-        if let subrole = node.subrole, !subrole.isEmpty { fields["kind"] = atom(subrole) }
-        if let identifier = node.identifier { fields["id"] = atom(identifier) }
-        if !node.actions.isEmpty { fields["actions"] = node.actions.sorted().map(atom).joined(separator: ",") }
+        if let subrole = desktop ? displaySubrole(node) : node.subrole, !subrole.isEmpty { fields["kind"] = atom(subrole) }
+        if let identifier = desktop ? displayIdentifier(node.identifier) : node.identifier { fields["id"] = atom(identifier) }
+        let actions = desktop ? displayActions(node) : node.actions
+        if !actions.isEmpty { fields["actions"] = actions.sorted().map(atom).joined(separator: ",") }
         if let state = node.extraState, !state.isEmpty {
             fields["state"] = state.keys.sorted().map { quote($0) + ":" + quote(state[$0]!) }.joined(separator: ",")
         }
@@ -136,6 +137,30 @@ enum CompactNotation {
             }.joined(separator: ",")
         }
         return fields
+    }
+
+    private static func displayIdentifier(_ identifier: String?) -> String? {
+        guard let identifier, !identifier.isEmpty else { return nil }
+        if identifier.hasPrefix("_NS:"), identifier.utf8.count > 4, identifier.utf8.dropFirst(4).allSatisfy({ (48...57).contains($0) }) { return nil }
+        if identifier.utf8.count == 36, UUID(uuidString: identifier) != nil { return nil }
+        return identifier
+    }
+
+    private static func displaySubrole(_ node: SemanticNode) -> String? {
+        guard let subrole = node.subrole else { return nil }
+        let role = role(node.role)
+        if (role == "win" && subrole == "AXStandardWindow") || (role == "row" && subrole == "AXTableRow") { return nil }
+        return subrole
+    }
+
+    private static func displayActions(_ node: SemanticNode) -> [String] {
+        let role = role(node.role)
+        return node.actions.filter { action in
+            if action == "AXPress" && ["btn", "chk", "radio", "item", "switch", "tab"].contains(role) { return false }
+            if action == "AXRaise" && role == "win" { return false }
+            if role == "scroll", ["AXScrollDownByPage", "AXScrollUpByPage", "AXScrollLeftByPage", "AXScrollRightByPage"].contains(action) { return false }
+            return true
+        }
     }
 
     static let fieldOrder = ["role", "label", "rows", "items", "seen", "total", "shown", "focused", "selected",

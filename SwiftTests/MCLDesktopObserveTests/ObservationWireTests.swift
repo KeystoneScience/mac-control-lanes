@@ -10,7 +10,8 @@ import Testing
         let service = backend.service()
         let window = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
         let observed = try await service.observeWindow(windowHandle: window, context: fixtureContext)
-        #expect(observed.content == [.text("Révision 📝")])
+        guard case let .text(observedText) = observed.content.first else { Issue.record("Missing observation text"); return }
+        #expect(observedText.hasSuffix("\nRévision 📝"))
         let denied = PermissionSnapshot(accessibility: .granted, screenRecording: .denied, eventSynthesis: .denied)
         backend.state.withLock { $0.grants = denied }
         let withheld = try await service.observeWindow(windowHandle: window, includeImage: true, context: fixtureContext)
@@ -21,8 +22,9 @@ import Testing
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let structured = try JSONDecoder().decode(JSONValue.self, from: encoder.encode(report))
         let hostStatusEnvelope = MCPCallResult.text("host · \(report.sessionState.rawValue)", structured: structured)
-        #expect(try encoder.encode(observed).count == 216)
-        #expect(try encoder.encode(withheld).count == 268)
+        let observedBytes = try encoder.encode(observed).count, withheldBytes = try encoder.encode(withheld).count
+        #expect(observedBytes == 344)
+        #expect(withheldBytes == 396)
         #expect(try encoder.encode(hostStatusEnvelope).count == 355)
     }
 }

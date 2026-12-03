@@ -279,11 +279,13 @@ private actor RPCSession {
                   params["arguments"] == nil || params["arguments"]?.objectValue != nil else {
                 try await output.fault(-32602, "Expected tool name and object arguments", id: id); return
             }
-            let arguments = params["arguments"]?.objectValue ?? [:]
+            let rawArguments = params["arguments"]?.objectValue ?? [:]
             guard tools.contains(where: { $0.name == name }) else {
                 try await output.fault(-32602, "Unknown tool for this lane", id: id); return
             }
+            let arguments: [String: JSONValue]
             do {
+                arguments = try DesktopArgumentNormalizer.normalize(tool: name, arguments: rawArguments)
                 try SchemaValidator.validate(name: name, arguments: arguments, lane: context.laneKind)
             } catch let error as MCLError {
                 try await output.result(MCPCallResult.error(error), id: id); return

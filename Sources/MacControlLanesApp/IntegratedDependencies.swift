@@ -74,6 +74,7 @@ extension BrokerDependencies {
 
     func callTool(name: String, arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
         do {
+            let arguments = try DesktopArgumentNormalizer.normalize(tool: name, arguments: arguments)
             try SchemaValidator.validate(name: name, arguments: arguments, context: context)
             guard allowed(context) else { throw BrokerState.denied }
             try Task.checkCancellation()
